@@ -10408,6 +10408,10 @@ void MotionCore::ObserveNCSettleRuntimeCycle(
         m_pbcXFeedbackTick = 0ULL;
         m_pbcResetPreproofTick = 0ULL;
         InvalidateServoOutputImageProof();
+        // Only this invalid-input image can classify a following all-zero scrub
+        // as an EDM retry. Unrelated safety or mapping scrubs have no receipt.
+        if(m_g76Dropout.active && m_g76Dropout.lastTick==runtimeCycleTick)
+            m_g76Dropout.missingInputImageGeneration=m_servoOutputImageProof.generation;
         PublishStopSettleEvidence();
         ServicePositionPidRuntime(false);
     }
@@ -11054,6 +11058,7 @@ bool MotionCore::SealPbcXHomeProbeSerializedImage(ServoOutputFrameReservation& r
     const std::uint8_t* ioMapBase, std::size_t ioMapSize,
     const std::uint8_t* serializedPayload, std::size_t payloadSize) noexcept
 {
+    reservation.g76TransportPauseZeroSerialized=false;
     if (!SealEDM94SerializedImage(reservation, ioMapBase, ioMapSize,
         serializedPayload, payloadSize)) return false;
     if (!SealEDMZFixtureSerializedImage(reservation, ioMapBase, ioMapSize,
@@ -11072,6 +11077,13 @@ bool MotionCore::SealPbcXHomeProbeSerializedImage(ServoOutputFrameReservation& r
         // EndServoOutputFrameAfterSend still owns reservation release. No
         // motion/epoch change is performed at this final pre-NIC boundary.
         if(!reservation.handoff.scrubbed)pause.wireZeroSequence=reservation.handoff.sequence;
+        else if(!m_ncSettleRuntimeCycleValid && pause.lastTick==m_ncSettleRuntimeCycleTick &&
+            pause.missingInputImageGeneration &&
+            reservation.handoff.frameGeneration==pause.missingInputImageGeneration &&
+            G76DropoutOutputScopeCurrent()) {
+            reservation.g76TransportPauseZeroSerialized=true;
+            pause.missingInputImageGeneration=0ULL;
+        }
     }
     if (!m_pbcXHomeProbeSendPending) return !reservation.homeProbe.pending;
     const ServoOutputFrameReservation& canonical = m_pbcXHomeProbeCanonicalSend;
@@ -20948,7 +20960,8 @@ bool MotionCore::PublishServoOutputImageProof(
     std::uint64_t frameSafetyIntentState,
     std::uint64_t alarmSafetyIntentState,
     std::uint32_t alarmUpdateCount,
-    ServoOutputImageProofMode mode) noexcept
+    ServoOutputImageProofMode mode,
+    bool scopedG76ZeroImage) noexcept
 {
     ServoOutputImageProof proof{};
     proof.ownerState = ownerState;
@@ -21007,10 +21020,13 @@ bool MotionCore::PublishServoOutputImageProof(
             drive.pOutput->TargetVelocity;
     }
 
-    // EDM385 checks the complete image after every member's PID and all
-    // ordinary output guards. Reject as one group before publication/send.
-    if (mode == ServoOutputImageProofMode::NORMAL &&
-        !GuardG76SphereOutputImage(proof.targetVelocity,proof.slotMask,proof.sourceRuntimeTick,proof.generation))
+    // Only a zero produced by the authorized servo pass may complete a
+    // GAP return. A fallback zero can still be sent for containment.
+    const bool scopedZero = scopedG76ZeroImage && mode == ServoOutputImageProofMode::ZERO_ONLY;
+    const bool invalidZero = scopedZero && std::any_of(proof.targetVelocity.begin(),
+        proof.targetVelocity.end(), [](std::int32_t v) { return v != 0; });
+    if (invalidZero || ((mode == ServoOutputImageProofMode::NORMAL || scopedZero) &&
+        !GuardG76SphereOutputImage(proof.targetVelocity,proof.slotMask,proof.sourceRuntimeTick,proof.generation)))
     {
         (void)ZeroAllServoTargetVelocityForFrame();
         proof.targetVelocity.fill(0);proof.mode=ServoOutputImageProofMode::INVALID;
@@ -22863,6 +22879,7 @@ void MotionCore::UpdateAllMotion()//更新全部軸狀態 逐步激磁
     DiscardPbcXUnsentCycle();
     m_pbcXFeedbackTick = 0ULL;
     m_servoSourceInputMask = 0U; // PBC-3A: stale source samples never count as current.
+    m_scopeEncoderPassTick = m_ncSettleRuntimeCycleTick; // Observation only; successful slot mask below proves capture.
     m_pbcXSource = MotionPbcXSource{}; // PBC-3C: no stale command survives a new pass.
     m_pathAdmissionCorrectionFrameGeneration = 0ULL;
     InvalidateServoOutputImageProof();
@@ -23162,6 +23179,7 @@ void MotionCore::UpdateAllMotion()//更新全部軸狀態 逐步激磁
             m_servoSourceInputMask |= 1U << static_cast<unsigned>(i);
             m_servoSourceStatusWord[i] = input.StatusWord;
             m_servoSourceMode[i] = input.ModesOfOperationDisplay;
+            m_scopeEncoderRaw[i] = input.ActualPosition; // Exact signed 0x6064 consumed in this PDO pass.
         }
 
         EDM173InputDiag::AxisSample edm173InputAxis{};
@@ -23369,7 +23387,14 @@ void MotionCore::UpdateAllMotion()//更新全部軸狀態 逐步激磁
     bool imageAuthorized =
         imageMappingComplete && motionInputComplete;
     const bool realPbcControlImage = m_pbcXSource.cycle.prepared && m_pbcXSource.controlUsed;
-    if (!imageHasNonZeroTargetVelocity && !realPbcControlImage && !m_pbcXHomeProbeCommand.pending)
+    const bool plainZeroImage = !imageHasNonZeroTargetVelocity && !realPbcControlImage &&
+        !m_pbcXHomeProbeCommand.pending;
+    // A balanced GAP handoff and a configured acceleration limit both need
+    // the normal servo pass's authority checks, even when every PDO is zero.
+    const bool scopedG76ZeroImage = plainZeroImage && G76SphereNeedsFinalImage() &&
+        !m_g76Dropout.active && !m_safetyControlledStopInProgress && !IsG76SphereResetOutputHeld() &&
+        UnpackMotionOwnerState(imageExitOwnerState).Matches(m_g76SphereFrozen.command.ownerLease);
+    if (plainZeroImage && !scopedG76ZeroImage)
     {
         imageProofMode = ServoOutputImageProofMode::ZERO_ONLY;
     }
@@ -23431,7 +23456,8 @@ void MotionCore::UpdateAllMotion()//更新全部軸狀態 逐步激磁
         }
         else
         {
-            imageProofMode = ServoOutputImageProofMode::NORMAL;
+            imageProofMode = scopedG76ZeroImage ? ServoOutputImageProofMode::ZERO_ONLY :
+                ServoOutputImageProofMode::NORMAL;
             imageAuthorized = imageAuthorized &&
                 imageLease.owner != MotionOwner::NONE &&
                 UnpackMotionOwnerSafetyRequestTicket(
@@ -23504,7 +23530,8 @@ void MotionCore::UpdateAllMotion()//更新全部軸狀態 逐步激磁
             imageExitSafetyIntentState,
             imageExitAlarmSafetyIntentState,
             imageExitAlarmUpdateCount,
-            imageProofMode);
+            imageProofMode,
+            scopedG76ZeroImage);
         if(published&&dropoutZeroComplete&&imageProofMode==ServoOutputImageProofMode::ZERO_ONLY&&
            m_ncSettleRuntimeCycleValid&&m_ncSettleRuntimeCycleContiguous&&
            m_g76SphereInput.sourceValid&&m_g76SphereInput.pdoValid&&

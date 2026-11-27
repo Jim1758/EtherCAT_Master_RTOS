@@ -567,7 +567,7 @@ public:
 
     // 🌟 新增功能：載入 NC 程式檔
     bool LoadProgram(const std::string& filepath);
-    bool RejectProgramLoad(const char* reason, const std::string& filepath) noexcept;
+    bool RejectProgramLoad(const char* reason, const std::string& filepath, bool blockStart = true) noexcept;
 
     // 🌟 新增：呼叫與返回副程式的介面
     bool CallMacro(const std::string& filename);
@@ -2700,8 +2700,8 @@ private:
     } m_cncModalFeed{};
     void ClearCncModalFeedSameThread() noexcept;
     bool CaptureCncFeedValueSameThread(const NCBlock& block,
-        CncFeedValueSnapshot& snapshot) const noexcept;
-    bool IsCncFeedValueCurrentSameThread(const CncFeedValueSnapshot& snapshot) const noexcept;
+        CncFeedValueSnapshot& snapshot, bool physicalG76=false) const noexcept;
+    bool IsCncFeedValueCurrentSameThread(const CncFeedValueSnapshot& snapshot, bool physicalG76=false) const noexcept;
     void CommitCncModalFeedSameThread(const CncFeedValueSnapshot& snapshot,
         NCBlockDispatchId dispatch, std::uint64_t commit, int pc, int line) noexcept;
 
@@ -2734,7 +2734,8 @@ private:
         NCG76SphereGapBinding::Binding gapBinding{};
         NCOrbitCompletionBinding::Binding orbitCompletionBinding{};
         NCBlock orbitCompletionSource{}; // Original metadata+geometry, NC owner only.
-        std::uint64_t orbitLoggedAttempt=0ULL;
+        std::uint64_t orbitLoggedAttempt=0ULL,orbitReportedSweep=0ULL,b2ArcPublication=0ULL;
+        std::array<std::uint64_t,MotionG76B3LineTracking::Count> b3LinePublications{};
         std::uint32_t orbitLoggedPercent=0U,orbitLoggedQualified=0U;
         std::uint8_t orbitLoggedState=0U;unsigned orbitDiagnosticEvents=0U;
         bool orbitLogInitialized=false;
@@ -2762,7 +2763,10 @@ private:
         std::uint64_t liveRecipeSequence=0ULL,liveRecipePublishedSequence=0ULL;
         std::uint64_t liveRecipeObservedSequence=0ULL,liveFlushObservedSequence=0ULL,liveOrbitObservedSequence=0ULL;
         std::uint64_t flushAcceptedLogged=0ULL,flushCompletedLogged=0ULL,flushAbandonedLogged=0ULL;
+        std::uint64_t pendingFlushDiagnosticTick=0ULL;
         unsigned flushDiagnosticEvents=0U;
+        std::uint32_t returnGapCaptureLogged=0U,returnGapHandoffLogged=0U;
+        unsigned returnGapDiagnosticEvents=0U; // NC-only, never formatted on RT.
         std::uint64_t e5WaitLogged=0ULL,e5StartLogged=0ULL,e5PauseLogged=0ULL,e5ResumeLogged=0ULL,e5DueLogged=0ULL;
         bool e5ConfigLogged=false; // NC-only E5 event observations; never motion authority.
         std::uint64_t e5LegacyCompleteLogged=0ULL,e5LegacyAbortLogged=0ULL;
@@ -2792,6 +2796,7 @@ private:
         std::uint64_t timeLoggedSecond=0ULL;
         std::uint8_t timeLoggedPhase=0U,timeLoggedTotalState=0U,timeLoggedAdditionalState=0U;
         unsigned timeDiagnosticEvents=0U;
+        unsigned shortRetreatDiagnosticEvents=0U;
         bool timeLogInitialized=false,timeTelemetryCleared=false;
         std::uint32_t finishRequiredCount=0U,finishLoggedVerified=0U;
         std::uint64_t finishLoggedAttempt=0ULL,finishLoggedCompleted=0ULL,finishLoggedRework=0ULL;
@@ -2813,6 +2818,7 @@ private:
     static bool IsG76SphereBlock(const NCBlock&) noexcept;
     bool ValidateG76SphereBlockSameThread(const NCBlock&,int pc,int line=0);
     bool PrepareG76SphereTranslationSameThread(const NCBlock&);
+    bool IsG76OrbitFeedCurrentSameThread() const noexcept;
     bool IsG76SphereScopeCurrentSameThread();
     bool IsG76SphereLiveProcessCurrentSameThread(std::uint64_t e5Generation,std::uint64_t e5WorkTimeUs) const noexcept;
     bool IsG76SphereLiveRecipeCurrentSameThread() const noexcept;
@@ -2873,6 +2879,7 @@ private:
     void TraceG76SphereStartupSameThread(unsigned,const char*);
     void CommitG76SphereCaptureSameThread(NCBlockDispatchId,const MotionProgramBlockCapture&,
         const NCProgramCommitSnapshot&,bool,bool,const NCBlockLifecycleSnapshot&,int,int);
+    void PrintG76OrbitSweepsSameThread();
     void ServiceG76SphereSameThread();
     bool PollG76SphereSameThread();
     bool TryHoldG76SphereSameThread();

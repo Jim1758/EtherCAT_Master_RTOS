@@ -24,12 +24,19 @@ inline void Cycle::RefreshOrbitCompletionFeedback() noexcept
 inline void Cycle::ObserveOrbitCompletion(const Input& input,bool holdEdge) noexcept
 {
     auto& o=orbitInspection_;
-    if(!o.active)return;
+    if(!o.active||o.awaitingCenter)return;
     const auto phase=feedback_.phase;
     const bool history=feedback_.gapHistoryActive&&
         (phase==Phase::GapHistory||(phase==Phase::GapHistorySettle&&settleAction_==SettleAction::RestoreGapHistory));
     const Phase nominal=history?previousPhase_:feedback_.nominalPhase;
     const unsigned layer=history?previousLayer_:feedback_.layerIndex;
+    if(history&&previousInspectionLap_&&o.circleOpen&&
+       (nominal==Phase::Orbit||nominal==Phase::ContourFinish)){
+        // This rollback is on the preceding, already scored lap, before
+        // station zero of the new lap. Neither the reverse nor its retrace
+        // samples the new lap; resume observing at its own seam.
+        o.lastStationValid=false;return;
+    }
     if(history&&(nominal==Phase::Orbit||nominal==Phase::ContourFinish)&&
        (!o.circleOpen||(nominal==Phase::Orbit&&layer!=feedback_.layerIndex))){
         // A closed circle's bitmap may already have been reused. Preserve the
@@ -43,20 +50,100 @@ inline void Cycle::ObserveOrbitCompletion(const Input& input,bool holdEdge) noex
     if(!work||!retained||holdEdge||input.hold||feedback_.holdActive||feedback_.flushActive||recovery_.active){
         o.lastStationValid=false;return;
     }
-    double prefix=0.0;
-    if(nominal==Phase::ContourFinish){
-        Point8 a{},b{},center{};double length=0.0;
-        if(!NCG76OrbitContour::FinishLegAt(request_.geometry,layer,a,b,center,length,prefix))
+    double station=0.0;
+    if(NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry)){
+        const bool contour=request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour;
+        const unsigned pieceIndex=contour?layer:leg_.boundaryPiece;
+        const unsigned ring=contour?0U:layer;
+        NCG76SphereRuntimeGeometry::BoundaryPiece piece{},next{};
+        if(!NCG76SphereRuntimeGeometry::QuadrantPieceAt(request_.geometry,ring,pieceIndex,piece)||
+           !Detail::Positive(leg_.length)||leg_.position<0.0||leg_.position>leg_.length)
         {Fail(Fault::Numeric);return;}
+        double end=NCG76SphereRuntimeGeometry::QuadrantPathLength(request_.geometry,ring);
+        if(pieceIndex+1U<NCG76SphereRuntimeGeometry::QuadrantPieceCount(request_.geometry)){
+            if(!NCG76SphereRuntimeGeometry::QuadrantPieceAt(request_.geometry,ring,pieceIndex+1U,next))
+            {Fail(Fault::Numeric);return;}
+            end=next.prefix;
+        }
+        // Separately rounded prefix and geometric length need not add to the
+        // next canonical station. Map the acknowledged physical fraction into
+        // that exact span; endpoint identities close without fictitious gaps.
+        station=leg_.position==0.0?piece.prefix:leg_.position==leg_.length?end:
+            piece.prefix+(end-piece.prefix)*(leg_.position/leg_.length);
+    }else{
+        double prefix=0.0;
+        if(nominal==Phase::ContourFinish){
+            Point8 a{},b{},center{};double length=0.0;
+            if(!NCG76OrbitContour::FinishLegAt(request_.geometry,layer,a,b,center,length,prefix))
+            {Fail(Fault::Numeric);return;}
+        }
+        station=prefix+leg_.position;
     }
-    const double station=prefix+leg_.position;
-    const bool qualified=!history&&input.gapValid&&std::isfinite(input.signedGapSpeedMmMin)&&
-        input.signedGapSpeedMmMin>0.0&&leg_.speed>=0.0&&AtCommand(input.actualMCS);
-    if(o.lastStationValid){
-        if(!o.coverage.Observe(o.lastStation,station,qualified)){Fail(Fault::Numeric);return;}
-    }else if(!qualified&&!o.coverage.Observe(station,station,false)){Fail(Fault::Numeric);return;}
+    using NCG76OrbitCompletion::LossBit;
+    using NCG76OrbitCompletion::LossReason;
+    NCG76OrbitCompletion::LossMask reasons=history?LossBit(LossReason::History):0U;
+    const bool captureFirst=!o.diagnostic.firstLoss.available;
+    if(!(leg_.speed>=0.0))reasons|=LossBit(LossReason::Reverse);
+    if(o.physicalVoltageRule){
+        const bool valid=input.gapValid&&std::isfinite(input.gapVoltageV)&&o.voltageThresholdValid;
+        if(!valid)reasons|=LossBit(LossReason::GapInvalid);
+        else if(input.gapVoltageV<=o.voltageThresholdV)reasons|=LossBit(LossReason::VoltageNotOpen);
+        if(input.qualifiedShort)reasons|=LossBit(LossReason::QualifiedShort);
+        // LAG is an independent observation, not a loss of electrical clearance.
+        auto& diagnostic=o.diagnostic;
+        const auto& axes=request_.geometry.frame.translation.axisIdentity;
+        for(unsigned axis=0U;axis<6U;++axis)if(axes.exists[axis]){
+            const bool rotary=axes.nativeUnit[axis]!=1U;
+            const double tolerance=rotary?request_.rotaryToleranceDeg:request_.positionToleranceMm;
+            const double error=std::fabs(input.actualMCS[axis]-output_.commandMCS[axis]);
+            if(error>tolerance){
+                ++diagnostic.lagObservedTicks;
+                auto& lag=diagnostic.firstLag;
+                if(!lag.tick){
+                    lag.tick=input.tick;lag.circle=o.closedCircles;lag.bin=o.physicalCoverage.StationBin(station);
+                    lag.axis=static_cast<std::uint8_t>(axis);lag.axisAddress=axes.address[axis];lag.rotary=rotary;
+                    lag.axisError=error;lag.axisTolerance=tolerance;
+                }
+                break;
+            }
+        }
+        const double freshStart=(std::max)(o.lastStation,o.physicalCoverage.Frontier());
+        if(o.lastStationValid&&station>freshStart&&(reasons&LossBit(LossReason::VoltageNotOpen))&&
+           !diagnostic.firstLow.available){
+            auto& low=diagnostic.firstLow;
+            low.available=true;low.tick=input.tick;low.circle=o.closedCircles;
+            low.bin=o.physicalCoverage.StationBin(freshStart);low.voltageV=input.gapVoltageV;
+        }
+        if(!o.physicalCoverage.Observe(o.lastStationValid,o.lastStation,station,reasons,diagnostic))
+        {Fail(Fault::Numeric);return;}
+    }else{
+        if(!input.gapValid||!std::isfinite(input.signedGapSpeedMmMin))reasons|=LossBit(LossReason::GapInvalid);
+        else if(input.signedGapSpeedMmMin<=0.0)reasons|=LossBit(LossReason::DemandNonPositive);
+        if((!reasons||captureFirst)&&!AtCommand(input.actualMCS))reasons|=LossBit(LossReason::Tracking);
+        if(o.lastStationValid){
+            if(!o.coverage.ObserveReasons(o.lastStation,station,reasons,&o.diagnostic,input.signedGapSpeedMmMin)){Fail(Fault::Numeric);return;}
+        }else if(reasons&&!o.coverage.ObserveReasons(station,station,reasons,&o.diagnostic,input.signedGapSpeedMmMin)){Fail(Fault::Numeric);return;}
+    }
+    auto& first=o.diagnostic.firstLoss;
+    if(captureFirst&&first.available){
+        first.tick=input.tick;first.circle=o.closedCircles;
+        first.gapValid=input.gapValid&&std::isfinite(input.gapVoltageV)&&std::isfinite(input.signedGapSpeedMmMin);
+        if(first.gapValid){first.voltageV=input.gapVoltageV;first.demandMmMin=input.signedGapSpeedMmMin;}
+        if(first.reasons&LossBit(LossReason::Tracking)){
+            const auto& identity=request_.geometry.frame.translation.axisIdentity;
+            for(unsigned axis=0U;axis<6U;++axis)if(identity.exists[axis]){
+                const bool rotary=identity.nativeUnit[axis]!=1U;
+                const double tolerance=rotary?request_.rotaryToleranceDeg:request_.positionToleranceMm;
+                const double error=std::fabs(input.actualMCS[axis]-output_.commandMCS[axis]);
+                if(error>tolerance){
+                    first.axis=static_cast<std::uint8_t>(axis);first.rotary=rotary;
+                    first.axisError=error;first.axisTolerance=tolerance;break;
+                }
+            }
+        }
+    }
     o.lastStation=station;o.lastStationValid=true;
-    o.percent=o.attemptInvalid?0U:NCG76OrbitCompletion::Percent(o.qualifiedLength+o.coverage.QualifiedLength(),o.expectedLength);
+    o.percent=o.attemptInvalid?0U:o.QualifiedPercent(o.qualifiedLength+o.CurrentQualifiedLength());
     o.percentAvailable=true;o.state=NCG76OrbitCompletion::State::Inspecting;
     RefreshOrbitCompletionFeedback();
 }
@@ -64,14 +151,37 @@ inline void Cycle::ObserveOrbitCompletion(const Input& input,bool holdEdge) noex
 inline void Cycle::FinishOrbitInspectionCircle() noexcept
 {
     auto& o=orbitInspection_;
-    if(!o.active||!o.circleOpen||!std::isfinite(o.coverage.QualifiedLength())){Fail(Fault::Numeric);return;}
-    o.qualifiedLength+=o.coverage.QualifiedLength();++o.closedCircles;
+    if(!o.active||!o.circleOpen||!std::isfinite(o.CurrentQualifiedLength())){Fail(Fault::Numeric);return;}
+    if(o.physicalVoltageRule)o.physicalCoverage.Finish(o.diagnostic);
+    else o.coverage.FinishDiagnostics(o.diagnostic);
+    o.qualifiedLength+=o.CurrentQualifiedLength();++o.closedCircles;
     o.circleOpen=false;o.lastStationValid=false;
-    o.percent=o.attemptInvalid?0U:NCG76OrbitCompletion::Percent(o.qualifiedLength,o.expectedLength);
+    o.percent=o.attemptInvalid?0U:o.QualifiedPercent(o.qualifiedLength);
     o.percentAvailable=true;RefreshOrbitCompletionFeedback();
 }
 
-inline bool Cycle::BeginOrbitInspectionSweep(const Input&) noexcept
+// Initial growth and every later sweep meet at this same admitted rim point.
+inline bool Cycle::StartJoinedBottomLap(const Input& input) noexcept
+{
+    const auto& g=request_.geometry;
+    const bool sides=NCG76OrbitContour::IsStraightSideContour(g);
+    const auto phase=feedback_.nominalPhase;
+    const bool priorLap=phase==Phase::Orbit||(phase==Phase::ContourFinish&&
+        feedback_.layerIndex+1U==NCG76OrbitContour::FinishLegCount(g));
+    const bool growth=phase==Phase::ContourNominal&&feedback_.layerIndex+2U==NCG76OrbitContour::NominalLegCountFor(g);
+    Point8 seam{};Point3 tangent{},curvature{};
+    if(!NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g)||(!growth&&!priorLap)||
+       !Detail::Positive(leg_.length)||leg_.position!=leg_.length||leg_.speed!=0.0||
+       !(sides?NCG76OrbitContour::FinishVertexAt(g,0U,seam):
+               NCG76SphereRuntimeGeometry::CircleAt(g,0U,0.0,seam,tangent,curvature))||
+       output_.commandMCS!=leg_.end||leg_.end!=seam||!AtCommand(input.actualMCS))
+    {Fail(Fault::Numeric);return false;}
+    previousInspectionLap_=priorLap&&previousLegValid_;
+    feedback_.layerIndex=0U;feedback_.gapHistoryActive=false;
+    return StartNominal(sides?Phase::ContourFinish:Phase::Orbit);
+}
+
+inline bool Cycle::BeginOrbitInspectionSweep(const Input& input,bool atPerimeter) noexcept
 {
     auto& o=orbitInspection_;
     const bool contour=request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour;
@@ -89,13 +199,45 @@ inline bool Cycle::BeginOrbitInspectionSweep(const Input&) noexcept
        (!contour&&o.expectedCircles!=request_.geometry.circleLayerCount))
     {Fail(Fault::Numeric);return false;}
     o.active=true;o.attemptInvalid=false;o.percent=0U;o.percentAvailable=false;o.qualifiedLength=0.0;o.closedCircles=0U;o.lastStationValid=false;o.circleOpen=false;
+    o.physicalVoltageRule=request_.physicalZManual;
+    o.voltageThresholdValid=o.physicalVoltageRule&&input.gapValid&&std::isfinite(input.gapReferenceV)&&
+        input.gapReferenceV>=15.0&&input.gapReferenceV<=200.0;
+    o.voltageThresholdV=o.voltageThresholdValid?input.gapReferenceV:0.0;
+    o.diagnostic=NCG76OrbitCompletion::SweepDiagnostic{};
+    o.diagnostic.physicalVoltageRule=o.physicalVoltageRule;
+    o.diagnostic.voltageThresholdValid=o.voltageThresholdValid;
+    o.diagnostic.voltageThresholdV=o.voltageThresholdV;
     if(o.state!=NCG76OrbitCompletion::State::Retry)o.state=NCG76OrbitCompletion::State::Inspecting;
     if(contour&&NCG76OrbitContour::IsStraightSideContour(request_.geometry)){
-        if(!o.coverage.Begin(o.expectedLength)){Fail(Fault::Numeric);return false;}o.circleOpen=true;
+        if(!o.BeginCoverage(o.expectedLength)){Fail(Fault::Numeric);return false;}o.circleOpen=true;
     }
+    if(atPerimeter){
+        if(NCG76SphereRuntimeGeometry::HasJoinedBottomContour(request_.geometry))return StartJoinedBottomLap(input);
+        if(!leg_.circle||feedback_.nominalPhase!=Phase::Orbit||feedback_.layerIndex!=0U||
+           leg_.position!=leg_.length||leg_.speed!=0.0||leg_.end!=leg_.start||
+           output_.commandMCS!=leg_.end||!AtCommand(input.actualMCS))
+        {Fail(Fault::Numeric);return false;}
+        // NextNominal retained the physically completed ring for negative GAP.
+        previousInspectionLap_=previousLegValid_;
+        feedback_.gapHistoryActive=false;
+        return StartNominal(Phase::Orbit);
+    }
+    previousInspectionLap_=false;
     // Same canonical center-return identity as the H sweep. It is bound only
     // after exact endpoint/length/tangent equality, never by an approximate seam.
-    if(contour){
+    if(NCG76SphereRuntimeGeometry::HasJoinedBottomContour(request_.geometry)){
+        // The old sweep has already made its final radial return. Only a live
+        // criteria edit can reopen it here. Reverse that very radial to the seam.
+        Point8 rim{};Point3 tangent{},curvature{};
+        const auto& g=request_.geometry;
+        if(feedback_.nominalPhase!=Phase::ReturnCenter||leg_.circle||leg_.speed!=0.0||
+           leg_.position!=leg_.length||output_.commandMCS!=g.endMCS||leg_.end!=g.endMCS||
+           !AtCommand(input.actualMCS)||
+           !(NCG76OrbitContour::IsStraightSideContour(g)?NCG76OrbitContour::FinishVertexAt(g,0U,rim):
+                NCG76SphereRuntimeGeometry::CircleAt(g,0U,0.0,rim,tangent,curvature))||leg_.start!=rim)
+        {Fail(Fault::Numeric);return false;}
+        previousLegValid_=false;
+    }else if(contour){
         Point8 begin{},end{},center{};double length=0.0,prefix=0.0;Point3 direction{};
         bool canonical=NCG76OrbitContour::NominalLegAt(request_.geometry,Detail::NominalWorkEndIndex(request_.geometry),begin,end,center,length,prefix)&&
             std::memcmp(begin.data(),leg_.start.data(),sizeof(Point8))==0&&
@@ -112,20 +254,61 @@ inline bool Cycle::BeginOrbitInspectionSweep(const Input&) noexcept
     return StartNominal(contour?Phase::CircleEntry:Phase::InitialRetreat);
 }
 
-inline void Cycle::CompleteOrbitInspectionSweep(const Input& input) noexcept
+inline void Cycle::CaptureOrbitSweepDiagnostic(const Input& input,bool atPerimeter,bool accepted) noexcept
+{
+    auto& o=orbitInspection_;
+    auto& record=o.diagnostic;
+    record.session=request_.session;record.tick=input.tick;record.attempt=o.attempts+1ULL;
+    record.atPerimeter=atPerimeter;
+    record.sequence=lastOrbitSweepDiagnostic_.sequence+1ULL;
+    record.percentScaled=o.percent;record.targetScaled=LiveOrbitThresholdScaled();
+    record.accepted=accepted;record.invalidatedByHistory=o.attemptInvalid;
+    record.circles=o.closedCircles;record.requiredPasses=request_.orbitInspectionRounds;
+    record.qualifiedPasses=accepted?o.qualifiedPasses+1U:0U;record.retryLimit=LiveOrbitRetryLimit();
+    record.expectedMm=o.expectedLength;
+    const double rawQualified=(std::min)(o.qualifiedLength,o.expectedLength);
+    record.qualifiedMm=o.attemptInvalid?0.0:rawQualified;
+    record.historyDiscardedMm=o.attemptInvalid?rawQualified:0.0;
+    record.fullCircle=o.closedCircles==1U&&!NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry)&&
+        NCG76OrbitContour::IsCircleContour(request_.geometry);
+    const unsigned unseen=static_cast<unsigned>(NCG76OrbitCompletion::LossReason::Unobserved);
+    double markedLength=0.0;
+    for(unsigned r=0U;r<NCG76OrbitCompletion::LossReasonCount;++r){
+        markedLength+=record.lossMm[r];record.lossSectors|=record.reasonSectors[r];
+    }
+    if(!o.physicalVoltageRule&&record.reasonSectors[unseen])
+        record.lossMm[unseen]=(std::max)(0.0,o.expectedLength-rawQualified-markedLength);
+    lastOrbitSweepDiagnostic_=record;
+}
+
+inline void Cycle::CompleteOrbitInspectionSweep(const Input& input,bool atPerimeter) noexcept
 {
     auto& o=orbitInspection_;
     if(!o.active||o.circleOpen||o.closedCircles!=o.expectedCircles||
        !std::isfinite(o.qualifiedLength)||o.qualifiedLength<0.0||
        o.attempts==(std::numeric_limits<std::uint64_t>::max)())
     {Fail(Fault::Numeric);return;}
-    ++o.attempts;o.percent=o.attemptInvalid?0U:NCG76OrbitCompletion::Percent(o.qualifiedLength,o.expectedLength);o.percentAvailable=true;
+    if(!o.awaitingCenter){
+        o.percent=o.attemptInvalid?0U:o.QualifiedPercent(o.qualifiedLength);
+        o.percentAvailable=true;
+    }
+    // Threshold and retry changes queue while this sweep is active. Keep its
+    // frozen score in the execution ledger; the diagnostics have no authority.
     const bool accepted=o.percent>=LiveOrbitThresholdScaled();
+    const unsigned qualifiedAfter=accepted?o.qualifiedPasses+1U:0U;
+    const bool passed=qualifiedAfter==request_.orbitInspectionRounds;
+    const bool exhausted=!accepted&&LiveOrbitRetryLimit()&&o.failedSweeps>=LiveOrbitRetryLimit();
+    if(!o.awaitingCenter)CaptureOrbitSweepDiagnostic(input,atPerimeter,accepted);
+    if(atPerimeter&&!pendingLiveOrbitCriteria_&&(passed||exhausted)){
+        // Keep public completion evidence owned by the existing physical
+        // center proof. D, HOLD, E5 and a pending recipe edit can intervene.
+        o.awaitingCenter=true;feedback_.layerIndex=0U;
+        (void)StartNominal(Phase::ReturnCenter);return;
+    }
+    o.awaitingCenter=false;
     const auto qualifiedBefore=o.qualifiedPasses;
-    o.qualifiedPasses=accepted?o.qualifiedPasses+1U:0U;
-    // Preserve the completed-sweep decision when Begin resets live coverage,
-    // and when D later clears its current, unfinished percentage.
-    if(!accepted)++o.failedSweeps;
+    o.qualifiedPasses=qualifiedAfter;
+    ++o.attempts;if(!accepted)++o.failedSweeps;
     o.evaluation.failedAttempts=o.failedSweeps;
     o.evaluation.lastPercentScaled=o.percent;o.evaluation.lastQualifiedBefore=qualifiedBefore;
     o.evaluation.peakQualified=(std::max)(o.evaluation.peakQualified,o.qualifiedPasses);
@@ -136,7 +319,7 @@ inline void Cycle::CompleteOrbitInspectionSweep(const Input& input) noexcept
     if(pendingLiveOrbitCriteria_&&!machiningTime_.totalExpired&&!feedback_.timeLimitReached){
         o.active=false;
         if(!ApplyPendingLiveOrbitCriteria()){Fail(Fault::Numeric);return;}
-        (void)BeginOrbitInspectionSweep(input);return;
+        (void)BeginOrbitInspectionSweep(input,atPerimeter);return;
     }
     if(o.qualifiedPasses==request_.orbitInspectionRounds){
         o.active=false;o.state=NCG76OrbitCompletion::State::Passed;
@@ -152,7 +335,7 @@ inline void Cycle::CompleteOrbitInspectionSweep(const Input& input) noexcept
         leg_.speed=leg_.accelerationNow=0.0;RefreshOutput();return;
     }
     o.state=accepted?NCG76OrbitCompletion::State::Inspecting:NCG76OrbitCompletion::State::Retry;
-    (void)BeginOrbitInspectionSweep(input);
+    (void)BeginOrbitInspectionSweep(input,atPerimeter);
 }
 
 inline void Cycle::RefreshMachiningTimeFeedback() noexcept
@@ -202,7 +385,9 @@ inline void Cycle::RefreshMachiningTimeFeedback() noexcept
 // through braking; a returned flush/history checkpoint precedes G76's center.
 inline void Cycle::BeginTimeLimitStop(const Input& input) noexcept
 {
-    if(feedback_.flushActive)return; // its already admitted return must drain
+    // D waits for an issued wash and for its retained historical return to
+    // reach the parked historical leg before starting the timed exit.
+    if(feedback_.flushActive||(feedback_.gapHistoryActive&&returnGapWork_.active))return;
     if(leg_.speed!=0.0)(void)StartBrake(Phase::TimeLimitBrake);
     else StartSettle(Phase::TimeLimitSettle,SettleAction::TimedStop,input);
 }
@@ -226,6 +411,15 @@ inline void Cycle::ContinueTimedStop(const Input& input) noexcept
         feedback_.phase=Phase::TimedHistoryReturn;RefreshOutput();return;
     }
     if(feedback_.gapHistoryActive){Fail(Fault::Numeric);return;}
+    if(returnGapWork_.active){
+        double position=0.0,speed=0.0,acceleration=0.0;
+        if(!ProjectReturnLeg(returnGapWork_.pathLeg,position,speed,acceleration)||speed!=0.0||
+           !InsideTravel(output_.commandMCS)){Fail(Fault::TravelLimit);return;}
+        // D stops on the already-admitted return path, not an invented
+        // nominal endpoint. Keep its canonical/return evidence for the adapter.
+        machiningTime_.endpoint=output_.commandMCS;machiningTime_.endpointReady=true;
+        CompleteTimed(input);return;
+    }
     Point8 endpoint=output_.commandMCS;
     const bool contour=request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour;
     const bool g76=contour||request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere;
@@ -288,7 +482,7 @@ inline bool Cycle::UpdateMachiningTime(const Input& input,std::uint64_t deltaUs,
             if(feedback_.finishRequiredCount){feedback_.finishActive=false;
                 feedback_.finishPhase=static_cast<std::uint8_t>(FinishPhase::StoppedByTime);}
             const bool history=feedback_.gapHistoryActive&&
-                (feedback_.phase==Phase::GapHistory||
+                (feedback_.flushActive||returnGapWork_.active||feedback_.phase==Phase::GapHistory||
                  (feedback_.phase==Phase::GapHistorySettle&&settleAction_==SettleAction::RestoreGapHistory));
             machiningTime_.historyReturn=history;
             if(feedback_.gapHistoryActive&&!history)feedback_.gapHistoryActive=false;
@@ -300,9 +494,9 @@ inline bool Cycle::UpdateMachiningTime(const Input& input,std::uint64_t deltaUs,
         const bool endpoint=leg_.position==leg_.length&&leg_.length>0.0&&leg_.speed==0.0;
         const bool endpointProof=endpoint&&input.physicalSettled&&input.zeroFinalSend&&
             input.zeroSendTick<input.tick&&input.tick-input.zeroSendTick==1ULL&&AtCommand(input.actualMCS);
-        const bool work=Detail::IsFlushWorkPhase(feedback_.phase,feedback_.layerIndex,NCG76OrbitContour::FinishLegCount(request_.geometry),Detail::NominalWorkEndIndex(request_.geometry))||
-            (feedback_.phase==Phase::Settle&&Detail::IsFlushWorkPhase(feedback_.nominalPhase,feedback_.layerIndex,NCG76OrbitContour::FinishLegCount(request_.geometry),Detail::NominalWorkEndIndex(request_.geometry)));
-        const bool moving=Detail::IsFlushWorkPhase(feedback_.phase,feedback_.layerIndex,NCG76OrbitContour::FinishLegCount(request_.geometry),Detail::NominalWorkEndIndex(request_.geometry))&&leg_.speed>=0.0&&
+        const bool work=MachiningWorkPhase(feedback_.phase)||
+            (feedback_.phase==Phase::Settle&&MachiningWorkPhase(feedback_.nominalPhase));
+        const bool moving=MachiningWorkPhase(feedback_.phase)&&leg_.speed>=0.0&&
             leg_.position<leg_.length&&AtCommand(input.actualMCS);
         if(held)reason=returning?PauseReason::Returning:PauseReason::Hold;
         else if(feedback_.flushActive)reason=PauseReason::Flush;

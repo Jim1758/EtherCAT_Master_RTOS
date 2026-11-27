@@ -7,9 +7,14 @@
 // each NC/Motion lane still admits its own exact modes and process scope.
 // EDM273 adds the vector mode identities through the existing complete-contour
 // geometry. Their target-axis/K/Q contract is shared with the corresponding
-// shape; directional clipping and quadrant semantics are not implemented.
+// shape. Physical G76 quadrant clipping is applied by the separate immutable
+// quadrant geometry service; UnitBoundary itself remains the full contour.
 namespace NCG76Mode
 {
+inline bool ContourRetreatAllowed(double mode,bool physical) noexcept
+{
+    return mode==0.0||mode==2.0||(physical&&(mode==3.0||mode==4.0));
+}
 enum class Family : std::uint8_t { Invalid, Taper, HoleExpansion, FixedRadius };
 enum class Shape : std::uint8_t { Invalid, Circle, Square, Diamond, Polygon };
 struct Definition

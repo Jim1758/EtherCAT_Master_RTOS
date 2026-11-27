@@ -17,7 +17,8 @@ constexpr bool DischargeExecutionReleased=false;
 enum class Role : std::uint8_t
 { Nominal, NominalSettle, NominalBrake, HoldReturn, HoldOrResumeSettle,
   HeldAtStart, Resume, ResumeBrake, Complete,
-  FlushBrake, FlushSettle, Flush, FlushHoldBrake, GapHistorySettle, GapHistory };
+  FlushBrake, FlushSettle, Flush, FlushHoldBrake, GapHistorySettle, GapHistory,
+  ReturnGapWork, HeldAtCapturedPoint };
 
 struct Envelope
 {
@@ -52,7 +53,7 @@ inline bool NominalStage(NCG76SphereCycle::Phase phase,NCG76SpherePath::Stage& s
 // controller, output or history state. Ordinary failure withdraws the envelope;
 // overlapping inputs/output are rejected untouched to preserve the inputs.
 inline bool Observe(const NCG76SpherePath::Descriptor& path,
-    const NCG76SphereCycle::Feedback& feedback,Envelope& output) noexcept
+    const NCG76SphereCycle::Feedback& feedback,Envelope& output,bool auxiliaryWork=false) noexcept
 {
     // EDM359: the D-completion return has its own exact endpoint proof; it
     // is not the authored nominal end station used by this display envelope.
@@ -65,13 +66,16 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
     if(!NCG76SpherePath::Detail::Shape(path)||!feedback.session||!feedback.tick||
        feedback.fault!=NCG76SphereCycle::Fault::None||feedback.completedLayers>path.layerCount)return false;
     const bool stationary=path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line&&path.geometry.travelMm==0.0;
+    const bool historicalReturn=auxiliaryWork&&path.geometry.frame.physicalZManual&&
+        path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+        NCG76SphereCycle::HasParkedContourHistory(feedback);
     const bool stationaryRecovery=stationary&&feedback.holdRecoveryEnabled&&feedback.holdActive&&
-        (NCG76SphereCycle::Detail::IsRecovery(feedback.phase)||feedback.phase==P::HeldAtStart);
+        (NCG76SphereCycle::Detail::IsRecovery(feedback.phase)||NCG76SphereCycle::IsHeldPhase(feedback.phase));
     if(stationary&&!stationaryRecovery&&(feedback.nominalPhase!=P::InitialDepth||feedback.nominalLengthMm!=0.0||
         feedback.nominalProgressMm!=0.0||feedback.speedMmS!=0.0||feedback.signedSpeedMmS!=0.0||
         feedback.flushActive||feedback.gapHistoryActive||
         (feedback.phase!=P::Settle&&feedback.phase!=P::HoldSettle&&
-         feedback.phase!=P::HeldAtStart&&feedback.phase!=P::Complete)))return false;
+         !NCG76SphereCycle::IsHeldPhase(feedback.phase)&&feedback.phase!=P::Complete)))return false;
     Envelope e{};e.phase=feedback.phase;e.session=feedback.session;e.tick=feedback.tick;
     e.suspended=IsSuspended(feedback);
     e.holdSequence=feedback.holdSequence;e.resumeSequence=feedback.resumeSequence;
@@ -84,6 +88,16 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
         case P::Settle:
             if(feedback.holdActive||feedback.held)return false;
             e.role=Role::NominalSettle;e.atNominalPath=true;break;
+        case P::ReturnGapMachining:
+            // The work leg is the actual retained return route. Feedback's
+            // nominal cursor remains the parked original-path checkpoint,
+            // and must never be presented as this off-path command position.
+            if(!feedback.gapMotionEnabled||feedback.holdActive||feedback.held||
+               (feedback.gapHistoryActive&&!historicalReturn)||feedback.finishActive||
+               !std::isfinite(feedback.phaseProgressMm)||!std::isfinite(feedback.phaseLengthMm)||
+               feedback.phaseLengthMm<=0.0||feedback.phaseProgressMm<0.0||
+               feedback.phaseProgressMm>feedback.phaseLengthMm)return false;
+            e.role=Role::ReturnGapWork;e.checkpointSaved=true;e.atNominalPath=false;break;
         case P::HoldBrake:e.role=Role::NominalBrake;e.atNominalPath=!feedback.gapHistoryActive;break;
         case P::HoldToCenter:case P::HoldToStart:e.role=Role::HoldReturn;break;
         case P::HoldSettle:e.role=Role::HoldOrResumeSettle;break;
@@ -91,6 +105,14 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
         case P::RecoverySettle:e.role=Role::HoldOrResumeSettle;break;
         case P::RecoveryMove:case P::InspectionJog:case P::InspectionJogBrake:
         case P::InspectionJogReturn:e.role=Role::HoldReturn;break;
+        case P::HeldAtCapturedPoint:{
+            using K=NCG76SphereRuntimeGeometry::Kind;
+            const bool physicalOrbit=path.geometry.frame.physicalZManual&&
+                (path.geometry.kind==K::OrbitContour||path.geometry.kind==K::Sphere);
+            if(!feedback.held||feedback.inspectionJogActive||
+               !NCG76SphereCycle::HasCapturedHoldRoute(feedback,physicalOrbit)||
+               feedback.speedMmS!=0.0||feedback.signedSpeedMmS!=0.0||feedback.gapApplied)return false;
+            e.role=Role::HeldAtCapturedPoint;break;}
         case P::HeldAtStart:
             if(!feedback.held)return false;
             e.role=Role::HeldAtStart;break;
@@ -100,7 +122,8 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
             if(!feedback.flushActive||feedback.holdActive||feedback.held)return false;
             e.role=Role::FlushBrake;e.atNominalPath=true;break;
         case P::FlushSettle:
-            if(!feedback.flushActive||feedback.holdActive||feedback.held)return false;
+            if((!feedback.flushActive&&(!historicalReturn||feedback.speedMmS!=0.0||feedback.signedSpeedMmS!=0.0))||
+               feedback.holdActive||feedback.held)return false;
             e.role=Role::FlushSettle;e.checkpointSaved=feedback.flushCheckpointSaved;
             e.atNominalPath=!feedback.flushCheckpointSaved;break;
         case P::FlushLift:case P::FlushReturn:case P::FlushToCenter:case P::FlushFromCenter:
@@ -124,12 +147,22 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
             feedback.phase==P::FlushLift||feedback.phase==P::FlushReturn||feedback.phase==P::FlushToCenter||
             feedback.phase==P::FlushFromCenter||feedback.phase==P::FlushPathRetreat||feedback.phase==P::FlushPathReturn;
         const bool history=feedback.phase==P::GapHistorySettle||feedback.phase==P::GapHistory;
-        if(!flush&&!history&&feedback.phase!=P::Settle&&feedback.phase!=P::Complete){
+        if(!flush&&!history&&feedback.phase!=P::Settle&&feedback.phase!=P::Complete&&
+           feedback.phase!=P::ReturnGapMachining){
             if(!feedback.holdActive)return false;
             e.checkpointSaved=feedback.phase!=P::HoldBrake;
         }
     }
     if(feedback.gapHistoryActive){e.checkpointSaved=true;e.atNominalPath=false;}
+    // The RT-owned auxiliary context persists through a subsequent local
+    // flush or HOLD. Their phase names alone cannot identify an off-path
+    // checkpoint, so the optional observation flag keeps it distinct from
+    // the still valid, parked canonical cursor below. It grants no motion.
+    if(auxiliaryWork||feedback.phase==P::ReturnGapMachining){
+        if(stationary||!feedback.gapMotionEnabled||feedback.phase==P::Complete||
+           (feedback.gapHistoryActive&&!historicalReturn))return false;
+        e.atNominalPath=false;e.checkpointSaved=true;
+    }
     NCG76SpherePath::Cursor cursor{};
     if(feedback.phase==P::Complete){
         if(NCG76SpherePath::MakeCursorByFraction(path,S::Complete,path.layerCount,0.0,cursor)!=
@@ -151,9 +184,18 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
            !std::isfinite(feedback.nominalProgressMm)||!std::isfinite(feedback.nominalLengthMm)||
            (stationary?feedback.nominalLengthMm!=0.0:feedback.nominalLengthMm<=0.0)||feedback.nominalProgressMm<0.0||
            feedback.nominalProgressMm>feedback.nominalLengthMm)return false;
-        const double fraction=stationary?0.0:feedback.nominalProgressMm==feedback.nominalLengthMm?1.0:
-            feedback.nominalProgressMm/feedback.nominalLengthMm;
-        const auto cursorStatus=NCG76SpherePath::MakeCursorByFraction(path,stage,feedback.layerIndex,fraction,cursor);
+        // A live inspection edit may reach NC after the terminal center return
+        // already started. The ensuing physical re-entry retraces that terminal
+        // spoke. Only the read-only position is projected onto its reverse.
+        const bool reentry=stage==S::CircleEntry&&NCG76SphereRuntimeGeometry::HasJoinedBottomContour(path.geometry);
+        const double localProgress=reentry?feedback.nominalLengthMm-feedback.nominalProgressMm:feedback.nominalProgressMm;
+        if(reentry)stage=S::ReturnCenter;
+        const double fraction=stationary?0.0:localProgress==feedback.nominalLengthMm?1.0:
+            localProgress/feedback.nominalLengthMm;
+        const bool sectorOrbit=sphere&&NCG76SphereRuntimeGeometry::QuadrantRestricted(path.geometry)&&stage==S::Orbit;
+        const unsigned pieceIndex=sectorOrbit?feedback.nominalPieceIndex:NCG76SphereRetreat::NoPiece;
+        if(sectorOrbit&&pieceIndex>=NCG76SphereRuntimeGeometry::QuadrantPieceCount(path.geometry))return false;
+        const auto cursorStatus=NCG76SpherePath::MakeCursorByFraction(path,stage,feedback.layerIndex,fraction,cursor,pieceIndex);
         if(cursorStatus!=NCG76SpherePath::Status::Ok){
             // A captured nominal stop retains its raw scalar while HOLD/JOG
             // traverses elsewhere, and on the first restored nominal tick.
@@ -171,7 +213,7 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
                 feedback.phaseProgressMm==feedback.nominalProgressMm&&
                 feedback.phaseLengthMm==feedback.nominalLengthMm;
             const bool holdPhase=feedback.phase==P::RecoveryBrake||feedback.phase==P::RecoverySettle||
-                feedback.phase==P::RecoveryMove||feedback.phase==P::HeldAtStart||
+                feedback.phase==P::RecoveryMove||NCG76SphereCycle::IsHeldPhase(feedback.phase)||
                 feedback.phase==P::InspectionJog||feedback.phase==P::InspectionJogBrake||
                 feedback.phase==P::InspectionJogReturn;
             const bool capturedHold=feedback.holdRecoveryEnabled&&feedback.holdActive&&
@@ -183,14 +225,14 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
             if(cursorStatus!=NCG76SpherePath::Status::PrecisionLoss||feedback.gapHistoryActive||
                !std::isfinite(feedback.speedMmS)||!std::isfinite(feedback.signedSpeedMmS)||
                !(stoppedNominal||stoppedBeforeFlushCapture||capturedHold||capturedFlush))return false;
-            const auto retreatStage=NCG76SphereCycle::RecoveryNominalStage(feedback.nominalPhase);
+            const auto retreatStage=NCG76SphereCycle::RecoveryNominalStage(reentry?P::ReturnCenter:feedback.nominalPhase);
             NCG76SphereRetreat::Span span{};NCG76SpherePath::Point8 canonical{},center{};double station=0.0;
-            if(!NCG76SphereRetreat::GetSpan(path.geometry,retreatStage,feedback.layerIndex,span)||
+            if(!NCG76SphereRetreat::GetSpan(path.geometry,retreatStage,feedback.layerIndex,span,pieceIndex)||
                !NCG76SphereRetreat::Evaluate(path.geometry,span,fraction,canonical,center)||
                !NCG76SphereCycle::ResolveStoppedRecoveryStation(path.geometry,retreatStage,
-                   feedback.layerIndex,feedback.nominalProgressMm,feedback.nominalLengthMm,0.0,canonical,station))return false;
+                   feedback.layerIndex,localProgress,feedback.nominalLengthMm,0.0,canonical,station,pieceIndex))return false;
             const double projectedFraction=NCG76SphereRetreat::Fraction(span,station);
-            if(NCG76SpherePath::MakeCursorByFraction(path,stage,feedback.layerIndex,projectedFraction,cursor)!=
+            if(NCG76SpherePath::MakeCursorByFraction(path,stage,feedback.layerIndex,projectedFraction,cursor,pieceIndex)!=
                 NCG76SpherePath::Status::Ok)return false;
         }
         if(contour&&stage!=S::ContourNominal)e.layerRadiusMm=path.geometry.radiusMm;

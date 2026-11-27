@@ -18,8 +18,9 @@
 // No function here arms a process, writes a PLC output, or grants execution.
 //
 // Phase 1 accepts G21 only. R is radius in mm; K is layer spacing in mm, NEVER
-// the contour angle used by older P modes. F is an explicit positive mm/min
-// literal. The selected radius law is Linear: rho(s)=max(0,R-s), with the
+// the contour angle used by older P modes. F, when present, is a positive
+// mm/min literal. An omitted F is resolved from the bound machining profile.
+// The selected radius law is Linear: rho(s)=max(0,R-s), with the
 // planner owning s=i*K and its exact terminal s=R rule. No NC word selects a
 // different law. EDM286: omitted B inherits the last COMMITTED B in the same
 // run/cache/owner scope. With no usable committed source it is unresolved, never
@@ -82,6 +83,7 @@ struct Words
     double layerStepMm = 0.0;
     double feedMmMin = 0.0;
     unsigned requestedB = 0U;
+    unsigned quadrantMask = NCG76QuadrantPolicy::FullMask;
     bool explicitB = false;
     bool inheritedB = false;
     ModalB inheritedBSource{};
@@ -127,7 +129,7 @@ inline bool ExactG76(const std::string& expression) noexcept
 inline bool AllowedAddress(char word) noexcept
 {
     return word == 'N' || word == 'P' || word == 'R' || word == 'K' ||
-        word == 'F' || word == 'B' || word == 'X' || word == 'Y' || word == 'Z' ||
+        word == 'F' || word == 'B' || word == 'X' || word == 'Y' || word == 'Z' || word == 'J' ||
         word == 'L' || word == NCMachiningTimePolicy::TotalAddress || word == NCMachiningTimePolicy::AdditionalAddress;
 }
 }
@@ -135,7 +137,8 @@ inline bool AllowedAddress(char word) noexcept
 // The real parser and prepared-block literal resolver remain the only syntax
 // and numeric sources. Complete hidden-field checks precede interpretation.
 // Failure clears output; parsed strings are never modified.
-inline Status Decode(const NCParsedBlock& parsed, const ModalB& inherited, Words& output) noexcept
+inline Status Decode(const NCParsedBlock& parsed, const ModalB& inherited, Words& output,
+    bool physicalGap=false) noexcept
 {
     const ModalB frozenModal = inherited;
     output = Words{};
@@ -163,20 +166,24 @@ inline Status Decode(const NCParsedBlock& parsed, const ModalB& inherited, Words
         !Detail::ExactG76(parsed.gExpressions[0])) return Status::NonLiteral;
     if (!literal.hasG || literal.gCode != 76 || literal.gCodes[0] != 76 ||
         !literal.has('P') || literal.val('P') != static_cast<double>(ModeP) ||
-        !literal.has('R') || !literal.has('K') || !literal.has('F') ||
+        !literal.has('R') || !literal.has('K') ||
         !(literal.has('X') || literal.has('Y') || literal.has('Z')))
         return Status::UnsupportedBlock;
     std::uint32_t inspectionRounds=0U;
-    if(!NCOrbitCompletionPolicy::Decode(parsed,literal,inspectionRounds))return Status::InvalidProcessOption;
+    if(!NCOrbitCompletionPolicy::Decode(parsed,literal,inspectionRounds,physicalGap))return Status::InvalidProcessOption;
     NCMachiningTime::Config timing{};
-    if(!NCMachiningTimePolicy::Decode(parsed,literal,timing))return Status::InvalidProcessOption;
-    if (!(literal.val('R') > 0.0) || !(literal.val('K') > 0.0) || !(literal.val('F') > 0.0))
+    if(!NCMachiningTimePolicy::Decode(parsed,literal,timing,physicalGap))return Status::InvalidProcessOption;
+    if (!(literal.val('R') > 0.0) || !(literal.val('K') > 0.0) ||
+        (literal.has('F') && (!std::isfinite(literal.val('F')) || literal.val('F') <= 0.0 ||
+          (physicalGap && literal.val('F') > NCG76Sphere::MaximumNativeFeedMmMin))))
         return Status::InvalidScalar;
     if (literal.has('B') && (literal.val('B') < 0.0 || literal.val('B') > 4.0 ||
         std::floor(literal.val('B')) != literal.val('B')))
         return Status::InvalidProcessOption;
     if (!literal.has('B') && !ValidModalB(frozenModal)) return Status::UnresolvedModalB;
     Words candidate{};
+    if(!NCG76QuadrantPolicy::Resolve(literal.val('P'),physicalGap,literal.has('J'),literal.val('J'),
+        candidate.quadrantMask))return Status::InvalidProcessOption;
     candidate.authored = literal;
     for (unsigned axis = 0U; axis < 3U; ++axis)
     {
@@ -198,9 +205,9 @@ inline Status Decode(const NCParsedBlock& parsed, const ModalB& inherited, Words
 }
 
 // Compatibility entry point: an explicit B is required without modal context.
-inline Status Decode(const NCParsedBlock& parsed, Words& output) noexcept
+inline Status Decode(const NCParsedBlock& parsed, Words& output, bool physicalGap=false) noexcept
 {
-    return Decode(parsed, ModalB{}, output);
+    return Decode(parsed, ModalB{}, output, physicalGap);
 }
 
 // Snapshot and start are frozen before clearing output, so rebuilding from
@@ -209,24 +216,29 @@ inline Status Decode(const NCParsedBlock& parsed, Words& output) noexcept
 // limits, native mapping and eventual execution authorization remain separate.
 inline Status Build(const NCParsedBlock& parsed, const NCTranslationSnapshot& snapshot,
     const NCG76SphereCoordinates::Point8& acceptedStartMCS, const ModalB& inherited,
-    Receipt& output) noexcept
+    Receipt& output, bool physicalGap=false, double parameterFeedMmMin=0.0) noexcept
 {
     const NCTranslationSnapshot frozenSnapshot = snapshot;
     const NCG76SphereCoordinates::Point8 frozenStart = acceptedStartMCS;
     const ModalB frozenModal = inherited;
     Detail::ClearReceipt(output);
     Words words{};
-    const Status sourceStatus = Decode(parsed, frozenModal, words);
+    const Status sourceStatus = Decode(parsed, frozenModal, words, physicalGap);
     if (sourceStatus != Status::Ok) return sourceStatus;
     if (words.inheritedB && frozenModal.current.run != frozenSnapshot.runToken)
         return Status::UnresolvedModalB;
     if (frozenSnapshot.unitsMode != 21) return Status::UnsupportedUnits;
+    // Physical geometry uses the frozen process envelope. An authored F remains
+    // in words for the independent cap on machining motion.
+    const double feedMmMin = physicalGap || !words.authored.has('F') ? parameterFeedMmMin : words.feedMmMin;
+    if (!std::isfinite(feedMmMin) || feedMmMin <= 0.0 ||
+        (physicalGap && feedMmMin > NCG76Sphere::MaximumNativeFeedMmMin)) return Status::InvalidScalar;
     // The production caller owns this receipt in its heap workspace. Keep the
     // nested coordinate output there instead of in another stack receipt.
-    if (NCG76SphereCoordinates::BuildFrame(frozenSnapshot, frozenStart, output.frame) !=
+    if (NCG76SphereCoordinates::BuildFrame(frozenSnapshot, frozenStart, output.frame, physicalGap) !=
         NCG76SphereCoordinates::Status::Ok ||
         NCG76SphereCoordinates::BuildInput(output.frame, words.authoredXYZ, words.targetMask,
-            words.radiusMm, words.layerStepMm, words.feedMmMin, NCG76Sphere::RadiusLaw::Linear,
+            words.radiusMm, words.layerStepMm, feedMmMin, NCG76Sphere::RadiusLaw::Linear,
             output.input) != NCG76SphereCoordinates::Status::Ok)
     { Detail::ClearReceipt(output);return Status::CoordinateRejected; }
     output.words = words;
@@ -235,8 +247,9 @@ inline Status Build(const NCParsedBlock& parsed, const NCTranslationSnapshot& sn
 }
 
 inline Status Build(const NCParsedBlock& parsed, const NCTranslationSnapshot& snapshot,
-    const NCG76SphereCoordinates::Point8& acceptedStartMCS, Receipt& output) noexcept
+    const NCG76SphereCoordinates::Point8& acceptedStartMCS, Receipt& output,
+    bool physicalGap=false, double parameterFeedMmMin=0.0) noexcept
 {
-    return Build(parsed, snapshot, acceptedStartMCS, ModalB{}, output);
+    return Build(parsed, snapshot, acceptedStartMCS, ModalB{}, output, physicalGap, parameterFeedMmMin);
 }
 }

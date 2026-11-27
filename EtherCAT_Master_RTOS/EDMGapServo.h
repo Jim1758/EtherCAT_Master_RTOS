@@ -216,6 +216,14 @@ namespace EDMGapServo
         // checks age/cadence; repeating a sequence never accumulates dwell time.
         void Reset() noexcept { *this = ShortDetector{}; }
 
+        // A missing source interval provides no consecutive dwell samples.
+        // Preserve the short latch and sequence high-water mark.
+        void InterruptDwell() noexcept
+        {
+            if (m_state == ShortState::Entering) m_state = ShortState::Clear;
+            else if (m_state == ShortState::Exiting) m_state = ShortState::Active;
+        }
+
         ShortResult Step(const Profile& profile, const Sample& sample, bool machining) noexcept
         {
             const bool enabled = machining ? profile.shortMachiningEnabled : profile.shortIdleEnabled;

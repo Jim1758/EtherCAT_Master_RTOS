@@ -7,16 +7,17 @@
 #include "EDMCoordinatedGapSource.h"
 #include "EDMGapServo.h"
 #include "EDMFlushPlan.h"
+#include "EDMProcessProfile.h"
 #include "EDME5WorkTimer386.h"
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
 
-// EDM293/382: live RT process observation, SIM by default; explicit physical
-// Z mode consumes a qualified ADC frame. This observer never
+// EDM293/382: live RT process observation, SIM by default; an explicitly
+// admitted physical path consumes a qualified ADC frame. This observer never
 // commands motion, changes a PID bank, writes PLC outputs or permits discharge.
-// Its E5 counters are SIMULATED eligible work, never actual discharge time.
+// E5 is the configured GAP-qualified work clock, not an independent pulse measurement.
 // A due request is a candidate checkpoint, not a stopped anchor or completion.
 // EDM294: the independent AIR cycle may consume a scoped request, prove its
 // own stopped anchor and return, then acknowledge that exact request on RT.
@@ -66,7 +67,9 @@ struct Config
     bool flushAxisLimitsEnabled=false;
     // E5-only gate: raw GAP servo and D/H clocks remain independent.
     EDM386E5::Profile e5WorkTimer{};
-
+    std::uint32_t shortRetreatBoundaryTimeoutMs=3000U;
+    std::uint32_t maxMissedPdoCycles=EDM20::DefaultMaxMissedPdoCycles;
+    std::int64_t recipeFlushHeightLimitScaled=-1LL;
 };
 inline bool Disabled(const Config& c) noexcept{return !c.enabled;}
 enum class FeedRole : std::uint8_t { Unavailable, Cutting, Orbit };
@@ -111,8 +114,17 @@ inline bool ProfileCeiling(const Config& c,double& ceiling) noexcept
     ceiling=maximum;return true;
 }
 }
+inline std::uint64_t MaximumResolvedFlushHeightScaled(const Config& c) noexcept
+{
+    if(c.recipeFlushHeightLimitScaled>=0LL)return static_cast<std::uint64_t>(c.recipeFlushHeightLimitScaled);
+    return c.parameterFeeds?10000000ULL:2000000ULL;
+}
 inline bool Valid(const Config& c) noexcept
 {
+    if(c.recipeFlushHeightLimitScaled< -1LL||
+       (c.recipeFlushHeightLimitScaled>=0LL&&
+        (!c.enabled||!c.physicalZManual||!c.orbitFeedsEnabled||c.parameterFeeds)))return false;
+    if(c.shortRetreatBoundaryTimeoutMs>600000U || c.maxMissedPdoCycles>EDM20::MaximumMissedPdoCycles)return false;
     if(!EDM386E5::Valid(c.e5WorkTimer)||(!c.enabled&&c.e5WorkTimer.mode!=0U))return false;
     if(c.e5WorkTimer.mode==1U){
         const double shortFloor=c.curve.shortMachiningEnabled?
@@ -128,7 +140,15 @@ inline bool Valid(const Config& c) noexcept
             if(!c.enabled||!std::isfinite(v)||v<=0.0||!std::isfinite(acc)||acc<=0.0||!std::isfinite(dec)||dec<=0.0)return false;
         }else if(v!=0.0||acc!=0.0||dec!=0.0)return false;
     }
-    if(c.physicalZManual&&(!c.enabled||!c.signedMotionEnabled||!c.parameterFeeds||c.orbitFeedsEnabled))return false;
+    // Source selection is independent of geometry. The admission owner binds
+    // either Line/Arc parameter feeds or the validated G76 cutting/orbit roles.
+    // Both roles, or neither, cannot identify a physical machining contract.
+    if(c.physicalZManual&&(!c.enabled||!c.signedMotionEnabled||c.parameterFeeds==c.orbitFeedsEnabled||
+       (c.flushMotionEnabled&&!c.independentFeedsEnabled)))return false;
+    if(c.physicalZManual&&c.orbitFeedsEnabled){
+        double pumpCeiling=0.0;
+        if(!ParameterFeedDetail::ProfileCeiling(c,pumpCeiling))return false;
+    }
     if(c.orbitFeedsEnabled){
         if(!c.enabled||!c.signedMotionEnabled||c.parameterFeeds||
            !std::isfinite(c.orbitScaleMmPerVoltMin)||c.orbitScaleMmPerVoltMin<0.001||
@@ -163,12 +183,15 @@ inline bool Valid(const Config& c) noexcept
     if(c.deepFlushEnabled){
         double expectedHeight=0.0;
         if(!c.independentFeedsEnabled||c.deepFlushCycleInterval==0U||c.deepFlushCycleInterval>20U||
-            !NCG76SphereDeepFlush::ResolveHeight(c.jumpHeightMm,c.deepFlushHeightMultiplier,expectedHeight,c.parameterFeeds?10.0:2.0)||
+            !NCG76SphereDeepFlush::ResolveHeight(c.jumpHeightMm,c.deepFlushHeightMultiplier,
+                MaximumResolvedFlushHeightScaled(c),expectedHeight)||
             c.deepFlushHeightMm!=expectedHeight)return false;
     }else if(c.deepFlushCycleInterval!=0U||c.deepFlushHeightMultiplier!=0.0||c.deepFlushHeightMm!=0.0)return false;
     if(Disabled(c))return true;
     return EDMGapServo::ValidateProfile(c.curve)&&EDM130::ValidWorkTime(c.workTimeUs)&&
-        c.recipeGeneration&&c.tuningGeneration&&std::isfinite(c.jumpHeightMm)&&c.jumpHeightMm>=0.0&&c.jumpHeightMm<=1000.0&&
+        c.recipeGeneration&&c.tuningGeneration&&std::isfinite(c.jumpHeightMm)&&c.jumpHeightMm>=0.0&&
+        c.jumpHeightMm<=(c.recipeFlushHeightLimitScaled<0LL?1000.0:
+            static_cast<double>(c.recipeFlushHeightLimitScaled)/NCG76SphereDeepFlush::Scale)&&
         std::isfinite(c.jumpSpeedPercent)&&c.jumpSpeedPercent>0.0&&c.jumpSpeedPercent<=100.0&&
         std::isfinite(c.machiningOverridePercent)&&c.machiningOverridePercent>=0.0&&c.machiningOverridePercent<=100.0&&
         std::isfinite(c.referenceV)&&c.referenceV>=15.0&&c.referenceV<=200.0;
@@ -179,6 +202,27 @@ inline bool ResolveParameterMotionCeiling(const Config& c,double& ceiling) noexc
 {
     ceiling=0.0;
     return c.parameterFeeds&&Valid(c)&&ParameterFeedDetail::ProfileCeiling(c,ceiling);
+}
+// Bind physical G76 geometry to the initial directional maxima. The
+// observer enforces each current limit on its corresponding signed demand.
+inline bool ResolveOrbitMachiningCeiling(const Config& c, unsigned modeP, double& ceiling) noexcept
+{
+    ceiling = 0.0;
+    if (!c.orbitFeedsEnabled || !Valid(c) || (modeP != 50U && !NCG76Mode::IsImplemented(modeP)))
+        return false;
+    const double forward = c.curve.maxFeedMmPerMin;
+    const double reverse = c.curve.maxRetreatMmPerMin;
+    if (!std::isfinite(forward) || forward <= 0.0 || !std::isfinite(reverse) || reverse <= 0.0)
+        return false;
+    const double maximum=(std::max)(forward,reverse);
+    if(c.physicalZManual){
+        if(maximum>NCG76Sphere::MaximumNativeFeedMmMin)return false;
+        ceiling=maximum;
+    }else{
+        const double legacyMaximum=modeP==50U?100.0:NCG76::MaximumFeedMmMin;
+        ceiling=(std::min)(legacyMaximum,maximum);
+    }
+    return true;
 }
 // EDM307: a completed, independently scoped path parent may pass only its
 // accounting totals to a fresh observer. Mode 1 also retains its elapsed-clock
@@ -250,7 +294,9 @@ inline bool SameFlush(const EDM20::FlushProfile& a,const EDM20::FlushProfile& b)
 inline bool EquivalentForContinuation(const Config& a,const Config& b) noexcept
 {
     using ContinuationDetail::SameDouble;
-    if(!EDM386E5::Same(a.e5WorkTimer,b.e5WorkTimer)||a.flushAxisLimitsEnabled!=b.flushAxisLimitsEnabled||a.flushAxisMask!=b.flushAxisMask)return false;
+    if(!EDM386E5::Same(a.e5WorkTimer,b.e5WorkTimer)||a.flushAxisLimitsEnabled!=b.flushAxisLimitsEnabled||a.flushAxisMask!=b.flushAxisMask||
+       a.shortRetreatBoundaryTimeoutMs!=b.shortRetreatBoundaryTimeoutMs||a.maxMissedPdoCycles!=b.maxMissedPdoCycles||
+       a.recipeFlushHeightLimitScaled!=b.recipeFlushHeightLimitScaled)return false;
     for(unsigned axis=0U;axis<6U;++axis)
         if(!SameDouble(a.flushAxisVelocityMmS[axis],b.flushAxisVelocityMmS[axis])||
            !SameDouble(a.flushAxisAccelerationMmS2[axis],b.flushAxisAccelerationMmS2[axis])||
@@ -367,7 +413,13 @@ inline bool BuildFlushConfig(const Config& config,double feedMmMin,
         double ceiling=0.0;
         if(!ResolveParameterMotionCeiling(config,ceiling)||feedMmMin<ceiling||feedMmMin>100000.0)return false;
     }
-    const double feed=(std::min)(feedMmMin,feedMmMin*(config.jumpSpeedPercent/100.0));
+    // Physical G76 keeps authored F as the nominal machining cap. Its
+    // separately configured pumps retain their own native ceiling and E7;
+    // an F1 orbit cannot silently reduce a 2000 mm/min flushing setting to 1.
+    double pumpCeiling=feedMmMin;
+    if(config.physicalZManual&&config.orbitFeedsEnabled&&
+       !ParameterFeedDetail::ProfileCeiling(config,pumpCeiling))return false;
+    const double feed=(std::min)(pumpCeiling,pumpCeiling*(config.jumpSpeedPercent/100.0));
     if(!std::isfinite(feed)||feed<=0.0||feed/60.0<=0.0)return false;
     output.heightMm=config.jumpHeightMm;output.feedMmMin=feed;output.enabled=true;
     if(!config.independentFeedsEnabled)return true;
@@ -375,7 +427,7 @@ inline bool BuildFlushConfig(const Config& config,double feedMmMin,
     const auto cap=[&](double native,double overrideRatio,double& value) noexcept {
         const double scaled=native*overrideRatio;
         if(!std::isfinite(scaled)||scaled<=0.0)return false;
-        value=(std::min)(feedMmMin,scaled);
+        value=(std::min)(pumpCeiling,scaled);
         return std::isfinite(value)&&value>0.0&&value/60.0>0.0;
     };
     // Center speeds are independent settings, as in the established G76
@@ -460,6 +512,7 @@ struct Input
     bool sourceValid=false,powerInhibited=false,suspended=false,terminal=false,cancel=false;
     // HOLD/return-to-process reset is distinct from normal GAP history retreat.
     bool holdResetActive=false,currentFlushActive=false,timingStopActive=false;
+    bool heldClockRequalified=false; // RT cycle accepted the stationary HOLD interval.
     std::uint64_t currentFlushSequence=0ULL;
     EDM88::Frame physicalFrame{}; // Actual immutable PDO receipt, never synthetic.
 };
@@ -486,6 +539,9 @@ struct Feedback
     EDM386E5::Evidence e5Evidence{};
     std::uint64_t e5DueEvents=0ULL,e5LastDueTick=0ULL;
     bool e5Eligible=false,e5ShortBlocked=false;
+    // The detector that produced this frame's physical retreat demand.
+    // Ordinary negative P/N curve output does not establish a short.
+    bool qualifiedShortValid=false,qualifiedShortActive=false;
     // Actual curve result for this observer tick, independent of nominal
     // motion direction. The motion owner separately proves its consumption.
     std::int32_t gainRegion=0;
@@ -502,17 +558,18 @@ public:
         const EDM88::SourceConfig* physicalSource=nullptr) noexcept
     {
         qualifier_.Cancel();active_=false;feedback_=Feedback{};work_=EDM130::WorkEvidence{};
-        e5Gate_=EDM386E5::Gate{};transportPaused_=requalifying_=physicalLineNominal_=false;
+        e5Gate_=EDM386E5::Gate{};transportPaused_=requalifying_=transportStationary_=transportFlushActive_=false; transportFlushSequence_=0ULL;
         lastRequalifiedTick_=0ULL;requalifyMaxTransportGapUs_=100000ULL;
         physicalShort_.Reset();physicalShortResult_=EDMGapServo::ShortResult{};physicalShortSequence_=0ULL;
-        frame_=EDM88::Frame{};lastTick_=lastUs_=firstUs_=0ULL;haveClock_=false;
+        frame_=EDM88::Frame{};lastTick_=lastUs_=firstUs_=0ULL;haveClock_=false;returnGapCaptureVoltageV_=0.0;
         requestHighWater_=workBaseUs_=pendingWorkTimeUs_=0ULL;
         e5StartUs_=e5DueUs_=elapsedClockUs_=0ULL;holdRoundReset_=false;
         pendingLiveRecipeFlush_=false;pendingLiveRecipeConfig_=Config{};
         probeElapsedUs_=0ULL;probeLengthMm_=0.0;probeSeeded_=probeEntered_=false;
         feedback_.simulationMode=mode;finishLegCount_=4U;nominalLegCount_=25U;nominalWorkEndIndex_=24U;
         if(Disabled(config)&&!config.flushMotionEnabled&&!config.signedMotionEnabled){
-            if(!Valid(config)||continuation||mode!=SimulationMode::Wave||polygonGeometry){Withdraw(Reason::Configuration);return false;}
+            if(!Valid(config)||continuation||mode!=SimulationMode::Wave||polygonGeometry||physicalSource||config.physicalZManual)
+            {Withdraw(Reason::Configuration);return false;}
             return true;
         }
         feedback_.enabled=config.enabled;feedback_.session=session;feedback_.recipeGeneration=config.recipeGeneration;
@@ -529,13 +586,16 @@ public:
         {Withdraw(Reason::Configuration);return false;}
         if(!Valid(config)||(continuation&&!ValidContinuation(config,*continuation)))
         {Withdraw(Reason::Configuration);return false;}
-        // The RT admission owner may bind validated P01-P07/P16/P17/P21-P27 geometry once.
+        // The RT admission owner binds angle-taper and variable-leg geometry once.
         // Capture its bounded leg counts only; no geometry pointer enters the
         // periodic observer. Legacy callers retain 25/24/4 and their lifecycle.
         if(polygonGeometry){
             if(continuation||mode!=SimulationMode::Wave||
                polygonGeometry->kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour||
-               (!NCG76OrbitContour::IsFixedRadiusContour(*polygonGeometry)&&
+               (!NCG76SphereRuntimeGeometry::QuadrantRestricted(*polygonGeometry)&&
+                !NCG76SphereRuntimeGeometry::HasJoinedBottomContour(*polygonGeometry)&&
+                !NCG76OrbitContour::IsFixedRadiusContour(*polygonGeometry)&&
+                !NCG76OrbitContour::IsAngleTaperContour(*polygonGeometry)&&
                 NCG76OrbitContour::ModeP(*polygonGeometry)!=16U&&
                 NCG76OrbitContour::ModeP(*polygonGeometry)!=17U&&
                 NCG76OrbitContour::ModeP(*polygonGeometry)!=21U&&
@@ -550,16 +610,24 @@ public:
             const unsigned count=NCG76OrbitContour::FinishLegCount(*polygonGeometry);
             const bool circle=NCG76OrbitContour::IsCircleContour(*polygonGeometry);
             const bool fourSide=NCG76OrbitContour::IsFourSideContour(*polygonGeometry);
-            if((circle&&count!=0U)||(!circle&&NCG76OrbitContour::FinishEnabled(*polygonGeometry)&&
+            const bool restricted=NCG76SphereRuntimeGeometry::QuadrantRestricted(*polygonGeometry);
+            const bool finish=NCG76OrbitContour::FinishEnabled(*polygonGeometry);
+            if(restricted?(finish?(count<1U||count>56U||
+                    count!=NCG76SphereRuntimeGeometry::QuadrantPieceCount(*polygonGeometry)):count!=0U):
+               ((circle&&count!=0U)||(!circle&&finish&&
                 ((fourSide&&count!=4U)||(!fourSide&&
                     (count<3U||count>12U||count!=polygonGeometry->orbit.source.polygonSides))))||
-               (!NCG76OrbitContour::FinishEnabled(*polygonGeometry)&&count!=0U))
+                (!finish&&count!=0U)))
             {Withdraw(Reason::Configuration);return false;}
-            nominalLegCount_=NCG76OrbitContour::NominalLegCountFor(*polygonGeometry);
-            if(nominalLegCount_!=((NCG76OrbitContour::IsExpansionContour(*polygonGeometry)||
+            const unsigned authoredLegCount=NCG76OrbitContour::NominalLegCountFor(*polygonGeometry);
+            if(restricted?(authoredLegCount<2U||authoredLegCount>56U):
+               authoredLegCount!=((NCG76OrbitContour::HasTaperLead(*polygonGeometry)||
+                NCG76OrbitContour::IsExpansionContour(*polygonGeometry)||
                 NCG76OrbitContour::IsFixedRadiusContour(*polygonGeometry))?26U:25U))
             {Withdraw(Reason::Configuration);return false;}
-            nominalWorkEndIndex_=nominalLegCount_-1U;finishLegCount_=count;
+            nominalWorkEndIndex_=authoredLegCount-1U;
+            nominalLegCount_=NCG76SphereRetreat::ContourApproachCount(*polygonGeometry);
+            finishLegCount_=count;
         }
         config_=config;
         if(!e5Gate_.Begin(config.e5WorkTimer,continuation?&continuation->e5Evidence:nullptr))
@@ -656,9 +724,20 @@ public:
     // Local interval diagnostics only; neither timestamp grants work credit.
     std::uint64_t E5StartUs() const noexcept {return e5StartUs_;}
     std::uint64_t E5DueUs() const noexcept {return e5DueUs_;}
+    // Capture threshold from the same completed curve evaluation as Current().
+    // Live edits affect it only with their first newly evaluated P/N demand.
+    double ReturnGapCaptureVoltageV() const noexcept {return returnGapCaptureVoltageV_;}
+    double OrbitPositioningFeedMmMin(NCG76SphereCycle::Phase phase=NCG76SphereCycle::Phase::Idle) const noexcept
+    {
+        if(!active_||!feedback_.valid||!config_.physicalZManual||!config_.orbitFeedsEnabled)return 0.0;
+        using Phase=NCG76SphereCycle::Phase;
+        const bool resume=phase==Phase::ResumeToCenter||phase==Phase::ResumeToAnchor||phase==Phase::TimedHistoryReturn;
+        return resume?config_.curve.maxFeedMmPerMin:config_.curve.maxRetreatMmPerMin;
+    }
     std::uint64_t E5ObservedUs() const noexcept {return elapsedClockUs_;}
     const Feedback& Step(const Input& input) noexcept
     {
+        feedback_.qualifiedShortValid=feedback_.qualifiedShortActive=false;
         if(!requalifying_)lastRequalifiedTick_=0ULL;
         if(!active_)return feedback_;
         if(input.cancel||input.terminal){
@@ -672,15 +751,25 @@ public:
         if(input.session!=feedback_.session||input.nominal.session!=input.session)
         {Withdraw(Reason::Session);return feedback_;}
         if(transportPaused_&&!requalifying_)return feedback_;
-        if(!input.tick||!input.nowUs||
+        const bool heldClockRequalified=input.heldClockRequalified&&haveClock_&&
+            config_.physicalZManual&&input.suspended&&input.holdResetActive&&input.nominal.holdActive&&
+            input.nominal.held&&NCG76SphereCycle::IsHeldPhase(input.nominal.phase)&&input.nowUs>lastUs_&&
+            NCG76SphereCycle::Detail::IsBoundedHeldClockDelay(input.nowUs-lastUs_,1000ULL);
+        const bool physicalDelayAllowed=config_.physicalZManual&&!input.nominal.holdActive&&!input.nominal.held;
+        if(!input.tick||!input.nowUs||(input.heldClockRequalified&&!heldClockRequalified)||
            (!requalifying_&&((haveClock_&&(lastTick_==(std::numeric_limits<std::uint64_t>::max)()||input.tick!=lastTick_+1ULL||
-               input.nowUs<=lastUs_||input.nowUs-lastUs_<50ULL||input.nowUs-lastUs_>1000ULL))||
+               input.nowUs<=lastUs_||input.nowUs-lastUs_<50ULL||
+               (input.nowUs-lastUs_>1000ULL&&!physicalDelayAllowed&&!heldClockRequalified)))||
            (!haveClock_?!(input.nominal.tick==input.tick||
                (input.nominal.tick&&input.nominal.tick==input.tick-1ULL)):
                input.nominal.tick!=input.tick-1ULL))))
         {Withdraw(Reason::Clock);return feedback_;}
-        const bool seed=!haveClock_||requalifying_;const auto delta=seed?0ULL:input.nowUs-lastUs_;
-        if(seed&&!requalifying_)firstUs_=input.nowUs;
+        const bool firstSample=!haveClock_;
+        const bool seed=firstSample||requalifying_||heldClockRequalified;
+        // Bound one sample's filter/confirmation and legacy work credit.
+        // Mode 1's latched interval still uses its elapsed-time clock.
+        const auto delta=seed?0ULL:(std::min)(input.nowUs-lastUs_,std::uint64_t{1000});
+        if(firstSample)firstUs_=input.nowUs;
         lastTick_=input.tick;lastUs_=input.nowUs;haveClock_=true;feedback_.tick=input.tick;
         if(!input.sourceValid){Withdraw(Reason::Source);return feedback_;}
         if(!input.powerInhibited){Withdraw(Reason::Power);return feedback_;}
@@ -697,7 +786,7 @@ public:
                 (feedback_.probePhase!=ProbePhase::Return&&phase>=HighIntervalUs);
             frame_.voltageV=config_.referenceV+(low?-10.0:10.0);
         }
-        if(!(requalifying_?qualifier_.RequalifyPhysicalAfterTransportGap(frame_,input.nowUs,requalifyMaxTransportGapUs_):qualifier_.Observe(frame_,input.nowUs))){
+        if(!(requalifying_&&!firstSample?qualifier_.RequalifyPhysicalAfterTransportGap(frame_,input.nowUs,requalifyMaxTransportGapUs_):qualifier_.Observe(frame_,input.nowUs))){
             feedback_.sourceReason=qualifier_.Current().reason;Withdraw(Reason::Source);return feedback_;
         }
         FeedSelection selection{};
@@ -708,6 +797,8 @@ public:
         const auto gap=EDMGapServo::Evaluate(selectedCurve,frame_.voltageV,
             config_.referenceV,selection.overridePercent);
         if(!gap.valid){Withdraw(Reason::Configuration);return feedback_;}
+        returnGapCaptureVoltageV_=config_.referenceV+selectedCurve.positiveBreakV[1];
+        if(!std::isfinite(returnGapCaptureVoltageV_)){Withdraw(Reason::Configuration);return feedback_;}
         double signedGapSpeed=gap.limitedSpeedMmPerMin;
         bool gainRegionValid=true;
         std::int32_t gainRegion=gap.segment>=1U&&gap.segment<=3U?
@@ -721,6 +812,8 @@ public:
                 physicalShortSequence_=frame_.sequence;
             }
             if(!physicalShortResult_.valid){Withdraw(Reason::Source);return feedback_;}
+            feedback_.qualifiedShortValid=true;
+            feedback_.qualifiedShortActive=physicalShortResult_.shortActive;
             if(physicalShortResult_.shortActive){
                 const auto retreat=EDMGapServo::EvaluateShortRetreat(selectedCurve,gap);
                 if(!retreat.valid){Withdraw(Reason::Configuration);return feedback_;}
@@ -743,6 +836,18 @@ public:
         feedback_.voltageV=frame_.voltageV;feedback_.signedGapSpeedMmMin=signedGapSpeed;
         feedback_.gainRegion=gainRegion;feedback_.gainRegionValid=gainRegionValid;
         feedback_.referenceV=config_.referenceV;
+        if(requalifying_){
+            // Reacquire only the physical source and next demand. The cycle
+            // has not advanced: no E5 proposal, completion, HOLD transition
+            // or elapsed work is earned by the stopped proof callback.
+            if(elapsedClockUs_)elapsedClockUs_=input.nowUs;
+            transportStationary_=input.stationaryNominal;
+            feedback_.suspended=input.suspended||input.nominal.holdActive||input.nominal.held||
+                input.nominal.flushActive||NCG76SphereCycle::SuspendsForGapHistory(input.nominal)||input.nominal.finishActive||
+                IsTimeLimitStopping(input.nominal);
+            feedback_.valid=true;feedback_.reason=Reason::None;feedback_.sourceReason=EDM88::Reason::None;
+            return feedback_;
+        }
         bool acknowledged=false;
         if(!ApplyFlushAcknowledgement(input,acknowledged)){Withdraw(Reason::Input);return feedback_;}
         if(acknowledged&&pendingWorkTimeUs_!=0ULL){
@@ -765,14 +870,18 @@ public:
             if(!ResetRoundForHold(accepted,input.tick)){Withdraw(Reason::Input);return feedback_;}
         }
         holdRoundReset_=holdNow;
-        // EDM300: historical retreat and replay are an excursion from the
-        // saved nominal cursor, even when their signed velocity is positive.
-        // Neither direction may earn E5 time or a new flush candidate.
+        // Nominal accounting excludes historical retreat/replay. Actual GAP
+        // work after return handoff uses its separately proved local leg.
         feedback_.suspended=input.suspended||input.nominal.holdActive||input.nominal.held||
-            input.nominal.flushActive||input.nominal.gapHistoryActive||input.nominal.finishActive||
+            input.nominal.flushActive||NCG76SphereCycle::SuspendsForGapHistory(input.nominal)||input.nominal.finishActive||
             IsTimeLimitStopping(input.nominal);
-        const bool movingWork=IsWorkPhase(n.phase,n.layerIndex)&&n.phase==n.nominalPhase&&
-            n.speedMmS>0.0&&n.nominalProgressMm>0.0&&n.nominalProgressMm<n.nominalLengthMm&&
+        // An auxiliary return-work leg preserves the original nominal cursor.
+        // Its real local progress is phaseProgress, not the saved path station.
+        const bool returnWork=n.phase==NCG76SphereCycle::Phase::ReturnGapMachining;
+        const double workProgress=returnWork?n.phaseProgressMm:n.nominalProgressMm;
+        const double workLength=returnWork?n.phaseLengthMm:n.nominalLengthMm;
+        const bool movingWork=IsWorkPhase(n.phase,n.layerIndex)&&(n.phase==n.nominalPhase||returnWork)&&
+            n.speedMmS>0.0&&workProgress>0.0&&workProgress<workLength&&
             (!n.gapMotionEnabled||(n.gapApplied&&n.signedSpeedMmS>0.0));
         // A completed endpoint does not ordinarily earn E5. Only the optional
         // additional phase may discharge there, after fresh physical/zero-send
@@ -806,7 +915,7 @@ public:
             timerInput.sourceValid=true;
             const bool blocked=holdNow||n.flushActive||input.currentFlushActive||input.timingStopActive||n.finishActive||IsTimeLimitStopping(n);
             timerInput.active=!input.stationaryNominal&&!seed&&!acknowledged&&!blocked&&!feedback_.pending&&
-                (feedback_.e5Timer.latched||(IsWorkPhase(n.phase,n.layerIndex)&&n.phase==n.nominalPhase)||additionalEndpoint||n.gapHistoryActive);
+                (feedback_.e5Timer.latched||(IsWorkPhase(n.phase,n.layerIndex)&&(n.phase==n.nominalPhase||returnWork))||additionalEndpoint||n.gapHistoryActive);
             const auto previousStarts=feedback_.e5Timer.startEvents;
             const auto& timer=e5Gate_.Step(timerInput);
             if(!timer.valid){Withdraw(Reason::Input);return feedback_;}
@@ -815,11 +924,8 @@ public:
             }
             feedback_.e5Timer=timer;feedback_.e5Evidence=e5Gate_.Export();
             const bool elapsedActive=timer.latched&&!input.stationaryNominal&&!blocked&&!feedback_.pending&&config_.flushMotionEnabled;
-            // Requalification/seed still owns a zero-output fence. Recover
-            // elapsed wall time only on the next healthy callback; do not
-            // alter the transport owner's due/pending recovery predicates.
-            feedback_.e5Eligible=elapsedActive&&!seed&&!requalifying_&&!acknowledged;
-            if(!feedback_.pending&&!seed&&!requalifying_){
+            feedback_.e5Eligible=elapsedActive&&!seed&&!acknowledged;
+            if(!feedback_.pending&&!seed){
                 if(!AccrueElapsed(input.nowUs,feedback_.e5Eligible)){Withdraw(Reason::Input);return feedback_;}
             }else if(!config_.flushMotionEnabled&&!feedback_.pending){
                 // E6-off remains the explicit pause of periodic flushing.
@@ -844,38 +950,57 @@ public:
                 feedback_.nominalLengthMm=n.nominalLengthMm;
             }
         }
-        physicalLineNominal_ = n.phase == NCG76SphereCycle::Phase::InitialDepth &&
-            n.nominalPhase == NCG76SphereCycle::Phase::InitialDepth &&
-            n.totalLimitUs == 0ULL && n.additionalUs == 0ULL;
+        // Keep the actual POST-step acceptance, including finish-verification
+        // flushes that deliberately have no periodic E5 proposal.
+        transportStationary_=input.stationaryNominal;
+        transportFlushActive_=input.currentFlushActive;
+        transportFlushSequence_=input.currentFlushActive?input.currentFlushSequence:0ULL;
         feedback_.valid=true;feedback_.reason=Reason::None;feedback_.sourceReason=EDM88::Reason::None;
         return feedback_;
     }
     bool CanQuarantinePhysicalLine() const noexcept
     {
-        return active_ && !transportPaused_ && config_.physicalZManual && config_.parameterFeeds &&
-            config_.signedMotionEnabled && feedback_.valid && feedback_.reason == Reason::None &&
-            !feedback_.pending && !feedback_.suspended && !work_.due &&
-            physicalShortResult_.valid && !physicalShortResult_.feedInhibited &&
-            !physicalShortResult_.shortActive && feedback_.signedGapSpeedMmMin >= 0.0 && physicalLineNominal_;
+        // A pending E5 request may be proposed, accepted, or interrupted by
+        // HOLD. A finish-verification flush owns its separate cycle ledger.
+        const bool pending=work_.due&&feedback_.requestSequence&&feedback_.requestTick==work_.lastTriggerTick&&
+            work_.triggeredEvents>work_.completedEvents;
+        if(!active_||transportPaused_||requalifying_||!config_.physicalZManual||
+           (!config_.parameterFeeds&&!config_.orbitFeedsEnabled)||!config_.signedMotionEnabled||
+           feedback_.reason!=Reason::None||!EDM130::ValidWorkEvidence(work_))return false;
+        if(!haveClock_)
+            return !lastTick_&&!lastUs_&&!feedback_.valid&&!feedback_.tick&&!frame_.valid&&
+                !physicalShortSequence_&&!feedback_.pending&&work_.triggeredEvents==work_.completedEvents;
+        return feedback_.valid&&(feedback_.pending?pending:work_.triggeredEvents==work_.completedEvents)&&
+            physicalShortResult_.valid&&std::isfinite(feedback_.signedGapSpeedMmMin);
     }
-    bool SuspendPhysicalLine() noexcept
+    bool SuspendPhysicalLine(std::uint64_t startupTick=0ULL,std::uint64_t startupUs=0ULL) noexcept
     {
         if (!CanQuarantinePhysicalLine()) return false;
+        // Before the first observer sample, only the RT owner's actual
+        // Cycle::Begin timestamp is available for the bounded recovery.
+        if(!haveClock_){
+            if(!startupTick||!startupUs)return false;
+            lastTick_=startupTick;lastUs_=startupUs;
+        }
         lastRequalifiedTick_=0ULL;
         transportPaused_ = true; work_.previousEligible = false;
         feedback_.valid = feedback_.eligible = feedback_.e5Eligible = false;
         feedback_.suspended = true; feedback_.signedGapSpeedMmMin = 0.0;feedback_.gainRegion=0;feedback_.gainRegionValid=false;
+        feedback_.qualifiedShortValid=feedback_.qualifiedShortActive=false;
+        physicalShort_.InterruptDwell();
         e5Gate_.SuspendForTransportGap(); feedback_.e5Timer = e5Gate_.Current();
         return true;
     }
     bool RequalifyPhysicalLine(const Input& fresh,std::uint64_t maxTransportGapUs=100000ULL) noexcept
     {
         if (!maxTransportGapUs || maxTransportGapUs > 5000000ULL || !active_ || !transportPaused_ || requalifying_ || fresh.session != feedback_.session ||
-            fresh.nominal.session != fresh.session || !physicalLineNominal_ ||
-            fresh.nominal.phase != NCG76SphereCycle::Phase::InitialDepth ||
-            fresh.nominal.nominalPhase != NCG76SphereCycle::Phase::InitialDepth ||
-            fresh.nominal.totalLimitUs != 0ULL || fresh.nominal.additionalUs != 0ULL || !fresh.sourceValid || !fresh.powerInhibited ||
-            fresh.cancel || fresh.terminal || fresh.suspended || fresh.acceptedSendTick != 0ULL ||
+            fresh.nominal.session!=fresh.session || fresh.nominal.tick!=lastTick_ ||
+            !fresh.sourceValid || !fresh.powerInhibited || fresh.cancel || fresh.terminal ||
+            (haveClock_?fresh.stationaryNominal!=transportStationary_:!IsInitialTransportPoint(fresh.nominal)) ||
+            fresh.acceptedSendTick!=0ULL ||
+            fresh.holdResetActive!=(fresh.nominal.holdActive||fresh.nominal.held) ||
+            ((fresh.holdResetActive||fresh.currentFlushActive)&&!fresh.suspended) ||
+            !MatchesFrozenFlush(fresh) ||
             fresh.tick <= lastTick_ || fresh.nowUs <= lastUs_ || fresh.nowUs - lastUs_ > maxTransportGapUs ||
             !fresh.physicalFrame.valid || fresh.physicalFrame.sequence <= frame_.sequence ||
             fresh.physicalFrame.capturedAtUs <= frame_.capturedAtUs) return false;
@@ -895,22 +1020,46 @@ public:
         const bool receipt=lastRequalifiedTick_ && lastRequalifiedTick_==lastTick_ &&
             lastRequalifiedTick_==feedback_.tick;
         lastRequalifiedTick_=0ULL;
-        if (!receipt || !active_ || transportPaused_ || requalifying_ ||
-            !config_.physicalZManual || !config_.parameterFeeds || !config_.signedMotionEnabled ||
-            !feedback_.valid || feedback_.reason!=Reason::None || feedback_.pending ||
-            feedback_.suspended || work_.due || !physicalShortResult_.valid ||
-            physicalShortResult_.feedInhibited || physicalShortResult_.shortActive ||
-            !std::isfinite(feedback_.signedGapSpeedMmMin) || !physicalLineNominal_) return false;
-        transportPaused_=true;work_.previousEligible=false;
-        feedback_.valid=feedback_.eligible=feedback_.e5Eligible=false;
-        feedback_.suspended=true;feedback_.signedGapSpeedMmMin=0.0;feedback_.gainRegion=0;feedback_.gainRegionValid=false;
-        e5Gate_.SuspendForTransportGap();feedback_.e5Timer=e5Gate_.Current();
-        return true;
+        return receipt && SuspendPhysicalLine();
     }
     void Revoke() noexcept{Withdraw(Reason::Cancelled);}
     const Feedback& Current() const noexcept{return feedback_;}
 
 private:
+    friend class ::MotionCore;
+    // Legacy full-mask P11-P15 already bind the 25-leg contract in Begin.
+    // The loader owns the admitted geometry and scoped session. Only shorten
+    // the published index range; never rebuild geometry on this RT path.
+    bool BindFrozenLegacyContourApproach(std::uint64_t session,
+        const NCG76SphereRuntimeGeometry::Geometry& geometry) noexcept
+    {
+        if(!active_||feedback_.session!=session||!config_.physicalZManual||!config_.orbitFeedsEnabled||
+           !NCG76SphereRuntimeGeometry::HasJoinedBottomContour(geometry)||
+           nominalLegCount_!=25U||nominalWorkEndIndex_!=24U||
+           NCG76SphereRetreat::ContourApproachCount(geometry)!=nominalWorkEndIndex_)return false;
+        nominalLegCount_=nominalWorkEndIndex_;
+        return true;
+    }
+    static bool IsInitialTransportPoint(const NCG76SphereCycle::Feedback& n) noexcept
+    {
+        using Phase=NCG76SphereCycle::Phase;
+        return (n.phase==Phase::Settle || (n.holdActive&&(n.phase==Phase::HoldSettle||n.phase==Phase::RecoverySettle))) &&
+            (n.nominalPhase==Phase::InitialDepth||n.nominalPhase==Phase::ContourNominal) && !n.layerIndex &&
+            n.fault==NCG76SphereCycle::Fault::None && !n.gapApplied && !n.flushActive && !n.gapHistoryActive &&
+            n.phaseProgressMm==0.0 && n.nominalProgressMm==0.0 && n.speedMmS==0.0 && n.signedSpeedMmS==0.0;
+    }
+    bool MatchesFrozenFlush(const Input& input) const noexcept
+    {
+        if(input.currentFlushActive!=transportFlushActive_ || input.nominal.flushActive!=transportFlushActive_ ||
+           input.completedFlushSequence!=feedback_.completedFlushSequence ||
+           input.abortedFlushSequence!=feedback_.abortedFlushSequence)return false;
+        if(!transportFlushActive_)return true;
+        if(input.currentFlushSequence!=transportFlushSequence_ || input.nominal.flushRequestSequence!=transportFlushSequence_)return false;
+        if(input.nominal.flushOrigin==static_cast<std::uint8_t>(NCG76SphereCycle::FlushOrigin::Finish))
+            return input.nominal.finishActive;
+        return input.nominal.flushOrigin==static_cast<std::uint8_t>(NCG76SphereCycle::FlushOrigin::Periodic) &&
+            feedback_.pending && transportFlushSequence_ && feedback_.requestSequence==transportFlushSequence_;
+    }
     bool AccrueElapsed(std::uint64_t nowUs,bool counting) noexcept
     {
         if(!nowUs||!EDM130::ValidWorkEvidence(work_)||!EDM130::IsTimed(work_)||
@@ -1066,12 +1215,15 @@ private:
     bool IsWorkPhase(NCG76SphereCycle::Phase phase,unsigned layer) const noexcept
     {
         using P=NCG76SphereCycle::Phase;
-        // Return/advance power policy is intentionally not released by this
-        // first simulation stage. HOLD/resume/initial retreat never accrue E5.
-        return phase==P::InitialDepth||phase==P::CircleEntry||phase==P::Orbit||
+        // Only actual GAP-controlled work phases may start a round. Ordinary
+        // geometric return, HOLD and initial retreat cannot start E5.
+        return phase==P::InitialDepth||phase==P::CircleEntry||phase==P::Orbit||phase==P::ReturnGapMachining||
+            (phase==P::AdvanceCenter&&config_.physicalZManual&&config_.orbitFeedsEnabled)||
             (phase==P::ContourNominal&&layer<nominalWorkEndIndex_)||(phase==P::ContourFinish&&layer<finishLegCount_);
     }
-    static bool IsTimeLimitStopping(const NCG76SphereCycle::Feedback& n) noexcept
+    bool IsCanonicalWorkPhase(NCG76SphereCycle::Phase phase,unsigned layer) const noexcept
+    {return phase!=NCG76SphereCycle::Phase::ReturnGapMachining&&IsWorkPhase(phase,layer);}
+    bool IsTimeLimitStopping(const NCG76SphereCycle::Feedback& n) const noexcept
     {
         using P=NCG76SphereCycle::Phase;
         if(n.timeLimitReached||n.timedCompletion)return IsTimedCompletionFinishing(n);
@@ -1084,7 +1236,7 @@ private:
     // EDM359: a reached D ends this parent normally after its admitted drain
     // and stopped center return. It remains an observation, never a new GAP
     // machining interval or a completion/position authority for this observer.
-    static bool IsTimedCompletionFinishing(const NCG76SphereCycle::Feedback& n) noexcept
+    bool IsTimedCompletionFinishing(const NCG76SphereCycle::Feedback& n) const noexcept
     {
         using P=NCG76SphereCycle::Phase;
         if(!n.timeLimitReached||n.fault!=NCG76SphereCycle::Fault::None||!n.totalLimitUs||
@@ -1097,10 +1249,31 @@ private:
             !n.holdActive&&!n.held&&!n.flushActive&&!n.gapHistoryActive&&!n.gapApplied&&
             n.speedMmS==0.0&&n.signedSpeedMmS==0.0;
         if(n.timePhase!=static_cast<std::uint8_t>(NCMachiningTime::TimePhase::TimedFinishing))return false;
+        const bool historicalReturn=config_.physicalZManual&&config_.orbitFeedsEnabled&&
+            NCG76SphereCycle::HasParkedContourHistory(n);
+        // The adapter observes the previous coherent page. An auxiliary
+        // stroke may be awaiting its genuine wash-return send receipt when
+        // D expires; its next page brakes on the same admitted stroke.
+        if(n.phase==P::ReturnGapMachining)return n.gapMotionEnabled&&!n.holdActive&&!n.held&&
+            (!n.gapHistoryActive||historicalReturn)&&!n.flushCheckpointSaved&&IsCanonicalWorkPhase(n.nominalPhase,n.layerIndex)&&
+            std::isfinite(n.phaseLengthMm)&&n.phaseLengthMm>0.0&&std::isfinite(n.phaseProgressMm)&&
+            n.phaseProgressMm>=0.0&&n.phaseProgressMm<=n.phaseLengthMm&&
+            std::isfinite(n.nominalLengthMm)&&n.nominalLengthMm>0.0&&std::isfinite(n.nominalProgressMm)&&
+            n.nominalProgressMm>=0.0&&n.nominalProgressMm<=n.nominalLengthMm;
+        if(n.flushActive&&!n.flushCheckpointSaved&&!n.holdActive&&!n.held&&!n.gapHistoryActive&&
+           n.gapMotionEnabled&&n.gapApplied&&n.phase==n.nominalPhase&&
+           IsCanonicalWorkPhase(n.phase,n.layerIndex))return true;
         if(n.phase==P::TimeLimitBrake||n.phase==P::TimeLimitSettle)return !n.flushActive;
         if(n.phase==P::TimedHistoryReturn)return n.gapHistoryActive&&!n.flushActive&&!n.holdActive;
         if(n.phase==P::TimedReturnCenter)return !n.gapHistoryActive&&!n.flushActive&&!n.holdActive;
-        if(n.phase==P::HoldBrake||n.phase==P::HoldSettle||n.phase==P::HeldAtStart)return n.holdActive;
+        if(n.phase==P::FlushSettle&&historicalReturn&&!n.flushActive)
+            return !n.holdActive&&!n.held&&!n.flushCheckpointSaved&&n.speedMmS==0.0&&n.signedSpeedMmS==0.0;
+        if(n.phase==P::RecoveryBrake||n.phase==P::RecoverySettle)
+            return config_.physicalZManual&&config_.orbitFeedsEnabled&&n.holdRecoveryEnabled&&
+                n.holdActive&&!n.gapApplied&&!n.inspectionJogActive&&
+                (n.holdRoute==NCG76SphereCycle::HoldRoute::Unselected||
+                 n.holdRoute==NCG76SphereCycle::HoldRoute::CapturedPoint);
+        if(n.phase==P::HoldBrake||n.phase==P::HoldSettle||NCG76SphereCycle::IsHeldPhase(n.phase))return n.holdActive;
         if(n.flushActive&&(n.phase==P::FlushBrake||n.phase==P::FlushSettle||
            n.phase==P::FlushHoldBrake||NCG76SphereCycle::Detail::IsFlushMotionPhase(n.phase)))return true;
         return n.gapHistoryActive&&(n.phase==P::GapHistory||n.phase==P::GapHistorySettle);
@@ -1108,24 +1281,33 @@ private:
     bool ValidNominal(const NCG76SphereCycle::Feedback& n,bool stationary) const noexcept
     {
         using P=NCG76SphereCycle::Phase;
+        const bool capturedHold=n.phase==P::HeldAtCapturedPoint;
+        if(capturedHold&&(!n.held||!n.holdActive||n.inspectionJogActive||n.gapApplied||
+           !NCG76SphereCycle::HasCapturedHoldRoute(n,config_.physicalZManual&&config_.orbitFeedsEnabled)||
+           n.speedMmS!=0.0||n.signedSpeedMmS!=0.0))return false;
         const bool timeLimitStop=IsTimeLimitStopping(n);
         if((n.timeLimitReached||n.timedCompletion)&&!timeLimitStop)return false;
         if(stationary){
             if(n.holdRecoveryEnabled&&n.holdActive&&
-               (NCG76SphereCycle::Detail::IsRecovery(n.phase)||n.phase==P::HeldAtStart))
+               (NCG76SphereCycle::Detail::IsRecovery(n.phase)||NCG76SphereCycle::IsHeldPhase(n.phase)))
                 return n.fault==NCG76SphereCycle::Fault::None&&n.nominalPhase==P::InitialDepth&&
                     n.nominalLengthMm==0.0&&n.nominalProgressMm==0.0&&std::isfinite(n.speedMmS)&&n.speedMmS>=0.0&&
                     std::isfinite(n.signedSpeedMmS)&&n.speedMmS==std::fabs(n.signedSpeedMmS)&&!n.gapApplied&&
                     !n.flushActive&&!n.flushCheckpointSaved&&!n.gapHistoryActive&&n.layerIndex==0U&&n.completedLayers==0U;
             const bool restingPhase=n.phase==P::Settle||n.phase==P::HoldSettle||
-                n.phase==P::HeldAtStart||n.phase==P::Complete||timeLimitStop;
+                NCG76SphereCycle::IsHeldPhase(n.phase)||n.phase==P::Complete||timeLimitStop;
             return n.fault==NCG76SphereCycle::Fault::None&&restingPhase&&n.nominalPhase==P::InitialDepth&&
                 n.nominalLengthMm==0.0&&n.nominalProgressMm==0.0&&n.speedMmS==0.0&&n.signedSpeedMmS==0.0&&
                 !n.gapApplied&&!n.flushActive&&!n.flushCheckpointSaved&&!n.gapHistoryActive&&
                 n.layerIndex==0U&&n.completedLayers==0U;
         }
-        return n.fault==NCG76SphereCycle::Fault::None&&
-            (static_cast<unsigned>(n.phase)<=static_cast<unsigned>(P::InspectionJogReturn)||timeLimitStop||
+        const bool returnWork=n.phase==P::ReturnGapMachining;
+        const bool validReturnWork=!returnWork||(n.gapMotionEnabled&&!n.holdActive&&!n.held&&
+            IsCanonicalWorkPhase(n.nominalPhase,n.layerIndex)&&
+            std::isfinite(n.phaseProgressMm)&&std::isfinite(n.phaseLengthMm)&&n.phaseLengthMm>0.0&&
+            n.phaseProgressMm>=0.0&&n.phaseProgressMm<=n.phaseLengthMm);
+        return n.fault==NCG76SphereCycle::Fault::None&&validReturnWork&&
+            (static_cast<unsigned>(n.phase)<=static_cast<unsigned>(P::InspectionJogReturn)||timeLimitStop||returnWork||capturedHold||
                 (n.phase==P::ContourNominal&&n.layerIndex<nominalLegCount_)||
                 (n.phase==P::ContourFinish&&n.layerIndex<finishLegCount_))&&
             (!NCG76SphereCycle::Detail::IsRecovery(n.phase)||(n.holdRecoveryEnabled&&n.holdActive))&&
@@ -1140,6 +1322,7 @@ private:
     }
     void Withdraw(Reason reason) noexcept
     {
+        feedback_.qualifiedShortValid=feedback_.qualifiedShortActive=false;
         // A normal, adjacent parent may inherit the last qualified accounting
         // latch through the separately proved RT continuation. Every other
         // withdrawal destroys that evidence immediately.
@@ -1147,11 +1330,11 @@ private:
         e5Gate_.Withdraw(feedback_.tick);feedback_.e5Timer=e5Gate_.Current();feedback_.e5Eligible=feedback_.e5ShortBlocked=false;
         if(feedback_.probePhase==ProbePhase::Retreat||feedback_.probePhase==ProbePhase::Return)
             feedback_.probePhase=ProbePhase::Failed;
-        active_=false;transportPaused_=requalifying_=physicalLineNominal_=false;pendingWorkTimeUs_=0ULL;
+        active_=false;transportPaused_=requalifying_=transportStationary_=transportFlushActive_=false; transportFlushSequence_=0ULL;pendingWorkTimeUs_=0ULL;
         pendingLiveRecipeFlush_=false;pendingLiveRecipeConfig_=Config{};
         lastRequalifiedTick_=0ULL;requalifyMaxTransportGapUs_=100000ULL;qualifier_.Cancel();feedback_.valid=feedback_.eligible=feedback_.pending=feedback_.suspended=false;
         feedback_.reason=reason;feedback_.signedGapSpeedMmMin=feedback_.voltageV=0.0;
-        feedback_.gainRegion=0;feedback_.gainRegionValid=false;feedback_.referenceV=0.0;
+        feedback_.gainRegion=0;feedback_.gainRegionValid=false;feedback_.referenceV=0.0;returnGapCaptureVoltageV_=0.0;
         // Terminal handoff retains only clock/accounting evidence, under the
         // same separate adjacency proof as e5Evidence. Every cancellation,
         // RESET, source failure or revoke destroys it.
@@ -1168,6 +1351,7 @@ private:
     unsigned finishLegCount_=4U,nominalLegCount_=25U,nominalWorkEndIndex_=24U;
     Config config_{};Config pendingLiveRecipeConfig_{};bool pendingLiveRecipeFlush_=false;
     Feedback feedback_{};EDM130::WorkEvidence work_{};
+    double returnGapCaptureVoltageV_=0.0;
     EDM386E5::Gate e5Gate_{};
     EDM88::Qualifier qualifier_{};EDM88::Frame frame_{};
     EDMGapServo::ShortDetector physicalShort_{};EDMGapServo::ShortResult physicalShortResult_{};
@@ -1180,7 +1364,8 @@ private:
     double probeLengthMm_=0.0;
     bool probeSeeded_=false,probeEntered_=false;
     std::uint64_t lastRequalifiedTick_=0ULL,requalifyMaxTransportGapUs_=100000ULL;
-    bool active_=false,haveClock_=false,transportPaused_=false,requalifying_=false,physicalLineNominal_=false;
+    std::uint64_t transportFlushSequence_=0ULL;
+    bool active_=false,haveClock_=false,transportPaused_=false,requalifying_=false,transportStationary_=false,transportFlushActive_=false;
 };
 static_assert(std::is_trivially_copyable<Config>::value,"P50 SIM config is an immutable value");
 static_assert(sizeof(Config)<=960U,"Role-selected native-axis feed config remains bounded");

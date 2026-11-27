@@ -12,17 +12,32 @@ using Point8=NCG76SphereRuntimeGeometry::Point8;
 using Point3=NCG76SphereRuntimeGeometry::Point3;
 enum class Stage : std::uint8_t
 {InitialDepth,InitialRetreat,CircleEntry,Orbit,ReturnCenter,AdvanceCenter,ContourNominal,ContourFinish};
-struct Span { double start=0.0,end=0.0,length=0.0;Stage stage=Stage::InitialDepth;unsigned layer=0U; };
+constexpr unsigned NoPiece=(std::numeric_limits<unsigned>::max)();
+struct Span { double start=0.0,end=0.0,length=0.0;Stage stage=Stage::InitialDepth;unsigned layer=0U,pieceIndex=NoPiece; };
 inline bool ValidMode(unsigned mode) noexcept {return mode==0U||mode==2U||mode==3U||mode==4U;}
 inline bool ValidMode(const Geometry& geometry,unsigned mode) noexcept
 {
-    if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)return mode==0U||mode==2U;
+    if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)
+        return NCG76Mode::ContourRetreatAllowed(mode,geometry.frame.physicalZManual);
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere)return ValidMode(mode);
     // A straight G01 has no radial orbit offset: its B3/B4 center is the
     // stopped machining anchor, so the zero center legs coalesce into B0's
     // same native coupled line. G76 center geometry remains unchanged.
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line)return mode<=4U;
     return geometry.kind==NCG76SphereRuntimeGeometry::Kind::Arc&&(mode==0U||mode==1U||mode==2U);
+}
+// A restricted B0 tangent ray can leave the selected sector. Its clearance
+// uses the center/normal-axis B3 route while the requested source B stays B0.
+inline unsigned RouteMode(const Geometry& geometry,unsigned requested) noexcept
+{return requested==0U&&NCG76SphereRuntimeGeometry::QuadrantRestricted(geometry)?3U:requested;}
+inline unsigned ContourApproachCount(const Geometry& g) noexcept
+{
+    const unsigned count=NCG76OrbitContour::NominalLegCountFor(g);
+    return count&&NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g)?count-1U:count;
+}
+inline double ContourApproachLength(const Geometry& g) noexcept
+{
+    return NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g)?g.arcCenterMCS[1]:NCG76OrbitContour::NominalLength(g);
 }
 // EDM341: one procedural 25-leg taper and one canonical terminal H loop.
 // Repeated H loops borrow this same immutable station region, like P50 rings.
@@ -31,20 +46,21 @@ inline bool ContourTotal(const Geometry& g,double& total) noexcept
     total=0.0;
     if(g.kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour||!g.valid||
        g.version!=NCG76SphereRuntimeGeometry::Version)return false;
-    const double base=NCG76OrbitContour::NominalLength(g);
+    const double base=ContourApproachLength(g);
+    const bool joined=NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g);
     if(!std::isfinite(base)||base<=0.0)return false;
     total=base;
     if(NCG76OrbitContour::FinishEnabled(g)&&NCG76OrbitContour::IsStraightSideContour(g)){
         const double radial=NCG76OrbitContour::FinishEntryLength(g);
-        const double entry=base+radial,perimeter=entry+NCG76OrbitContour::FinishLength(g);
-        total=perimeter+radial;
+        const double entry=joined?base:base+radial,perimeter=entry+NCG76OrbitContour::FinishLength(g);
+        total=perimeter+NCG76OrbitContour::FinishReturnLength(g);
         if(!std::isfinite(radial)||radial<=0.0||!std::isfinite(entry)||!std::isfinite(perimeter)||
-           !std::isfinite(total)||entry<=base||perimeter<=entry||total<=perimeter)return false;
+           !std::isfinite(total)||(!joined&&entry<=base)||perimeter<=entry||total<=perimeter)return false;
     }else if(NCG76OrbitContour::FinishEnabled(g)){
-        const double entry=base+g.radiusMm,orbit=entry+NCG76SphereRuntimeGeometry::TwoPi*g.radiusMm;
+        const double entry=joined?base:base+g.radiusMm,orbit=entry+NCG76SphereRuntimeGeometry::TwoPi*g.radiusMm;
         total=orbit+g.radiusMm;
         if(!std::isfinite(entry)||!std::isfinite(orbit)||!std::isfinite(total)||
-           entry<=base||orbit<=entry||total<=orbit)return false;
+           (!joined&&entry<=base)||orbit<=entry||total<=orbit)return false;
     }
     return std::isfinite(total)&&total>0.0;
 }
@@ -52,27 +68,33 @@ inline bool ContourSpan(const Geometry& g,Stage stage,unsigned index,Span& out) 
 {
     out=Span{};out.stage=stage;out.layer=index;
     double total=0.0;if(!ContourTotal(g,total))return false;
-    const double base=NCG76OrbitContour::NominalLength(g);
+    const double base=ContourApproachLength(g);
+    const bool joined=NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g);
     if(stage==Stage::ContourNominal){
         Point8 begin{},end{},center{};double length=0.0,prefix=0.0;
-        if(index>=NCG76OrbitContour::NominalLegCountFor(g)||!NCG76OrbitContour::NominalLegAt(g,index,begin,end,center,length,prefix))return false;
-        out.start=prefix;out.end=index+1U==NCG76OrbitContour::NominalLegCountFor(g)?base:prefix+length;out.length=length;
+        if(index>=ContourApproachCount(g)||!NCG76OrbitContour::NominalLegAt(g,index,begin,end,center,length,prefix))return false;
+        out.start=prefix;out.end=index+1U==ContourApproachCount(g)?base:prefix+length;out.length=length;
     }else if(NCG76OrbitContour::IsStraightSideContour(g)){
         if(!NCG76OrbitContour::FinishEnabled(g))return false;
-        const double radial=NCG76OrbitContour::FinishEntryLength(g),entry=base+radial;
+        const double radial=NCG76OrbitContour::FinishEntryLength(g),entry=joined?base:base+radial;
         const double perimeter=entry+NCG76OrbitContour::FinishLength(g);
         if(stage==Stage::ContourFinish){
             Point8 begin{},end{},center{};double length=0.0,prefix=0.0;
             if(!NCG76OrbitContour::FinishLegAt(g,index,begin,end,center,length,prefix))return false;
             out.start=entry+prefix;out.end=index+1U==NCG76OrbitContour::FinishLegCount(g)?perimeter:entry+(prefix+length);
+            if(NCG76SphereRuntimeGeometry::QuadrantRestricted(g)&&index+1U<NCG76OrbitContour::FinishLegCount(g)){
+                NCG76SphereRuntimeGeometry::BoundaryPiece next{};
+                if(!NCG76SphereRuntimeGeometry::QuadrantPieceAt(g,0U,index+1U,next))return false;
+                out.end=entry+next.prefix;
+            }
             out.length=length;
         }else if(index!=0U)return false;
         else if(stage==Stage::CircleEntry){out.start=base;out.end=entry;out.length=radial;}
-        else if(stage==Stage::ReturnCenter){out.start=perimeter;out.end=total;out.length=radial;}
+        else if(stage==Stage::ReturnCenter){out.start=perimeter;out.end=total;out.length=NCG76OrbitContour::FinishReturnLength(g);}
         else return false;
     }else{
         if(index!=0U||!NCG76OrbitContour::FinishEnabled(g))return false;
-        const double entry=base+g.radiusMm,orbit=entry+NCG76SphereRuntimeGeometry::TwoPi*g.radiusMm;
+        const double entry=joined?base:base+g.radiusMm,orbit=entry+NCG76SphereRuntimeGeometry::TwoPi*g.radiusMm;
         if(stage==Stage::CircleEntry){out.start=base;out.end=entry;out.length=g.radiusMm;}
         else if(stage==Stage::Orbit){out.start=entry;out.end=orbit;out.length=NCG76SphereRuntimeGeometry::TwoPi*g.radiusMm;}
         else if(stage==Stage::ReturnCenter){out.start=orbit;out.end=total;out.length=g.radiusMm;}
@@ -86,7 +108,7 @@ inline bool ContourLocate(const Geometry& g,double station,bool reverse,Span& ou
     double total=0.0;
     if(!ContourTotal(g,total)||!std::isfinite(station)||station<0.0||station>total)return false;
     const double probe=reverse&&station>0.0?std::nextafter(station,-std::numeric_limits<double>::infinity()):station;
-    if(probe<NCG76OrbitContour::NominalLength(g)){
+    if(probe<ContourApproachLength(g)){
         // Seven prefixes cover groups of four legs; at most three binary
         // decisions and four candidate legs, with no array materialization.
         unsigned low=0U,high=7U,iterations=0U;
@@ -95,8 +117,9 @@ inline bool ContourLocate(const Geometry& g,double station,bool reverse,Span& ou
             const unsigned middle=low+(high-low)/2U;
             if(probe<g.orbit.coarsePrefix[middle])high=middle;else low=middle;
         }
-        const unsigned limit=(std::min)(NCG76OrbitContour::NominalLegCountFor(g),low*4U+4U);
-        for(unsigned index=low*4U;index<limit;++index){
+        const unsigned stride=NCG76OrbitContour::NominalCoarseStride(g);
+        const unsigned limit=(std::min)(ContourApproachCount(g),low*stride+stride);
+        for(unsigned index=low*stride;index<limit;++index){
             Span span{};if(!ContourSpan(g,Stage::ContourNominal,index,span))return false;
             if(probe>=span.start&&probe<span.end){out=span;return station>=span.start&&station<=span.end;}
         }
@@ -104,8 +127,10 @@ inline bool ContourLocate(const Geometry& g,double station,bool reverse,Span& ou
     }
     if(NCG76OrbitContour::IsStraightSideContour(g)){
         Span span{};
-        if(!ContourSpan(g,Stage::CircleEntry,0U,span))return false;
-        if(probe>=span.start&&probe<span.end){out=span;return station>=span.start&&station<=span.end;}
+        if(!NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g)){
+            if(!ContourSpan(g,Stage::CircleEntry,0U,span))return false;
+            if(probe>=span.start&&probe<span.end){out=span;return station>=span.start&&station<=span.end;}
+        }
         for(unsigned side=0U;side<NCG76OrbitContour::FinishLegCount(g);++side){
             if(!ContourSpan(g,Stage::ContourFinish,side,span))return false;
             if(probe>=span.start&&probe<span.end){out=span;return station>=span.start&&station<=span.end;}
@@ -115,6 +140,7 @@ inline bool ContourLocate(const Geometry& g,double station,bool reverse,Span& ou
         return false;
     }
     for(Stage stage:{Stage::CircleEntry,Stage::Orbit,Stage::ReturnCenter}){
+        if(stage==Stage::CircleEntry&&NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g))continue;
         Span span{};if(!ContourSpan(g,stage,0U,span))return false;
         if(probe>=span.start&&probe<span.end){out=span;return station>=span.start&&station<=span.end;}
     }
@@ -125,12 +151,16 @@ inline long double LayerStart(const Geometry& g,unsigned count) noexcept
     const long double n=count,r=g.radiusMm,k=g.layerStepMm;
     const long double sum=count?n*(r+(r-static_cast<long double>(count-1U)*k))*0.5L:0.0L;
     const long double advance=count==g.circleLayerCount?r:n*k;
+    const double unit=NCG76SphereRuntimeGeometry::QuadrantRestricted(g)?
+        NCG76SphereRuntimeGeometry::QuadrantUnitPathLength(g):NCG76SphereRuntimeGeometry::TwoPi;
     return static_cast<long double>(g.travelMm)+r+
-        (2.0L+static_cast<long double>(NCG76SphereRuntimeGeometry::TwoPi))*sum+advance;
+        (2.0L+static_cast<long double>(unit))*sum+advance;
 }
-inline bool GetSpan(const Geometry& g,Stage stage,unsigned layer,Span& out) noexcept
+inline bool GetSpan(const Geometry& g,Stage stage,unsigned layer,Span& out,unsigned pieceIndex=NoPiece) noexcept
 {
-    out=Span{};out.stage=stage;out.layer=layer;
+    out=Span{};out.stage=stage;out.layer=layer;out.pieceIndex=pieceIndex;
+    if(pieceIndex!=NoPiece&&(!NCG76SphereRuntimeGeometry::QuadrantRestricted(g)||
+       g.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere||stage!=Stage::Orbit))return false;
     if(!g.valid)return false;
     if(g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)return ContourSpan(g,stage,layer,out);
     if(g.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere){
@@ -152,7 +182,19 @@ inline bool GetSpan(const Geometry& g,Stage stage,unsigned layer,Span& out) noex
         if(!NCG76SphereRuntimeGeometry::LayerAt(g,layer,here)||!NCG76SphereRuntimeGeometry::LayerAt(g,layer+1U,next))return false;
         const long double base=LayerStart(g,layer),r=here.radiusMm,arc=here.arcLengthMm;
         if(stage==Stage::CircleEntry){begin=base;end=base+r;out.length=here.radiusMm;}
-        else if(stage==Stage::Orbit){begin=base+r;end=begin+arc;out.length=here.arcLengthMm;}
+        else if(stage==Stage::Orbit){
+            begin=base+r;end=begin+arc;out.length=here.arcLengthMm;
+            if(pieceIndex!=NoPiece){
+                NCG76SphereRuntimeGeometry::BoundaryPiece piece{};
+                if(!NCG76SphereRuntimeGeometry::QuadrantPieceAt(g,layer,pieceIndex,piece))return false;
+                begin+=piece.prefix;end=base+r+arc;out.length=piece.length;
+                if(pieceIndex+1U<NCG76SphereRuntimeGeometry::QuadrantPieceCount(g)){
+                    NCG76SphereRuntimeGeometry::BoundaryPiece nextPiece{};
+                    if(!NCG76SphereRuntimeGeometry::QuadrantPieceAt(g,layer,pieceIndex+1U,nextPiece))return false;
+                    end=base+r+nextPiece.prefix;
+                }
+            }
+        }
         else if(stage==Stage::ReturnCenter){begin=base+r+arc;end=begin+r;out.length=here.radiusMm;}
         else{begin=base+r+arc+r;end=LayerStart(g,layer+1U);out.length=next.depthMm-here.depthMm;}
     }
@@ -160,10 +202,10 @@ inline bool GetSpan(const Geometry& g,Stage stage,unsigned layer,Span& out) noex
     return std::isfinite(out.start)&&std::isfinite(out.end)&&std::isfinite(out.length)&&
         out.start>=0.0&&out.end>out.start&&out.length>0.0;
 }
-inline bool Station(const Geometry& g,Stage stage,unsigned layer,double fraction,double& station) noexcept
+inline bool Station(const Geometry& g,Stage stage,unsigned layer,double fraction,double& station,unsigned pieceIndex=NoPiece) noexcept
 {
     station=0.0;Span span{};
-    if(!GetSpan(g,stage,layer,span)||!std::isfinite(fraction)||fraction<0.0||fraction>1.0)return false;
+    if(!GetSpan(g,stage,layer,span,pieceIndex)||!std::isfinite(fraction)||fraction<0.0||fraction>1.0)return false;
     station=fraction==0.0?span.start:fraction==1.0?span.end:span.start+(span.end-span.start)*fraction;
     return std::isfinite(station)&&station>=span.start&&station<=span.end&&
         (fraction==0.0||station>span.start)&&(fraction==1.0||station<span.end);
@@ -206,12 +248,62 @@ inline bool Locate(const Geometry& g,double station,bool reverse,Span& out) noex
     }
     for(Stage stage:{Stage::CircleEntry,Stage::Orbit,Stage::ReturnCenter,Stage::AdvanceCenter}){
         Span span{};if(!GetSpan(g,stage,low,span))return false;
-        if(probe>=span.start&&probe<span.end){out=span;return station>=span.start&&station<=span.end;}
+        if(probe>=span.start&&probe<span.end){
+            if(stage==Stage::Orbit&&NCG76SphereRuntimeGeometry::QuadrantRestricted(g)){
+                const unsigned count=NCG76SphereRuntimeGeometry::QuadrantPieceCount(g);
+                for(unsigned piece=0U;piece<count;++piece){
+                    if(!GetSpan(g,stage,low,span,piece))return false;
+                    if(probe>=span.start&&probe<span.end){out=span;return station>=span.start&&station<=span.end;}
+                }
+                return false;
+            }
+            out=span;return station>=span.start&&station<=span.end;
+        }
     }
     return false;
 }
 inline double Fraction(const Span& span,double station) noexcept
 {return station==span.start?0.0:station==span.end?1.0:(station-span.start)/(span.end-span.start);}
+// Arc parameters belong to one stop-delimited retained span. A restricted
+// tour's through-center lines never acquire circular interpolation authority.
+inline bool ArcParameters(const Geometry& g,const Span& span,double& angleStart,double& angleEnd,
+    double& radius,unsigned& layerIndex) noexcept
+{
+    angleStart=0.0;angleEnd=NCG76SphereRuntimeGeometry::TwoPi;radius=g.radiusMm;layerIndex=span.layer;
+    if(g.kind==NCG76SphereRuntimeGeometry::Kind::Arc){angleEnd=g.arcSweepRad;return true;}
+    if(NCG76SphereRuntimeGeometry::QuadrantRestricted(g)){
+        unsigned piece=NoPiece;
+        if(g.kind==NCG76SphereRuntimeGeometry::Kind::Sphere&&span.stage==Stage::Orbit)piece=span.pieceIndex;
+        else if(g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&span.stage==Stage::ContourFinish){piece=span.layer;layerIndex=0U;}
+        if(piece==NoPiece)return false;
+        NCG76SphereRuntimeGeometry::BoundaryPiece boundary{};
+        if(!NCG76SphereRuntimeGeometry::QuadrantPieceAt(g,layerIndex,piece,boundary)||!boundary.circle)return false;
+        NCG76SphereRuntimeGeometry::Layer layer{};
+        if(!NCG76SphereRuntimeGeometry::LayerAt(g,layerIndex,layer))return false;
+        angleStart=boundary.circleStartAngle;angleEnd=boundary.circleEndAngle;radius=layer.radiusMm;return true;
+    }
+    if(span.stage!=Stage::Orbit)return false;
+    NCG76SphereRuntimeGeometry::Layer layer{};
+    if(!NCG76SphereRuntimeGeometry::LayerAt(g,span.layer,layer))return false;
+    radius=layer.radiusMm;return true;
+}
+inline bool EvaluateBoundaryPiece(const Geometry& g,unsigned layer,unsigned pieceIndex,double fraction,
+    Point8& point,Point8& center) noexcept
+{
+    NCG76SphereRuntimeGeometry::BoundaryPiece piece{};
+    if(!NCG76SphereRuntimeGeometry::QuadrantPieceAt(g,layer,pieceIndex,piece))return false;
+    center=piece.center;
+    if(fraction==0.0){point=piece.start;return true;}
+    if(fraction==1.0){point=piece.end;return true;}
+    if(piece.circle){
+        Point3 tangent{},curvature{};
+        return NCG76SphereRuntimeGeometry::CircleAt(g,layer,piece.circleStartAngle+
+            (piece.circleEndAngle-piece.circleStartAngle)*fraction,point,tangent,curvature);
+    }
+    point=piece.start;
+    for(unsigned a=0U;a<3U;++a)point[a]=piece.start[a]+(piece.end[a]-piece.start[a])*fraction;
+    return NCG76SphereRuntimeGeometry::Detail::Finite(point);
+}
 inline bool Evaluate(const Geometry& g,const Span& span,double fraction,Point8& point,Point8& center) noexcept
 {
     if(!std::isfinite(fraction)||fraction<0.0||fraction>1.0)return false;
@@ -226,12 +318,15 @@ inline bool Evaluate(const Geometry& g,const Span& span,double fraction,Point8& 
                !NCG76OrbitContour::NominalCenterAt(g,span.layer,fraction,center))return false;
         }else if(NCG76OrbitContour::IsStraightSideContour(g)){
             center=g.endMCS;
+            if(span.stage==Stage::ContourFinish&&NCG76SphereRuntimeGeometry::QuadrantRestricted(g))
+                return EvaluateBoundaryPiece(g,0U,span.layer,fraction,point,center);
             if(span.stage==Stage::ContourFinish){
                 double length=0.0,prefix=0.0;
                 if(!NCG76OrbitContour::FinishLegAt(g,span.layer,begin,end,center,length,prefix))return false;
             }else{
                 Point8 vertex{};
-                if(!NCG76OrbitContour::FinishVertexAt(g,0U,vertex))return false;
+                const unsigned vertexIndex=span.stage==Stage::ReturnCenter?NCG76OrbitContour::FinishLegCount(g):0U;
+                if(!NCG76OrbitContour::FinishVertexAt(g,vertexIndex,vertex))return false;
                 if(span.stage==Stage::CircleEntry){begin=g.endMCS;end=vertex;}
                 else if(span.stage==Stage::ReturnCenter){begin=vertex;end=g.endMCS;}
                 else return false;
@@ -257,14 +352,36 @@ inline bool Evaluate(const Geometry& g,const Span& span,double fraction,Point8& 
         if(!GetSpan(g,span.stage,span.layer,expected)||span.start!=expected.start||
             span.end!=expected.end||span.length!=expected.length||
             !NCG76SphereRuntimeGeometry::NominalAt(g,fraction,point,tangent,curvature))return false;
-        center=point;return true;
+        if(g.kind==NCG76SphereRuntimeGeometry::Kind::Arc){
+            // Retained subarcs share the original machining arc's center.
+            // Keep the fixed native axes identical to the nominal leg.
+            center=g.startMCS;
+            for(unsigned a=0U;a<3U;++a)center[a]=g.arcCenterMCS[a];
+        }else center=point;
+        return true;
     }
+    Span expected{};
+    if(!GetSpan(g,span.stage,span.layer,expected,span.pieceIndex)||span.start!=expected.start||
+       span.end!=expected.end||span.length!=expected.length)return false;
     if(span.stage==Stage::InitialDepth){begin=g.startMCS;end=g.endMCS;}
     else{
         NCG76SphereRuntimeGeometry::Layer layer{},next{};
         Point8 circle{};
         if(!NCG76SphereRuntimeGeometry::LayerAt(g,span.layer,layer)||
             !NCG76SphereRuntimeGeometry::CircleAt(g,span.layer,0.0,circle,tangent,curvature))return false;
+        if(NCG76SphereRuntimeGeometry::QuadrantRestricted(g)){
+            if(span.stage==Stage::Orbit){
+                if(span.pieceIndex==NoPiece)return false;
+                return EvaluateBoundaryPiece(g,span.layer,span.pieceIndex,fraction,point,center);
+            }
+            if(span.stage==Stage::CircleEntry||span.stage==Stage::ReturnCenter){
+                const unsigned index=span.stage==Stage::CircleEntry?0U:
+                    NCG76SphereRuntimeGeometry::QuadrantPieceCount(g)-1U;
+                NCG76SphereRuntimeGeometry::BoundaryPiece piece{};
+                if(!NCG76SphereRuntimeGeometry::QuadrantPieceAt(g,span.layer,index,piece))return false;
+                circle=span.stage==Stage::CircleEntry?piece.start:piece.end;
+            }
+        }
         if(span.stage==Stage::Orbit){
             if(!NCG76SphereRuntimeGeometry::CircleAt(g,span.layer,
                 fraction*NCG76SphereRuntimeGeometry::TwoPi,point,tangent,curvature))return false;
@@ -288,6 +405,7 @@ inline bool Evaluate(const Geometry& g,const Span& span,double fraction,Point8& 
 inline bool AxisEnvelope(const Geometry& g,unsigned mode,double height,unsigned axis,double& minimum,double& maximum) noexcept
 {
     if(axis>=8U||!ValidMode(g,mode)||!std::isfinite(height)||height<0.0)return false;
+    mode=RouteMode(g,mode); // Admission and runtime use the same restricted-B0 clearance route.
     minimum=g.boundsMinMCS[axis];maximum=g.boundsMaxMCS[axis];
     if(g.kind==NCG76SphereRuntimeGeometry::Kind::Line&&g.travelMm==0.0)
         return std::isfinite(minimum)&&std::isfinite(maximum)&&minimum<=maximum;
@@ -310,6 +428,20 @@ inline bool AxisEnvelope(const Geometry& g,unsigned mode,double height,unsigned 
     if(mode==0U&&g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&height>0.0&&axis<3U){
         minimum=std::nextafter(minimum-height,-std::numeric_limits<double>::infinity());
         maximum=std::nextafter(maximum+height,std::numeric_limits<double>::infinity());
+    }else if(g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&(mode==3U||mode==4U)&&height>0.0){
+        Point3 machiningAxis{};
+        if(!NCG76OrbitContour::CenterFlushAxis(g,machiningAxis)||(mode==4U&&height<g.radiusMm))return false;
+        if(axis<3U){
+            // Each center lies on start->end. A B4 corner lies between that
+            // center and its E6 top. Straight outbound/return segments stay
+            // inside the union of these endpoint bounds and the nominal box.
+            const double offset=-machiningAxis[axis]*height;
+            const double low=(std::min)(g.startMCS[axis],g.endMCS[axis])+offset-g.coordinateErrorBoundMm;
+            const double high=(std::max)(g.startMCS[axis],g.endMCS[axis])+offset+g.coordinateErrorBoundMm;
+            if(!std::isfinite(low)||!std::isfinite(high))return false;
+            minimum=(std::min)(minimum,std::nextafter(low,-std::numeric_limits<double>::infinity()));
+            maximum=(std::max)(maximum,std::nextafter(high,std::numeric_limits<double>::infinity()));
+        }
     }else if(mode==1U){
         if(axis==2U&&height>0.0)
             maximum=std::nextafter(maximum+height,std::numeric_limits<double>::infinity());

@@ -6222,6 +6222,12 @@ int EtherCatMaster::ecx_LRW_FRMW(
         return -1;
     }
 
+    // Retain the classification of the serialized image before ending the
+    // reservation. A certified zero during a machining pause may be used to
+    // count a receive miss; a scrubbed frame never earns a motion/zero ACK.
+    const bool eligibleForMissCounting = !frameReservation.handoff.scrubbed ||
+        frameReservation.g76TransportPauseZeroSerialized;
+
     // =============================================================
     // Exact software send point timing
     // =============================================================
@@ -6852,7 +6858,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
             *cleanReceiveDeadline = isRuntimeProcessImage && sendSucceeded &&
                 txReceipt.reason == NicTxReason::Accepted && txReceipt.callSequence != 0ULL &&
                 txReceipt.nalInvoked == 1U && txReceipt.apiResult != 0 && txReceipt.submitted == 1U &&
-                !frameReservation.handoff.scrubbed && rxDeadlineValid && clockDeadline &&
+                eligibleForMissCounting && rxDeadlineValid && clockDeadline &&
                 rxAttemptNumber != 0U && rxLastCallDiagnosticValid && onlyEmptyReceiveCalls &&
                 rxLength == 0 && rxCycleEventFailedCount == 0U && rxCycleEventFallbackSleepCount == 0U &&
                 rxCycleReceiveCallMaxNs < ETHERCAT_RX4A_NAL_STALL_HINT_NS;

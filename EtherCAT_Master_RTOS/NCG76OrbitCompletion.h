@@ -16,6 +16,74 @@ constexpr unsigned BinCount=256U;
 constexpr std::uint32_t PercentScale=1000000U,FullPercent=100U*PercentScale;
 enum class State:std::uint8_t { Disabled,Armed,Inspecting,Retry,Passed,Fault,StoppedByTime,RetryExhausted };
 constexpr unsigned MaximumRetryLimit=99U;
+// First cause which condemns a bin owns its entire width, including its
+// erased prefix. The first observed sample separately preserves co-causes.
+enum class LossReason:std::uint8_t {
+    History,GapInvalid,DemandNonPositive,Reverse,Tracking,Continuity,Unobserved,VoltageNotOpen,QualifiedShort
+};
+using LossMask=std::uint16_t;
+constexpr unsigned LossReasonCount=9U,SectorCount=16U;
+static_assert(BinCount%SectorCount==0U&&SectorCount==16U,"A sector mask covers 16 equal station intervals");
+inline LossMask LossBit(LossReason reason) noexcept
+{return static_cast<LossMask>(1U<<static_cast<unsigned>(reason));}
+inline unsigned PrimaryReason(LossMask reasons) noexcept
+{
+    // Electrical evidence has priority over a coincident reversal. Keep the
+    // historical ordering for simulation records without these two causes.
+    if(reasons&(LossBit(LossReason::VoltageNotOpen)|LossBit(LossReason::QualifiedShort))){
+        if(reasons&LossBit(LossReason::History))return static_cast<unsigned>(LossReason::History);
+        if(reasons&LossBit(LossReason::GapInvalid))return static_cast<unsigned>(LossReason::GapInvalid);
+        if(reasons&LossBit(LossReason::QualifiedShort))return static_cast<unsigned>(LossReason::QualifiedShort);
+        return static_cast<unsigned>(LossReason::VoltageNotOpen);
+    }
+    unsigned primary=0U;
+    while(primary+1U<LossReasonCount&&!(reasons&(1U<<primary)))++primary;
+    return primary;
+}
+struct LagObservation
+{
+    std::uint64_t tick=0ULL;
+    double axisError=0.0,axisTolerance=0.0;
+    unsigned circle=0U;
+    std::uint8_t bin=0U,axis=255U;
+    char axisAddress='\0';bool rotary=false;
+};
+struct LowObservation
+{
+    std::uint64_t tick=0ULL;
+    double voltageV=0.0;
+    unsigned circle=0U;
+    std::uint8_t bin=0U;
+    bool available=false;
+};
+struct FirstLoss
+{
+    std::uint64_t tick=0ULL;
+    double voltageV=0.0,demandMmMin=0.0,axisError=0.0,axisTolerance=0.0;
+    unsigned circle=0U;
+    LossMask reasons=0U;
+    std::uint8_t axis=255U,bin=0U;
+    bool available=false,gapValid=false,rotary=false;
+};
+struct SweepDiagnostic
+{
+    std::uint64_t session=0ULL,sequence=0ULL,tick=0ULL,attempt=0ULL;
+    std::uint32_t percentScaled=0U,targetScaled=0U;
+    unsigned circles=0U,requiredPasses=0U,qualifiedPasses=0U,retryLimit=0U;
+    double expectedMm=0.0,qualifiedMm=0.0,historyDiscardedMm=0.0,zeroDemandMm=0.0;
+    std::array<double,LossReasonCount> lossMm{};
+    std::array<std::uint16_t,LossReasonCount> reasonSectors{};
+    FirstLoss firstLoss{};
+    LagObservation firstLag{};
+    LowObservation firstLow{};
+    std::uint64_t lagObservedTicks=0ULL;
+    double voltageThresholdV=0.0;
+    bool physicalVoltageRule=false,voltageThresholdValid=false;
+    std::uint16_t lossSectors=0U;
+    bool accepted=false,invalidatedByHistory=false,fullCircle=false,atPerimeter=false;
+};
+static_assert(std::is_trivially_copyable<SweepDiagnostic>::value&&sizeof(SweepDiagnostic)<=352U,
+    "Completed-sweep diagnostic must fit a fixed small mailbox entry");
 // EDM365: retained observations of completed whole inspection sweeps only.
 // The runtime owns its failed-sweep counter independently. These observations
 // cannot supply source, physical-settle or endpoint-release authority.
@@ -61,25 +129,32 @@ class Coverage
 public:
     bool Begin(double length) noexcept
     {
-        length_=length;qualified_=0.0;fullBins_=0U;bad_.fill(false);
+        length_=length;qualified_=0.0;fullBins_=0U;bad_.fill(false);resolvedBins_.fill(0U);
         if(!std::isfinite(length)||length<=0.0){length_=0.0;end_.fill(0.0);return false;}
         for(unsigned i=0U;i<BinCount;++i)end_[i]=Boundary(i);
         return true;
     }
     bool Observe(double from,double to,bool qualified) noexcept
+    {return ObserveReasons(from,to,qualified?0U:LossBit(LossReason::DemandNonPositive),nullptr);}
+    bool ObserveReasons(double from,double to,LossMask reasons,SweepDiagnostic* diagnostic,
+        double demandMmMin=-1.0) noexcept
     {
         if(!std::isfinite(from)||!std::isfinite(to)||length_<=0.0||from<0.0||to<0.0||from>length_||to>length_)return false;
-        if(to<from){std::swap(from,to);qualified=false;}
+        const bool backwards=to<from;
+        if(backwards){std::swap(from,to);reasons|=LossBit(LossReason::Reverse);}
+        // Keep the original ascending arithmetic order. On a reverse span
+        // the highest newly lost bin was physically traversed first.
+        const bool reverseFirst=backwards&&diagnostic&&!diagnostic->firstLoss.available;
         const unsigned first=Index(from),last=Index(to);
         for(unsigned i=first;i<=last;++i){
             const double begin=Boundary(i),finish=Boundary(i+1U);
             const double a=(std::max)(from,begin),b=(std::min)(to,finish);
-            if(!qualified){if(b>a||from==to)MarkBad(i);continue;}
+            if(reasons){if(b>a||from==to)MarkBad(i,reasons,diagnostic,demandMmMin,reverseFirst);continue;}
             if(b<=a||bad_[i])continue;
             // Missing/unqualified travel is not fabricated as coverage.
-            if(a>end_[i])MarkBad(i);
+            if(a>end_[i])MarkBad(i,LossBit(LossReason::Continuity),diagnostic,demandMmMin,false);
             else if(b>end_[i]){
-                if(b==finish&&end_[i]!=finish)++fullBins_;
+                if(b==finish&&end_[i]!=finish){++fullBins_;++resolvedBins_[Sector(i)];}
                 qualified_+=b-end_[i];end_[i]=b;
             }
         }
@@ -88,18 +163,43 @@ public:
     double QualifiedLength()const noexcept
     {return fullBins_==BinCount?length_:(std::max)(0.0,qualified_);}
     double Length()const noexcept{return length_;}
+    void FinishDiagnostics(SweepDiagnostic& record) const noexcept
+    {
+        auto& unseen=record.reasonSectors[static_cast<unsigned>(LossReason::Unobserved)];
+        for(unsigned sector=0U;sector<SectorCount;++sector)
+            if(resolvedBins_[sector]<BinCount/SectorCount)
+                unseen|=static_cast<std::uint16_t>(1U<<sector);
+    }
 private:
-    void MarkBad(unsigned i) noexcept
+    static unsigned Sector(unsigned i) noexcept{return i/(BinCount/SectorCount);}
+    void MarkBad(unsigned i,LossMask reasons,SweepDiagnostic* diagnostic,double demandMmMin,bool reverseFirst) noexcept
     {
         if(bad_[i])return;
         if(end_[i]==Boundary(i+1U))--fullBins_;
+        else ++resolvedBins_[Sector(i)];
         qualified_-=end_[i]-Boundary(i);bad_[i]=true;
+        if(diagnostic){
+            // Reasons are ordered by the existing qualification predicates.
+            const unsigned reason=PrimaryReason(reasons);
+            const double width=Boundary(i+1U)-Boundary(i);
+            diagnostic->lossMm[reason]+=width;
+            if(reason==static_cast<unsigned>(LossReason::DemandNonPositive)&&demandMmMin==0.0)
+                diagnostic->zeroDemandMm+=width;
+            diagnostic->reasonSectors[reason]|=static_cast<std::uint16_t>(1U<<Sector(i));
+            auto& sample=diagnostic->firstLoss;
+            if(!sample.available||reverseFirst){
+                sample.available=true;sample.bin=static_cast<std::uint8_t>(i);sample.reasons=reasons;
+            }
+        }
     }
     double Boundary(unsigned i)const noexcept{return i==BinCount?length_:length_*(static_cast<double>(i)/BinCount);}
     unsigned Index(double station)const noexcept
     {return station==length_?BinCount-1U:(std::min)(BinCount-1U,static_cast<unsigned>((station/length_)*BinCount));}
     std::array<double,BinCount> end_{};
     std::array<bool,BinCount> bad_{};
+    // A bin is resolved when fully credited or permanently excluded. A
+    // remaining, unvisited suffix needs no fabricated sample or voltage.
+    std::array<std::uint8_t,SectorCount> resolvedBins_{};
     double length_=0.0,qualified_=0.0;
     unsigned fullBins_=0U;
 };

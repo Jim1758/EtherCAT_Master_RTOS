@@ -5705,13 +5705,27 @@ namespace
     }
     // EDM174_FIX1_COMM_PRINTER_END
 
-    // P50-only observation of the transport pause, independent of NC HOLD.
-    OSCARMAX_DIAG_NOINLINE void PrintG01TransportPause(MotionCore& motion)
+    const char* PdoMissDispositionName(MotionG76TransportMissDisposition disposition) noexcept
+    {
+        switch (disposition)
+        {
+        case MotionG76TransportMissDisposition::None: return "NONE";
+        case MotionG76TransportMissDisposition::Paused: return "PAUSED";
+        case MotionG76TransportMissDisposition::Resumed: return "RESUMED";
+        case MotionG76TransportMissDisposition::LimitExceeded: return "LIMIT_EXCEEDED";
+        case MotionG76TransportMissDisposition::StateNotEligible: return "STATE_NOT_ELIGIBLE";
+        case MotionG76TransportMissDisposition::RequalificationFailed: return "REQUALIFICATION_FAILED";
+        }
+        return "UNKNOWN";
+    }
+
+    // Format snapshots on the console task, outside the PDO callback.
+    OSCARMAX_DIAG_NOINLINE void PrintEdmTransportPause(MotionCore& motion)
     {
         static bool policyLogged = false;
         if (!policyLogged)
         {
-            RtPrintf("[G01-PDO] event=POLICY_READY mode=DIAGNOSTIC_RX_RETRY scope=PHYSICAL_G01_Z_B0_NOMINAL_FORWARD emptyRx=PAUSE_RETRY zeroConfirmMinMs=50 pauseBudget=EXISTING_SETTLE_TIMEOUT maxPauseMs=5000 dataError=STOP persistentLoss=GLOBAL_ESTOP\n");
+            RtPrintf("[G01-PDO] event=POLICY_READY scope=EDM_PROCESS key=Communication.MaxMissedPdoCycles unit=CONSECUTIVE_EMPTY_RX trip=COUNT_GT_LIMIT zeroConfirmMinMs=50 dataError=STOP persistentLoss=GLOBAL_ESTOP\n");
             policyLogged = true;
             return;
         }
@@ -5732,16 +5746,25 @@ namespace
             resumeTick != value.transportResumeTick || paused != value.transportPaused ||
             terminal != value.terminal;
         const bool retryChanged = retries != value.transportRetryCount;
-        if (!value.transportPauseCount || (!stateChanged && !retryChanged) ||
+        const auto& fault = value.firstInputFault;
+        const bool pdoFault = value.terminal && fault.valid &&
+            (fault.gate == MotionG76SphereInputGate::PdoCycleInvalid ||
+             fault.gate == MotionG76SphereInputGate::PdoNotContiguous ||
+             fault.gate == MotionG76SphereInputGate::InputPdoInvalid);
+        if ((!value.transportPauseCount && !value.transportMissPeak && !pdoFault) || (!stateChanged && !retryChanged) ||
             (!stateChanged && retryPolls < 100U)) return;
         // Retry-only summaries are limited to one per 100 P50 polls (~1 s).
         // A resume/stop always includes the latest cumulative retry count.
-        RtPrintf("[G01-PDO] session=%llu event=%s pauses=%u retries=%u pauseTick=%llu lastRetryTick=%llu resumeTick=%llu budgetUs=%llu preSource=COLLISION_PHYSICAL preValid=%u preTick=%llu preGapMv=%d preShort=%u shortWait=%u budgetExpired=%u runtimeFault=%u terminal=%u\n",
+        RtPrintf("[G01-PDO] session=%llu event=%s pauses=%u retries=%u consecutive=%u maxAllowed=%u peak=%u decision=%s pauseTick=%llu lastRetryTick=%llu resumeTick=%llu budgetUs=%llu preSource=COLLISION_PHYSICAL preValid=%u preTick=%llu preGapMv=%d preShort=%u shortWait=%u budgetExpired=%u runtimeFault=%u terminal=%u B=%u phase=%u auxWork=%u inputGate=%s\n",
             static_cast<unsigned long long>(value.session),
             value.terminal ? (value.completed ? "COMPLETE" : "STOPPED") :
                 !stateChanged ? "RETRY_SUMMARY" : value.transportPaused ? "PAUSED" : "RESUMED",
             static_cast<unsigned>(value.transportPauseCount),
             static_cast<unsigned>(value.transportRetryCount),
+            static_cast<unsigned>(value.transportMissCount),
+            static_cast<unsigned>(value.transportMissLimit),
+            static_cast<unsigned>(value.transportMissPeak),
+            PdoMissDispositionName(value.transportMissDisposition),
             static_cast<unsigned long long>(value.transportPauseTick),
             static_cast<unsigned long long>(value.transportLastRetryTick),
             static_cast<unsigned long long>(value.transportResumeTick),
@@ -5752,7 +5775,10 @@ namespace
             value.transportLastValidShort ? 1U : 0U,
             value.transportShortBlocked ? 1U : 0U,
             value.transportBudgetExpired ? 1U : 0U,
-            static_cast<unsigned>(value.runtimeFault), value.terminal ? 1U : 0U);
+            static_cast<unsigned>(value.runtimeFault), value.terminal ? 1U : 0U,
+            value.cycle.retreatMode, static_cast<unsigned>(fault.valid ? fault.phaseBeforeFault : value.cycle.phase),
+            static_cast<unsigned>(fault.valid ? fault.returnGapWorkBeforeFault : value.returnGapMachiningActive),
+            MotionG76SphereInputGateName(fault.gate));
         pauses = value.transportPauseCount; resumeTick = value.transportResumeTick;
         paused = value.transportPaused; terminal = value.terminal;
         retries = value.transportRetryCount; retryPolls = 0U;
@@ -6736,7 +6762,7 @@ int EtherCatMaster::RunRealTimeCycle_EDM_SINKER_MODE()//主要程式迴圈執行
         if(scopeNowNs) MachiningScope379::PublishNcState(static_cast<std::uint32_t>(m_NC->GetState()),scopeNowNs);
         MachiningScope379::Service(static_cast<std::uint32_t>(m_Axes.size()),scopeNowNs);
         PrintEDM174CommunicationTrace();
-        PrintG01TransportPause(m_Motion);
+        PrintEdmTransportPause(m_Motion);
         PrintG01TerminalRxEvidence(m_Motion);
         // EDM386_G01_RESPONSE_TRACE_BEGIN
         PrintG01ResponseTrace(m_Motion);

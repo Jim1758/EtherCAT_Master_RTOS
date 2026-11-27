@@ -1,5 +1,6 @@
 // BX / Path Core V2-01. G01 is a distinct feed producer, not a G00 override.
 #include "NCManager.h"
+#include "EDMManualGapZConfig.h"
 #include "NCFinishPolicy.h"
 #include "NCMachiningTimePolicy.h"
 #include "NCEDMCoordinatedLineSource384.h"
@@ -399,10 +400,13 @@ void NCManager::ClearCncModalFeedSameThread() noexcept
 }
 
 NC_PATH_FEED_NOINLINE
-bool NCManager::IsCncFeedValueCurrentSameThread(const CncFeedValueSnapshot& snapshot) const noexcept
+bool NCManager::IsCncFeedValueCurrentSameThread(const CncFeedValueSnapshot& snapshot, bool physicalG76) const noexcept
 {
+    // Only a current physical G76 block may author a feed outside the ordinary
+    // CNC range. A later modal reader still validates against its own range.
+    const double maximum = physicalG76 && snapshot.programmed ? NCG76Sphere::MaximumNativeFeedMmMin : 100.0;
     if (!snapshot.valid || !std::isfinite(snapshot.feedMMMin) ||
-        snapshot.feedMMMin <= 0.0 || snapshot.feedMMMin > 100.0 ||
+        snapshot.feedMMMin <= 0.0 || snapshot.feedMMMin > maximum ||
         snapshot.run == 0ULL || snapshot.run != m_pathCoreLiveBookkeeping.currentRunToken ||
         snapshot.cache == 0ULL || snapshot.cache != GetBaseProgramCache().GetGeneration() ||
         !snapshot.ownerLease.Matches(m_programMotionLease) ||
@@ -425,7 +429,7 @@ bool NCManager::IsCncFeedValueCurrentSameThread(const CncFeedValueSnapshot& snap
 
 NC_PATH_FEED_NOINLINE
 bool NCManager::CaptureCncFeedValueSameThread(const NCBlock& block,
-    CncFeedValueSnapshot& snapshot) const noexcept
+    CncFeedValueSnapshot& snapshot, bool physicalG76) const noexcept
 {
     snapshot = CncFeedValueSnapshot{};
     if (block.has('F'))
@@ -444,7 +448,7 @@ bool NCManager::CaptureCncFeedValueSameThread(const NCBlock& block,
         snapshot = m_cncModalFeed;
         snapshot.programmed = false;
     }
-    return IsCncFeedValueCurrentSameThread(snapshot);
+    return IsCncFeedValueCurrentSameThread(snapshot, physicalG76 && block.hasG && block.gCode == 76);
 }
 
 NC_PATH_FEED_NOINLINE
@@ -4240,6 +4244,8 @@ void NCManager::ObserveEDM171NominalFeedbackSameThread(const MotionFeedbackEvent
 NC_PATH_FEED_NOINLINE
 bool NCManager::IsEDM171AirProgramSameThread(int firstPC) const noexcept
 {
+    const bool physicalInput=EDM382::Current().enabled;
+    if(EDM382::Current().configurationInvalid)return false;
     bool intent=false;
     for (unsigned offset=0U;offset<96U;++offset)
     {
@@ -4276,11 +4282,11 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC) const noexcept
         // EDM340/335: validate both policies against the complete original
         // authored row, then remove metadata only from one local geometry.
         // No parsed/string temporary is created for each lookahead row.
-        const bool timedP11=NCG76TimedP11Source::IsOptIn(b);
+        const bool timedP11=NCG76TimedP11Source::IsOptIn(b,physicalInput);
         NCBlock geometry=b;
         if(NCMachiningTimePolicy::Requests(b)){
             NCMachiningTime::Config timing{};
-            if(!NCMachiningTimePolicy::StripValidated(parsed,b,geometry,timing))return false;
+            if(!NCMachiningTimePolicy::StripValidated(parsed,b,geometry,timing,physicalInput))return false;
         }
         if((b.gCode==1||b.gCode==2||b.gCode==3)&&b.has(NCFinishPolicy::CountAddress)){
             std::uint32_t finishCount=0U;
@@ -4288,7 +4294,7 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC) const noexcept
             geometry.hasParam['L'-'A']=false;geometry.param['L'-'A']=0.0;
         }
         if(b.gCode==76&&b.has('L')){
-            std::uint32_t rounds=0U;if(!NCOrbitCompletionPolicy::Decode(parsed,b,rounds))return false;
+            std::uint32_t rounds=0U;if(!NCOrbitCompletionPolicy::Decode(parsed,b,rounds,physicalInput))return false;
             geometry.hasParam['L'-'A']=false;geometry.param['L'-'A']=0.0;
         }
         b=geometry;
@@ -4305,15 +4311,18 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC) const noexcept
         }
         if (orbit)
         {
+            // A physical program may not receive a grant through a legacy
+            // orbit shape which the actual physical dispatcher cannot own.
+            if(physicalInput&&!timedP11&&!IsG76SphereBlock(b))return false;
             if(timedP11){
                 NCG76TimedP11Source::Words words{};
-                const auto status=NCG76TimedP11Source::Decode(parsed,words);
+                const auto status=NCG76TimedP11Source::Decode(parsed,words,physicalInput);
                 if(CoordSys.isInchMode||CoordSys.activePlane!=17||
                     (status!=NCG76TimedP11Source::Status::Ok&&
                      status!=NCG76TimedP11Source::Status::UnresolvedModalB))return false;
             }else if(IsG76SphereBlock(b)){
                 NCG76SphereSource::Words words{};
-                const auto status=NCG76SphereSource::Decode(parsed,words);
+                const auto status=NCG76SphereSource::Decode(parsed,words,physicalInput);
                 // This is literal lookahead only. Unresolved B is syntactically
                 // sound but MUST acquire actual committed provenance at dispatch.
                 // No fake modal receipt is manufactured by the program scanner.

@@ -392,21 +392,25 @@ void NCManager::PrintProgramStartDiagnostic() const noexcept
 }
 
 bool NCManager::RejectProgramLoad(
-    const char* reason, const std::string& filepath) noexcept
+    const char* reason, const std::string& filepath, bool blockStart) noexcept
 {
     m_programLoadRejectDiagnostic = reason;
-    m_programLoadStartBlocked = true;
-    RtPrintf("[NC-LOAD-CJ] REJECTED reason=%s requested=%.240s current=%.240s startBlocked=1\n",
-        reason, filepath.c_str(), m_mainProgramName.c_str());
+    if (blockStart) m_programLoadStartBlocked = true;
+    RtPrintf("[NC-LOAD-CJ] REJECTED reason=%s requested=%.240s current=%.240s startBlocked=%u\n",
+        reason, filepath.c_str(), m_mainProgramName.c_str(), m_programLoadStartBlocked ? 1U : 0U);
     PrintProgramStartDiagnostic();
     return false;
 }
 
 bool NCManager::LoadProgram(const std::string& filepath)
 {
-    m_holdPolicy.Clear(); // EDM331 replacement intent cannot inherit another file's declaration.
-    m_g76Confirmation = G76Confirmation{}; m_g76Modal = G76ModalState{};
-    m_edm149Confirmation = EDM149Confirmation{};
+    PrintCNCStartupStackCheckpoint("NC_LOAD_ENTER");
+    m_programLoadContextDiagnostic = "ENTRY";
+    const NCState originState = m_state.load(std::memory_order_acquire);
+    if (originState != NCState::IDLE && originState != NCState::READY &&
+        originState != NCState::P_END)
+        return RejectProgramLoad("STATE_NOT_IDLE", filepath, false);
+
     // Selecting another image cancels a waiting explicit START, including a
     // failed selection. It must never start the old image after this intent.
     if (m_programRunStartPending && m_pendingProgramRunPhase == ProgramRunStartPhase::EDM94_RELEASE)
@@ -414,13 +418,6 @@ bool NCManager::LoadProgram(const std::string& filepath)
         m_startDiagnosticEvent = "EDM94_RETIRE_LOAD_CANCEL";
         ClearPendingProgramRunStart(true);
     }
-    PrintCNCStartupStackCheckpoint("NC_LOAD_ENTER");
-    m_programLoadContextDiagnostic = "ENTRY";
-    const NCState originState = m_state.load(std::memory_order_acquire);
-    if (originState != NCState::IDLE && originState != NCState::READY &&
-        originState != NCState::P_END)
-        return RejectProgramLoad("STATE_NOT_IDLE", filepath);
-
     // FIX16_LOAD_BEGIN
     // Completed M30 retirement belongs to the old physical session, not to
     // the selected image. Repeated inert selections preserve that transaction.
@@ -676,6 +673,13 @@ bool NCManager::LoadProgram(const std::string& filepath)
     const bool admissionEnded = endAdmission();
     if (!admissionEnded || !committedContextCurrent() || m_state != originState)
         return RejectProgramLoad("POST_COMMIT_SUPERSEDED", filepath);
+
+    // Only an admitted replacement retires the old program's HOLD policy
+    // and confirmation. An active program keeps the grant needed to resume.
+    m_holdPolicy.Clear();
+    m_g76Confirmation = G76Confirmation{};
+    m_g76Modal = G76ModalState{};
+    m_edm149Confirmation = EDM149Confirmation{};
 
     if (!bootstrapProgramLoad)
     {
@@ -4947,7 +4951,7 @@ void NCManager::ProcessExecutionEngine()
         if(NCOrbitCompletionPolicy::Requests(parsedBlock)){
             NCBlock literal{};std::uint32_t rounds=0U;
             if(!NCPreparedBlockQueueShadow::TryBuildLiteralBlock(parsedBlock,literal)||
-               !NCOrbitCompletionPolicy::Decode(parsedBlock,literal,rounds)||!IsG76SphereBlock(literal)){
+               !NCOrbitCompletionPolicy::Decode(parsedBlock,literal,rounds,EDM382::Current().enabled)||!IsG76SphereBlock(literal)){
                 markDispatchFailed(static_cast<std::uint32_t>(AlarmManager::G_Code_Invalid_parameter));
                 RtPrintf("[ORBIT_COMPLETION] build=EDM355 event=SOURCE_REJECT pc=%d line=%d beforeResolve=1 reason=L_REQUIRES_LITERAL_G76_NATIVE_0_TO_99\n",currentPC,sourceLineNumber);
                 AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter,sourceLineNumber);
@@ -4960,7 +4964,7 @@ void NCManager::ProcessExecutionEngine()
         if(NCMachiningTimePolicy::Requests(parsedBlock)){
             NCBlock timeLiteral{};NCMachiningTime::Config timing{};
             if(!NCPreparedBlockQueueShadow::TryBuildLiteralBlock(parsedBlock,timeLiteral)||
-               !NCMachiningTimePolicy::Decode(parsedBlock,timeLiteral,timing)||
+               !NCMachiningTimePolicy::Decode(parsedBlock,timeLiteral,timing,EDM382::Current().enabled)||
                !(IsG76SphereBlock(timeLiteral)||IsEDMProcessPathCandidateSameThread(timeLiteral))){
                 markDispatchFailed(static_cast<std::uint32_t>(AlarmManager::G_Code_Invalid_parameter));
                 RtPrintf("[TIME] build=EDM340 event=SOURCE_REJECT pc=%d line=%d reason=DH_REQUIRES_LITERAL_EDM_PARENT beforeResolve=1\n",currentPC,sourceLineNumber);
@@ -5680,7 +5684,7 @@ void NCManager::ProcessExecutionEngine()
 
             if(NCOrbitCompletionPolicy::Requests(block)){
                 std::uint32_t rounds=0U;
-                if(!NCOrbitCompletionPolicy::Decode(parsedBlock,block,rounds)||!IsG76SphereBlock(block)){
+                if(!NCOrbitCompletionPolicy::Decode(parsedBlock,block,rounds,EDM382::Current().enabled)||!IsG76SphereBlock(block)){
                     markDispatchFailed(static_cast<std::uint32_t>(AlarmManager::G_Code_Invalid_parameter));
                     RtPrintf("[ORBIT_COMPLETION] build=EDM355 event=SOURCE_REJECT pc=%d line=%d beforeFrame=1 reason=L_REQUIRES_LITERAL_G76_NATIVE_0_TO_99\n",currentPC,sourceLineNumber);
                     AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter,sourceLineNumber);
@@ -5691,7 +5695,7 @@ void NCManager::ProcessExecutionEngine()
             // implicit time declaration or pass it to an ordinary CNC lane.
             if(NCMachiningTimePolicy::Requests(block)){
                 NCMachiningTime::Config timing{};
-                if(!NCMachiningTimePolicy::Decode(parsedBlock,block,timing)||
+                if(!NCMachiningTimePolicy::Decode(parsedBlock,block,timing,EDM382::Current().enabled)||
                    !(IsG76SphereBlock(block)||IsEDMProcessPathCandidateSameThread(block))){
                     markDispatchFailed(static_cast<std::uint32_t>(AlarmManager::G_Code_Invalid_parameter));
                     RtPrintf("[TIME] build=EDM340 event=SOURCE_REJECT pc=%d line=%d reason=DH_REQUIRES_LITERAL_EDM_PARENT beforeFrame=1\n",currentPC,sourceLineNumber);
@@ -7147,8 +7151,9 @@ WaitConditionFunc NCManager::DispatchSingleGCode(
     // EDM382 manual-external-power mode must never silently fall back to
     // fixed-feed CNC/SIM when its confirmed physical-GAP source is absent.
     if(EDM382::SelectedOrInvalid()&&(gCode==1||gCode==2||gCode==3||gCode==76)&&
-       (EDM382::Current().configurationInvalid||gCode!=1||!IsEDMProcessPathCandidateSameThread(block))){
-        RejectG76SphereSameThread("PHYSICAL_Z_REQUIRES_M00_START_G01_E210",AlarmManager::PATH_EXECUTION_NOT_READY);
+       (EDM382::Current().configurationInvalid||
+        (gCode==76?!IsG76SphereBlock(block):!IsEDMProcessPathCandidateSameThread(block)))){
+        RejectG76SphereSameThread("PHYSICAL_GAP_REQUIRES_M00_START_SUPPORTED_EDM_E210",AlarmManager::PATH_EXECUTION_NOT_READY);
         return nullptr;
     }
     NCGCodeDescriptor edm137Descriptor{};
@@ -7164,7 +7169,7 @@ WaitConditionFunc NCManager::DispatchSingleGCode(
         return GCodeHandlers::Handle_G00(block, this);
     case 80:
         return StartG80SameThread(block);
-    case 76: // P50 and explicitly timed P11 use one dedicated AIR parent.
+    case 76: // Physical implemented contours and the existing native SIM sources.
         if (IsG76SphereBlock(block)) return StartG76SphereSameThread(block);
         ClearMachiningTimeTelemetrySameThread(); // Passive UI boundary; legacy motion remains unchanged.
         return StartG76OrbitSameThread(block);
@@ -7310,7 +7315,7 @@ void NCManager::ExecuteBlock(
     if(NCOrbitCompletionPolicy::Requests(inputBlock)){
         const auto* source=GetBaseProgramCache().TryGetLine(sourcePC);std::uint32_t rounds=0U;
         if(!source||(sourceLineNumber&&source->sourceLineNumber!=sourceLineNumber)||
-           !NCOrbitCompletionPolicy::Decode(source->parsedBlock,inputBlock,rounds)||!IsG76SphereBlock(inputBlock)){
+           !NCOrbitCompletionPolicy::Decode(source->parsedBlock,inputBlock,rounds,EDM382::Current().enabled)||!IsG76SphereBlock(inputBlock)){
             RtPrintf("[ORBIT_COMPLETION] build=EDM355 event=SOURCE_REJECT pc=%d line=%d beforeSideEffects=1 reason=L_REQUIRES_LITERAL_G76_NATIVE_0_TO_99\n",sourcePC,sourceLineNumber);
             AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter,sourceLineNumber);
             ChangeState(NCState::HOLD);return;
@@ -7321,7 +7326,7 @@ void NCManager::ExecuteBlock(
         const auto* timeSource=GetBaseProgramCache().TryGetLine(sourcePC);
         NCMachiningTime::Config timing{};
         if(!timeSource||(sourceLineNumber&&timeSource->sourceLineNumber!=sourceLineNumber)||
-           !NCMachiningTimePolicy::Decode(timeSource->parsedBlock,inputBlock,timing)||
+           !NCMachiningTimePolicy::Decode(timeSource->parsedBlock,inputBlock,timing,EDM382::Current().enabled)||
            !(IsG76SphereBlock(inputBlock)||IsEDMProcessPathCandidateSameThread(inputBlock))){
             RtPrintf("[TIME] build=EDM340 event=SOURCE_REJECT pc=%d line=%d reason=DH_REQUIRES_LITERAL_EDM_PARENT beforeSideEffects=1\n",sourcePC,sourceLineNumber);
             AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter,sourceLineNumber);

@@ -6,6 +6,7 @@
 #include "MotionExecutionContract.h"
 #include "MotionServoHandoffDiagnostic.h"
 #include "EDMCoordinatedAxes384.h"
+#include "NCG76PhysicalGapAdmission.h"
 // EDM386_GAP_FAULT_TRACE_BEGIN
 #include "EDMGapPhysicalSource.h"
 // EDM386_GAP_FAULT_TRACE_END
@@ -164,17 +165,20 @@ inline bool Matches(const NCG76SphereCycle::Request& request,
     if(request.physicalZManual!=config.physicalZManual)return false;
     if(config.orbitFeedsEnabled&&((request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&
         request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour)||
-       request.parameterFeeds||!NCG76SphereGapProcess::Valid(config)))return false;
+       request.parameterFeeds||(!request.physicalZManual&&!NCG76SphereGapProcess::Valid(config))))return false;
     if(request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
        (!NCG76OrbitContour::ModeP(request.geometry)||!config.enabled||!config.signedMotionEnabled||
         !config.orbitFeedsEnabled||request.parameterFeeds))return false;
     if(request.parameterFeeds!=config.parameterFeeds)return false;
-    if(!request.parameterFeeds)return request.nominalFeedCapMmMin==0.0;
-    if((request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Line&&
-        request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Arc)||
-       (request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Arc&&request.retreatMode!=2U)||
-       !std::isfinite(request.nominalFeedCapMmMin)||request.nominalFeedCapMmMin<0.0||
-       request.nominalFeedCapMmMin>100.0)return false;
+    if(!NCG76SphereCycle::ValidNominalFeedCap(request))return false;
+    if(NCG76SphereCycle::IsPhysicalOrbit(request)){
+        const unsigned p=request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere?50U:
+            NCG76OrbitContour::ModeP(request.geometry);
+        double orbitCeiling=0.0;
+        return NCG76SphereGapProcess::ResolveOrbitMachiningCeiling(config,p,orbitCeiling)&&
+            request.feedMmMin==orbitCeiling&&request.geometry.feedMmMin==orbitCeiling;
+    }
+    if(!request.parameterFeeds)return true;
     double ceiling=0.0;
     return NCG76SphereGapProcess::ResolveParameterMotionCeiling(config,ceiling)&&
         request.feedMmMin==ceiling&&request.geometry.feedMmMin==ceiling;
@@ -384,6 +388,8 @@ struct MotionG76SphereInputDiagnostic
     MotionG76SphereInputGate gate=MotionG76SphereInputGate::None;
     std::int8_t axis=-1,mode=0;
     bool valid=false;
+    NCG76SphereCycle::Phase phaseBeforeFault=NCG76SphereCycle::Phase::Idle;
+    bool returnGapWorkBeforeFault=false,emptyRxProved=false;
 };
 // EDM386_GAP_FAULT_TRACE_BEGIN
 // First-fault data copied before cancellation. Never a source of permission.
@@ -429,6 +435,10 @@ inline const char* MotionG76SphereInputGateName(MotionG76SphereInputGate gate) n
     default:return "UNKNOWN";}
 }
 
+enum class MotionG76TransportMissDisposition : std::uint8_t {
+    None, Paused, Resumed, LimitExceeded, StateNotEligible, RequalificationFailed
+};
+
 // EDM286: one custom AIR parent. Internal layers/HOLD legs never enter the
 // NC ledger. All feedback is published by the RT owner as a bounded value.
 struct MotionG76SphereFeedback
@@ -466,6 +476,13 @@ struct MotionG76SphereFeedback
     bool accepted=false,started=false,terminal=false,completed=false,endpointCommitted=false;
     // RT receipt: deadline braking, physical zero settle and group retirement all succeeded.
     bool timeLimitStopped=false;
+    // RT receipts for a qualified short which exhausted every legal retreat.
+    // The timer and source evidence survive observer withdrawal on the fault.
+    bool shortRetreatBoundaryStopped=false,shortRetreatBoundaryWaiting=false;
+    bool shortRetreatBoundaryShortValid=false,shortRetreatBoundaryShortActive=false;
+    std::uint8_t shortRetreatBoundaryPhase=0U;
+    std::uint32_t shortRetreatBoundaryElapsedUs=0U,shortRetreatBoundaryTimeoutUs=0U;
+    double shortRetreatBoundaryVoltageV=0.0,shortRetreatBoundaryDemandMmMin=0.0;
     std::uint64_t transportPauseTick=0ULL,transportResumeTick=0ULL;
     std::uint32_t transportPauseCount=0U,transportRetryCount=0U;
     std::uint64_t transportLastRetryTick=0ULL,transportPauseBudgetUs=0ULL;
@@ -481,8 +498,46 @@ struct MotionG76SphereFeedback
     // Distinct receipts: immediate recipe/curve, whole flush configuration,
     // and G76 criteria. They never replace birth geometry/source authority.
     std::uint64_t liveRecipeSequence=0ULL,liveFlushRecipeSequence=0ULL,liveOrbitRecipeSequence=0ULL;
+    // RT-owned return-control observations only; no motion or E5 authority.
+    std::uint32_t returnGapCaptureCount=0U,returnGapHandoffCount=0U;
+    bool returnGapControlActive=false,returnGapHandoffPending=false;
+    // Persistent auxiliary-work context, also retained as a successful D
+    // endpoint receipt. The canonical cursor remains in cycle.nominal*.
+    bool returnGapMachiningActive=false;
+    double returnGapMachiningTopZ=0.0;
+    double returnGapMachiningLengthMm=0.0;
+    std::uint8_t returnGapMachiningReturnPhase=0U;
+    // Bounded misses use the existing padding before the double-aligned stations.
+    std::uint8_t transportMissCount=0U,transportMissPeak=0U,transportMissLimit=0U;
+    MotionG76TransportMissDisposition transportMissDisposition=MotionG76TransportMissDisposition::None;
+    double returnGapMachiningStartStationMm=0.0,returnGapMachiningEndStationMm=0.0;
 };
 static_assert(sizeof(MotionG76SphereFeedback)<=2048U,"P50 diagnostics must fit the existing bounded feedback channel.");
+
+namespace MotionG76SphereShortRetreat
+{
+inline bool StoppedQualified(const MotionG76SphereFeedback& report,
+    const NCG76SphereCycle::Request& request) noexcept
+{
+    const auto& f=report.cycle;
+    if(!request.physicalZManual||!report.shortRetreatBoundaryStopped||!report.accepted||
+       !report.started||!report.terminal||report.completed||report.endpointCommitted||
+       report.runtimeFault!=11U||!request.session||report.session!=request.session||
+       f.session!=request.session||!f.tick||f.phase!=NCG76SphereCycle::Phase::Fault||
+       f.fault!=NCG76SphereCycle::Fault::ShortRetreatBoundaryTimeout||
+       !report.shortRetreatBoundaryShortValid||!report.shortRetreatBoundaryShortActive||
+       !report.shortRetreatBoundaryTimeoutUs||
+       report.shortRetreatBoundaryElapsedUs<report.shortRetreatBoundaryTimeoutUs||
+       !report.processShadow.sourceSequence||
+       !std::isfinite(report.shortRetreatBoundaryVoltageV)||
+       !std::isfinite(report.shortRetreatBoundaryDemandMmMin)||report.shortRetreatBoundaryDemandMmMin>=0.0)
+        return false;
+    for(unsigned i=0U;i<8U;++i)
+        if(!std::isfinite(report.commandMCS[i])||!std::isfinite(report.actualMCS[i])||
+           report.velocityNative[i]!=0.0)return false;
+    return true;
+}
+}
 
 namespace MotionG76SphereMachiningTime
 {
@@ -495,6 +550,161 @@ inline bool TimedCompletionEndpointMatches(const MotionG76SphereFeedback& report
     return TimedCompletionQualified(report.cycle,request)&&
         std::memcmp(report.endpointMCS.data(),report.timedCompletionEndpoint.data(),
             sizeof(report.endpointMCS))==0;
+}
+// Reconstruct the immutable canonical work checkpoint and the exact analytic
+// return stroke. These observations never replace source/owner/zero proofs.
+inline bool AuxiliaryCanonicalCheckpoint(const MotionG76SphereFeedback& report,
+    const NCG76SphereCycle::Request& request,NCG76SphereRetreat::Span& span,
+    NCG76SphereCycle::Point8& point,NCG76SphereCycle::Point8& center) noexcept
+{
+    using P=NCG76SphereCycle::Phase;using S=NCG76SphereRetreat::Stage;
+    const auto& f=report.cycle;const auto& g=request.geometry;
+    S stage{};
+    if(f.nominalPhase==P::ContourNominal)stage=S::ContourNominal;
+    else if(f.nominalPhase==P::ContourFinish)stage=S::ContourFinish;
+    else if(f.nominalPhase>=P::InitialDepth&&f.nominalPhase<=P::AdvanceCenter)
+        stage=static_cast<S>(static_cast<unsigned>(f.nominalPhase)-static_cast<unsigned>(P::InitialDepth));
+    else return false;
+    if(!std::isfinite(f.nominalProgressMm)||!std::isfinite(f.nominalLengthMm)||f.nominalLengthMm<=0.0||
+       f.nominalProgressMm<0.0||f.nominalProgressMm>f.nominalLengthMm||
+       !NCG76SphereRetreat::GetSpan(g,stage,f.layerIndex,span)||
+       std::fabs(f.nominalLengthMm-span.length)>8.0*g.arithmeticErrorBoundMm)return false;
+    return NCG76SphereRetreat::Evaluate(g,span,f.nominalProgressMm/f.nominalLengthMm,point,center);
+}
+inline bool AnalyticAuxiliaryTimedEndpointWithinStroke(const MotionG76SphereFeedback& report,
+    const NCG76SphereCycle::Request& request) noexcept
+{
+    using P=NCG76SphereCycle::Phase;using K=NCG76SphereRuntimeGeometry::Kind;
+    using Point=NCG76SphereCycle::Point8;using Vector=NCG76SphereCycle::Point3;
+    const auto& f=report.cycle;const auto& g=request.geometry;
+    if(!report.returnGapMachiningActive||!request.physicalZManual||
+       !NCG76PhysicalGapAdmission::AdmitsGeometry(g,request.retreatMode)||
+       !TimedCompletionQualified(f,request)||!std::isfinite(g.arithmeticErrorBoundMm)||
+       g.arithmeticErrorBoundMm<=0.0||!std::isfinite(report.returnGapMachiningLengthMm)||
+       report.returnGapMachiningLengthMm<=0.0||!std::isfinite(report.returnGapMachiningTopZ))return false;
+    const auto role=static_cast<P>(report.returnGapMachiningReturnPhase);
+    if(role!=P::FlushReturn&&role!=P::FlushFromCenter&&role!=P::FlushPathReturn)return false;
+    NCG76SphereRetreat::Span canonicalSpan{};Point canonical{},center{},expected{},top{};
+    if(!AuxiliaryCanonicalCheckpoint(report,request,canonicalSpan,canonical,center))return false;
+    const double metricBudget=8.0*(std::max)(g.arithmeticErrorBoundMm,g.coordinateErrorBoundMm);
+    const auto matches=[&](const Point& candidate) noexcept {
+        for(unsigned a=0U;a<8U;++a){
+            const double budget=a<3U?metricBudget+NCG76SphereRuntimeGeometry::NativeAxisErrorBound(g,a):
+                NCG76SphereRuntimeGeometry::NativeAxisErrorBound(g,a);
+            if(!std::isfinite(candidate[a])||!std::isfinite(report.endpointMCS[a])||
+               !std::isfinite(budget)||budget<0.0||std::fabs(candidate[a]-report.endpointMCS[a])>budget)return false;
+        }
+        return true;
+    };
+    if(request.retreatMode==2U){
+        const double start=report.returnGapMachiningStartStationMm,end=report.returnGapMachiningEndStationMm;
+        const double canonicalStation=canonicalSpan.start+f.nominalProgressMm;
+        if(role!=P::FlushPathReturn||!std::isfinite(start)||!std::isfinite(end)||start<0.0||end<=start||
+           end>canonicalStation+metricBudget||
+           std::fabs((end-start)-report.returnGapMachiningLengthMm)>metricBudget||
+           !std::isfinite(f.phaseLengthMm)||!std::isfinite(f.phaseProgressMm)||
+           std::fabs(f.phaseLengthMm-report.returnGapMachiningLengthMm)>metricBudget||
+           f.phaseLengthMm<=0.0||f.phaseProgressMm<0.0||f.phaseProgressMm>f.phaseLengthMm)return false;
+        NCG76SphereRetreat::Span pathSpan{},endSpan{};Point unused{};
+        if(!NCG76SphereRetreat::Locate(g,start,false,pathSpan)||
+           !NCG76SphereRetreat::Locate(g,end,true,endSpan)||pathSpan.stage!=endSpan.stage||
+           pathSpan.layer!=endSpan.layer||end>pathSpan.end+metricBudget)return false;
+        const double station=start+(end-start)*(f.phaseProgressMm/f.phaseLengthMm);
+        if(!NCG76SphereRetreat::Evaluate(g,pathSpan,NCG76SphereRetreat::Fraction(pathSpan,station),expected,unused)||
+           !NCG76SphereRetreat::Evaluate(g,pathSpan,NCG76SphereRetreat::Fraction(pathSpan,start),top,unused))return false;
+    }else{
+        if(role==P::FlushPathReturn)return false;
+        Point endpoint=canonical;Vector direction=g.axis;
+        const bool centerContour=g.kind==K::OrbitContour&&request.retreatMode>=3U;
+        if(centerContour){
+            if(!NCG76OrbitContour::CenterFlushAxis(g,direction))return false;
+        }else if(g.kind==K::OrbitContour){
+            if(request.retreatMode!=0U||role!=P::FlushReturn)return false;
+            if(f.nominalPhase==P::Orbit){
+                Vector curvature{};Point point{};
+                const double angle=NCG76SphereRuntimeGeometry::TwoPi*(f.nominalProgressMm/f.nominalLengthMm);
+                if(!NCG76SphereRuntimeGeometry::CircleAt(g,0U,angle,point,direction,curvature))return false;
+            }else{
+                Point begin{},finish{},unused{};
+                if(!NCG76SphereRetreat::Evaluate(g,canonicalSpan,0.0,begin,unused)||
+                   !NCG76SphereRetreat::Evaluate(g,canonicalSpan,1.0,finish,unused))return false;
+                for(unsigned a=0U;a<3U;++a)direction[a]=(finish[a]-begin[a])/canonicalSpan.length;
+            }
+        }else if(g.kind!=K::Sphere)return false;
+        if((g.kind==K::Sphere||centerContour)&&request.retreatMode>=3U){
+            Vector radial{};for(unsigned a=0U;a<3U;++a)radial[a]=canonical[a]-center[a];
+            const double radius=std::sqrt(radial[0]*radial[0]+radial[1]*radial[1]+radial[2]*radial[2]);
+            if(!std::isfinite(radius))return false;
+            Point waypoint=center;
+            if(request.retreatMode==4U)for(unsigned a=0U;a<3U;++a)waypoint[a]-=direction[a]*radius;
+            if(centerContour&&role==P::FlushReturn&&request.retreatMode==4U&&
+               report.returnGapMachiningLengthMm+radius>NCG76SphereCycle::MaximumFlushHeightMm(request)+metricBudget)return false;
+            if(role==P::FlushReturn)endpoint=waypoint;
+            else{
+                Vector delta{};double length=0.0;
+                for(unsigned a=0U;a<3U;++a){delta[a]=canonical[a]-waypoint[a];length+=delta[a]*delta[a];}
+                length=std::sqrt(length);
+                if(!std::isfinite(length)||length<=0.0||
+                   std::fabs(length-report.returnGapMachiningLengthMm)>metricBudget)return false;
+                for(unsigned a=0U;a<3U;++a)direction[a]=delta[a]/length;
+            }
+        }else if(role!=P::FlushReturn)return false;
+        unsigned pivot=0U;for(unsigned a=1U;a<3U;++a)if(std::fabs(direction[a])>std::fabs(direction[pivot]))pivot=a;
+        if(!std::isfinite(direction[pivot])||direction[pivot]==0.0)return false;
+        const double offset=(report.endpointMCS[pivot]-endpoint[pivot])/direction[pivot];
+        if(!std::isfinite(offset)||offset>metricBudget||offset< -report.returnGapMachiningLengthMm-metricBudget)return false;
+        if(centerContour&&(!std::isfinite(f.phaseProgressMm)||!std::isfinite(f.phaseLengthMm)||
+            f.phaseLengthMm<=0.0||f.phaseProgressMm<0.0||f.phaseProgressMm>f.phaseLengthMm||
+            std::fabs(f.phaseLengthMm-report.returnGapMachiningLengthMm)>metricBudget||
+            std::fabs(offset-(f.phaseProgressMm-f.phaseLengthMm))>metricBudget))return false;
+        if(role==P::FlushReturn&&report.returnGapMachiningLengthMm>NCG76SphereCycle::MaximumFlushHeightMm(request)+metricBudget)return false;
+        expected=endpoint;top=endpoint;
+        for(unsigned a=0U;a<3U;++a){expected[a]+=direction[a]*offset;top[a]-=direction[a]*report.returnGapMachiningLengthMm;}
+    }
+    return matches(expected)&&std::isfinite(top[2])&&std::fabs(top[2]-report.returnGapMachiningTopZ)<=metricBudget;
+}
+// A timed auxiliary stop is qualified on its original admitted G01 return
+// stroke, not by pretending that it is on the authored cutting path. All
+// identity, final-zero, native-axis and travel proofs remain mandatory.
+inline bool AuxiliaryTimedEndpointWithinStroke(const MotionG76SphereFeedback& report,
+    const NCG76SphereCycle::Request& request) noexcept
+{
+    const auto& f=report.cycle;const auto& g=request.geometry;
+    if(g.kind!=NCG76SphereRuntimeGeometry::Kind::Line)return AnalyticAuxiliaryTimedEndpointWithinStroke(report,request);
+    if(!report.returnGapMachiningActive||!request.physicalZManual||request.retreatMode>4U||
+       g.kind!=NCG76SphereRuntimeGeometry::Kind::Line||!g.valid||
+       !TimedCompletionQualified(f,request)||f.nominalPhase!=NCG76SphereCycle::Phase::InitialDepth||
+       !std::isfinite(g.travelMm)||g.travelMm<=0.0||
+       !std::isfinite(f.nominalProgressMm)||!std::isfinite(f.nominalLengthMm)||
+       f.nominalProgressMm<0.0||f.nominalProgressMm>f.nominalLengthMm||
+       !std::isfinite(g.arithmeticErrorBoundMm)||g.arithmeticErrorBoundMm<=0.0||
+       std::fabs(f.nominalLengthMm-g.travelMm)>g.arithmeticErrorBoundMm||
+       !std::isfinite(report.returnGapMachiningTopZ)||
+       !std::isfinite(report.returnGapMachiningLengthMm)||report.returnGapMachiningLengthMm<=0.0)return false;
+    NCG76SphereCoordinates::Point8 ratio{},canonical=g.startMCS;
+    if(!NCG76SphereRuntimeGeometry::LineNativeRatio(g,ratio))return false;
+    for(unsigned a=0U;a<6U;++a)if(ratio[a]!=0.0)canonical[a]+=f.nominalProgressMm*ratio[a];
+    auto direction=ratio;
+    if(request.retreatMode==1U){direction={};direction[2]=-1.0;}
+    unsigned pivot=8U;double largest=0.0;
+    for(unsigned a=0U;a<6U;++a)if(g.frame.translation.axisIdentity.exists[a]&&
+        g.frame.translation.axisIdentity.nativeUnit[a]==1U&&std::fabs(direction[a])>largest){
+        pivot=a;largest=std::fabs(direction[a]);
+    }
+    if(pivot>=6U)return false;
+    const double offset=(report.endpointMCS[pivot]-canonical[pivot])/direction[pivot];
+    const double metricBudget=8.0*g.arithmeticErrorBoundMm;
+    if(!std::isfinite(offset)||offset>metricBudget||offset< -report.returnGapMachiningLengthMm-metricBudget)return false;
+    for(unsigned a=0U;a<8U;++a){
+        const double point=report.endpointMCS[a];
+        const double budget=NCG76SphereRuntimeGeometry::NativeAxisErrorBound(g,a)+std::fabs(direction[a])*metricBudget;
+        const double expected=canonical[a]+direction[a]*offset;
+        if(!std::isfinite(canonical[a])||!std::isfinite(point)||!std::isfinite(expected)||
+           !std::isfinite(budget)||budget<0.0||std::fabs(point-expected)>budget)return false;
+    }
+    const double topZ=canonical[2]-direction[2]*report.returnGapMachiningLengthMm;
+    const double zBudget=NCG76SphereRuntimeGeometry::NativeAxisErrorBound(g,2U)+std::fabs(direction[2])*metricBudget;
+    return std::isfinite(topZ)&&std::fabs(topZ-report.returnGapMachiningTopZ)<=zBudget;
 }
 inline bool CompletedEndpointQualified(const MotionG76SphereFeedback& report,
     const NCG76SphereCycle::Request& request) noexcept
@@ -514,12 +724,15 @@ inline bool CompletedEndpointQualified(const MotionG76SphereFeedback& report,
     const auto& identity=g.frame.translation.axisIdentity;
     if(!IsNCAxisIdentitySnapshotValid(identity)||(EDM384Axes::ExistingMask(identity)&7U)!=7U||
        identity.exists[6]||identity.exists[7])return false;
+    const bool auxiliaryTimedEndpoint=AuxiliaryTimedEndpointWithinStroke(report,request);
+    if(f.timedCompletion&&report.returnGapMachiningActive&&!auxiliaryTimedEndpoint)return false;
     for(unsigned a=0U;a<8U;++a){
         const double endpoint=report.endpointMCS[a],actual=report.actualMCS[a];
         if(!std::isfinite(endpoint)||!std::isfinite(actual)||
            !MotionG76SphereFixedAxes::SameBits(endpoint,report.commandMCS[a])||report.velocityNative[a]!=0.0||
            !std::isfinite(g.boundsMinMCS[a])||!std::isfinite(g.boundsMaxMCS[a])||
-           g.boundsMinMCS[a]>g.boundsMaxMCS[a]||endpoint<g.boundsMinMCS[a]||endpoint>g.boundsMaxMCS[a])return false;
+           g.boundsMinMCS[a]>g.boundsMaxMCS[a]||
+           (!auxiliaryTimedEndpoint&&(endpoint<g.boundsMinMCS[a]||endpoint>g.boundsMaxMCS[a])))return false;
         if((request.travelMask&(1U<<a))&&(!std::isfinite(request.travelMin[a])||!std::isfinite(request.travelMax[a])||
            request.travelMin[a]>request.travelMax[a]||endpoint<request.travelMin[a]||endpoint>request.travelMax[a]))return false;
         const bool present=a<6U&&identity.exists[a]==1U;

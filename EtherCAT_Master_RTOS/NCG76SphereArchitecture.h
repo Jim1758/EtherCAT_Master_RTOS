@@ -63,12 +63,12 @@ namespace NCG76SphereArchitecture
         const NCG76SphereCoordinates::Point8& acceptedStartMCS,
         const NCG76Sphere::Limits& limits,
         const NCG76SphereSource::ModalB& modal,
-        Preparation& output, Workspace& workspace) noexcept
+        Preparation& output, Workspace& workspace, bool physicalGap=false, double parameterFeedMmMin=0.0) noexcept
     {
         // Source may refer to output.native.frame; freeze it before output reset.
         const NCG76Sphere::Limits frozenLimits = limits;
         const auto sourceStatus = NCG76SphereSource::Build(parsed, snapshot,
-            acceptedStartMCS, modal, workspace.source);
+            acceptedStartMCS, modal, workspace.source, physicalGap, parameterFeedMmMin);
         output = Preparation{};
         workspace.descriptor = NCG76Sphere::Descriptor{};
         NCG76Sphere::Detail::ClearChunk(workspace.programChunk);
@@ -91,10 +91,10 @@ namespace NCG76SphereArchitecture
         const NCTranslationSnapshot& snapshot,
         const NCG76SphereCoordinates::Point8& acceptedStartMCS,
         const NCG76Sphere::Limits& limits,
-        Preparation& output, Workspace& workspace) noexcept
+        Preparation& output, Workspace& workspace, bool physicalGap=false, double parameterFeedMmMin=0.0) noexcept
     {
         return Prepare(parsed,snapshot,acceptedStartMCS,limits,
-            NCG76SphereSource::ModalB{},output,workspace);
+            NCG76SphereSource::ModalB{},output,workspace,physicalGap,parameterFeedMmMin);
     }
 
     inline bool Valid(const Preparation& prepared) noexcept

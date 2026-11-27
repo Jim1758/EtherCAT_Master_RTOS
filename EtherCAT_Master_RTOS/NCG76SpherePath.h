@@ -50,6 +50,9 @@ struct Span
 {
     double startMm=0.0,endMm=0.0,lengthMm=0.0;
     Stage stage=Stage::InitialDepth;
+    // Fits the existing stage padding. A restricted P50 Orbit is a stopped
+    // arc/line piece; 255 retains the ordinary whole-stage API spelling.
+    std::uint8_t pieceIndex=255U;
     unsigned layerIndex=0U;
 };
 struct Cursor
@@ -74,7 +77,7 @@ namespace Detail
 inline bool Positive(double x) noexcept {return std::isfinite(x)&&x>0.0;}
 inline bool Bits(double a,double b) noexcept {return std::memcmp(&a,&b,sizeof(double))==0;}
 inline bool SameSpan(const Span& a,const Span& b) noexcept
-{return a.stage==b.stage&&a.layerIndex==b.layerIndex&&Bits(a.startMm,b.startMm)&&
+{return a.stage==b.stage&&a.pieceIndex==b.pieceIndex&&a.layerIndex==b.layerIndex&&Bits(a.startMm,b.startMm)&&
     Bits(a.endMm,b.endMm)&&Bits(a.lengthMm,b.lengthMm);}
 inline bool SameCursor(const Cursor& a,const Cursor& b) noexcept
 {return a.valid==b.valid&&SameSpan(a.span,b.span)&&Bits(a.stationMm,b.stationMm)&&
@@ -89,7 +92,7 @@ inline bool Shape(const Descriptor& p) noexcept
         double total=0.0;
         return NCG76SphereRetreat::ContourTotal(p.geometry,total)&&p.layerCount==0U&&
             p.geometry.circleLayerCount==0U&&p.geometry.radiusLaw==NCG76Sphere::RadiusLaw::Linear&&
-            Bits(p.initialDepthLengthMm,NCG76OrbitContour::NominalLength(p.geometry))&&
+            Bits(p.initialDepthLengthMm,NCG76SphereRetreat::ContourApproachLength(p.geometry))&&
             p.initialRetreatLengthMm==0.0&&Bits(p.layeredStartMm,p.initialDepthLengthMm)&&
             Bits(p.totalLengthMm,total)&&Positive(p.stationErrorBoundMm)&&
             p.stationErrorBoundMm<=MaximumStationErrorMm&&p.totalLengthMm>p.stationErrorBoundMm*64.0;
@@ -119,10 +122,19 @@ inline long double LayerPrefix(const Descriptor& p,unsigned count) noexcept
     const long double last=r-static_cast<long double>(count-1U)*k;
     const long double radii=n*(r+last)*0.5L;
     const long double advance=count==p.layerCount?r:n*k;
-    return (2.0L+static_cast<long double>(NCG76SphereRuntimeGeometry::TwoPi))*radii+advance;
+    const double unit=NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)?
+        NCG76SphereRuntimeGeometry::QuadrantUnitPathLength(p.geometry):NCG76SphereRuntimeGeometry::TwoPi;
+    return (2.0L+static_cast<long double>(unit))*radii+advance;
 }
 inline long double LayerStart(const Descriptor& p,unsigned index) noexcept
-{return static_cast<long double>(p.initialDepthLengthMm)+p.initialRetreatLengthMm+LayerPrefix(p,index);}
+{
+    // The piece spans and their layer boundaries use one canonical addition
+    // order, including MSVC's binary64 long double. Re-associating the final
+    // advance with the radius sum can otherwise move a seam by one ULP.
+    if(NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry))
+        return NCG76SphereRetreat::LayerStart(p.geometry,index);
+    return static_cast<long double>(p.initialDepthLengthMm)+p.initialRetreatLengthMm+LayerPrefix(p,index);
+}
 inline NCG76SphereRetreat::Stage ContourRetreatStage(Stage stage) noexcept
 {
     return stage==Stage::ContourFinish?NCG76SphereRetreat::Stage::ContourFinish:
@@ -135,9 +147,26 @@ inline Stage ContourPathStage(NCG76SphereRetreat::Stage stage) noexcept
         stage==NCG76SphereRetreat::Stage::ContourNominal?Stage::ContourNominal:
         static_cast<Stage>(static_cast<unsigned>(stage));
 }
-inline Status SpanUnchecked(const Descriptor& p,Stage stage,unsigned layer,Span& out) noexcept
+inline Status SpanUnchecked(const Descriptor& p,Stage stage,unsigned layer,Span& out,
+    unsigned pieceIndex=NCG76SphereRetreat::NoPiece) noexcept
 {
     out=Span{};out.stage=stage;out.layerIndex=layer;
+    if(pieceIndex!=NCG76SphereRetreat::NoPiece){
+        if(pieceIndex>=NCG76QuadrantGeometry::MaximumPieces)return Status::InvalidProgress;
+        out.pieceIndex=static_cast<std::uint8_t>(pieceIndex);
+    }
+    if(NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)){
+        if(stage==Stage::Complete){
+            if(pieceIndex!=NCG76SphereRetreat::NoPiece||layer!=p.layerCount)return Status::InvalidLayer;
+            out.startMm=out.endMm=p.totalLengthMm;return Status::Ok;
+        }
+        NCG76SphereRetreat::Span span{};
+        if(!NCG76SphereRetreat::GetSpan(p.geometry,ContourRetreatStage(stage),layer,span,pieceIndex))return Status::InvalidStage;
+        out.startMm=span.start;out.endMm=span.end;out.lengthMm=span.length;
+        return std::isfinite(out.startMm)&&Positive(out.lengthMm)&&out.endMm>out.startMm&&
+            out.endMm<=p.totalLengthMm?Status::Ok:Status::PrecisionLoss;
+    }
+    if(pieceIndex!=NCG76SphereRetreat::NoPiece)return Status::InvalidStage;
     if(p.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour){
         if(stage==Stage::Complete){
             if(layer!=0U)return Status::InvalidLayer;
@@ -187,6 +216,11 @@ inline Status CursorUnchecked(const Descriptor& p,const Span& span,double fracti
 {
     out=Cursor{};
     if(!std::isfinite(fraction)||fraction<0.0||fraction>1.0)return Status::InvalidProgress;
+    // Whole Orbit spans remain available for metric summaries, but a cursor
+    // crossing a center transfer must name its exact stopped primitive.
+    if(NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)&&
+       p.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere&&
+       span.stage==Stage::Orbit&&span.pieceIndex==255U)return Status::InvalidCursor;
     Cursor cursor{};cursor.span=span;cursor.fraction=fraction;
     if(span.stage==Stage::Complete){
         if(fraction!=0.0)return Status::InvalidProgress;
@@ -221,13 +255,13 @@ inline Status Build(const Geometry& source,Descriptor& output) noexcept
     if(geometry.radiusLaw!=NCG76Sphere::RadiusLaw::Linear)return Status::UnsupportedRadiusLaw;
     Descriptor p{};p.geometry=geometry;p.layerCount=geometry.circleLayerCount;
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour){
-        p.layerCount=0U;p.initialDepthLengthMm=p.layeredStartMm=NCG76OrbitContour::NominalLength(geometry);
+        p.layerCount=0U;p.initialDepthLengthMm=p.layeredStartMm=NCG76SphereRetreat::ContourApproachLength(geometry);
         if(!NCG76SphereRetreat::ContourTotal(geometry,p.totalLengthMm))return Status::NumericRange;
         const double ulp=std::nextafter(p.totalLengthMm,std::numeric_limits<double>::infinity())-p.totalLengthMm;
         p.stationErrorBoundMm=ulp*32.0;
         if(!Detail::Positive(p.stationErrorBoundMm)||p.stationErrorBoundMm>MaximumStationErrorMm)return Status::PrecisionLoss;
         double previousEnd=0.0;
-        for(unsigned i=0U;i<NCG76OrbitContour::NominalLegCountFor(geometry);++i){
+        for(unsigned i=0U;i<NCG76SphereRetreat::ContourApproachCount(geometry);++i){
             Span span{};const auto status=Detail::SpanUnchecked(p,Stage::ContourNominal,i,span);
             if(status!=Status::Ok)return status;
             if(!Detail::Bits(span.startMm,previousEnd)||span.lengthMm<=p.stationErrorBoundMm*64.0||
@@ -236,7 +270,7 @@ inline Status Build(const Geometry& source,Descriptor& output) noexcept
         }
         if(NCG76OrbitContour::FinishEnabled(geometry)&&NCG76OrbitContour::IsStraightSideContour(geometry)){
             const unsigned count=NCG76OrbitContour::FinishLegCount(geometry);
-            for(unsigned i=0U;i<count+2U;++i){
+            for(unsigned i=NCG76SphereRuntimeGeometry::HasJoinedBottomContour(geometry)?1U:0U;i<count+2U;++i){
                 const Stage stage=i==0U?Stage::CircleEntry:i==count+1U?Stage::ReturnCenter:Stage::ContourFinish;
                 const unsigned side=stage==Stage::ContourFinish?i-1U:0U;
                 Span span{};const auto status=Detail::SpanUnchecked(p,stage,side,span);
@@ -246,6 +280,7 @@ inline Status Build(const Geometry& source,Descriptor& output) noexcept
                 previousEnd=span.endMm;
             }
         }else if(NCG76OrbitContour::FinishEnabled(geometry))for(Stage stage:{Stage::CircleEntry,Stage::Orbit,Stage::ReturnCenter}){
+            if(stage==Stage::CircleEntry&&NCG76SphereRuntimeGeometry::HasJoinedBottomContour(geometry))continue;
             Span span{};const auto status=Detail::SpanUnchecked(p,stage,0U,span);
             if(status!=Status::Ok)return status;
             if(!Detail::Bits(span.startMm,previousEnd)||span.lengthMm<=p.stationErrorBoundMm*64.0||
@@ -275,6 +310,18 @@ inline Status Build(const Geometry& source,Descriptor& output) noexcept
     for(unsigned i=0U;i<p.layerCount;++i){
         double previousEnd=static_cast<double>(Detail::LayerStart(p,i));
         for(Stage stage:{Stage::CircleEntry,Stage::Orbit,Stage::ReturnCenter,Stage::AdvanceCenter}){
+            if(stage==Stage::Orbit&&NCG76SphereRuntimeGeometry::QuadrantRestricted(geometry)){
+                const unsigned count=NCG76SphereRuntimeGeometry::QuadrantPieceCount(geometry);
+                if(!count||count>NCG76QuadrantGeometry::MaximumPieces)return Status::InvalidGeometry;
+                for(unsigned piece=0U;piece<count;++piece){
+                    Span span{};const auto status=Detail::SpanUnchecked(p,stage,i,span,piece);
+                    if(status!=Status::Ok)return status;
+                    if(!Detail::Bits(span.startMm,previousEnd)||span.lengthMm<=p.stationErrorBoundMm*64.0||
+                       std::fabs((span.endMm-span.startMm)-span.lengthMm)>p.stationErrorBoundMm)return Status::PrecisionLoss;
+                    previousEnd=span.endMm;
+                }
+                continue;
+            }
             Span span{};const auto status=Detail::SpanUnchecked(p,stage,i,span);
             if(status!=Status::Ok)return status;
             if(!Detail::Bits(span.startMm,previousEnd)||span.lengthMm<=p.stationErrorBoundMm*64.0||
@@ -294,27 +341,30 @@ inline bool Valid(const Descriptor& p) noexcept
 {
     Descriptor expected{};return Detail::Shape(p)&&Build(p.geometry,expected)==Status::Ok&&Detail::SameDescriptor(p,expected);
 }
-inline Status GetSpan(const Descriptor& p,Stage stage,unsigned layer,Span& output) noexcept
+inline Status GetSpan(const Descriptor& p,Stage stage,unsigned layer,Span& output,
+    unsigned pieceIndex=NCG76SphereRetreat::NoPiece) noexcept
 {
     if(Detail::Overlap(&p,sizeof(p),&output,sizeof(output)))return Status::InvalidDescriptor;
     output=Span{};if(!Detail::Shape(p))return Status::InvalidDescriptor;
-    Span span{};const auto status=Detail::SpanUnchecked(p,stage,layer,span);if(status==Status::Ok)output=span;return status;
+    Span span{};const auto status=Detail::SpanUnchecked(p,stage,layer,span,pieceIndex);if(status==Status::Ok)output=span;return status;
 }
 // An explicit phase endpoint keeps that phase identity even though its station
 // also starts the following phase. Use fractions when importing Cycle feedback:
 // its actual native line norm can differ slightly from this analytic length.
-inline Status MakeCursorByFraction(const Descriptor& p,Stage stage,unsigned layer,double fraction,Cursor& output) noexcept
+inline Status MakeCursorByFraction(const Descriptor& p,Stage stage,unsigned layer,double fraction,Cursor& output,
+    unsigned pieceIndex=NCG76SphereRetreat::NoPiece) noexcept
 {
     if(Detail::Overlap(&p,sizeof(p),&output,sizeof(output)))return Status::InvalidDescriptor;
     output=Cursor{};if(!Detail::Shape(p))return Status::InvalidDescriptor;
-    Span span{};const auto status=Detail::SpanUnchecked(p,stage,layer,span);if(status!=Status::Ok)return status;
+    Span span{};const auto status=Detail::SpanUnchecked(p,stage,layer,span,pieceIndex);if(status!=Status::Ok)return status;
     return Detail::CursorUnchecked(p,span,fraction,output);
 }
-inline Status MakeCursor(const Descriptor& p,Stage stage,unsigned layer,double localMm,Cursor& output) noexcept
+inline Status MakeCursor(const Descriptor& p,Stage stage,unsigned layer,double localMm,Cursor& output,
+    unsigned pieceIndex=NCG76SphereRetreat::NoPiece) noexcept
 {
     if(Detail::Overlap(&p,sizeof(p),&output,sizeof(output)))return Status::InvalidDescriptor;
     output=Cursor{};if(!Detail::Shape(p))return Status::InvalidDescriptor;
-    Span span{};const auto status=Detail::SpanUnchecked(p,stage,layer,span);if(status!=Status::Ok)return status;
+    Span span{};const auto status=Detail::SpanUnchecked(p,stage,layer,span,pieceIndex);if(status!=Status::Ok)return status;
     if(!std::isfinite(localMm)||localMm<0.0||localMm>span.lengthMm)return Status::InvalidProgress;
     const double fraction=span.lengthMm==0.0?0.0:localMm==span.lengthMm?1.0:localMm/span.lengthMm;
     if((localMm>0.0&&fraction<=0.0)||(localMm<span.lengthMm&&fraction>=1.0))return Status::PrecisionLoss;
@@ -322,10 +372,11 @@ inline Status MakeCursor(const Descriptor& p,Stage stage,unsigned layer,double l
     if(result==Status::Ok)output.localProgressMm=localMm;
     return result;
 }
-inline Status Station(const Descriptor& p,Stage stage,unsigned layer,double localMm,double& output) noexcept
+inline Status Station(const Descriptor& p,Stage stage,unsigned layer,double localMm,double& output,
+    unsigned pieceIndex=NCG76SphereRetreat::NoPiece) noexcept
 {
     if(Detail::Overlap(&p,sizeof(p),&output,sizeof(output)))return Status::InvalidDescriptor;
-    output=0.0;Cursor cursor{};const auto status=MakeCursor(p,stage,layer,localMm,cursor);
+    output=0.0;Cursor cursor{};const auto status=MakeCursor(p,stage,layer,localMm,cursor,pieceIndex);
     if(status==Status::Ok)output=cursor.stationMm;return status;
 }
 // A station exactly at a boundary belongs to the following stage. Thus zero is
@@ -337,6 +388,15 @@ inline Status Locate(const Descriptor& p,double stationMm,Cursor& output) noexce
     output=Cursor{};if(!Detail::Shape(p))return Status::InvalidDescriptor;
     if(!std::isfinite(stationMm)||stationMm<0.0||stationMm>p.totalLengthMm)return Status::InvalidStation;
     if(stationMm==p.totalLengthMm)return MakeCursorByFraction(p,Stage::Complete,p.layerCount,0.0,output);
+    if(NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)){
+        NCG76SphereRetreat::Span span{};
+        if(!NCG76SphereRetreat::Locate(p.geometry,stationMm,false,span))return Status::InvalidStation;
+        Span pathSpan{};const auto status=Detail::SpanUnchecked(p,Detail::ContourPathStage(span.stage),span.layer,pathSpan,span.pieceIndex);
+        if(status!=Status::Ok)return status;
+        const double fraction=NCG76SphereRetreat::Fraction(span,stationMm);
+        const auto result=Detail::CursorUnchecked(p,pathSpan,fraction,output);
+        if(result==Status::Ok)output.stationMm=stationMm;return result;
+    }
     if(p.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour){
         NCG76SphereRetreat::Span span{};
         if(!NCG76SphereRetreat::ContourLocate(p.geometry,stationMm,false,span))return Status::InvalidStation;
@@ -384,7 +444,8 @@ inline Status Evaluate(const Descriptor& p,const Cursor& cursor,Sample& output) 
         return Status::InvalidCursor;
     output=Sample{};if(!Detail::Shape(p))return Status::InvalidDescriptor;
     if(!cursor.valid)return Status::InvalidCursor;
-    Cursor expected{};const auto check=MakeCursorByFraction(p,cursor.span.stage,cursor.span.layerIndex,cursor.fraction,expected);
+    const unsigned pieceIndex=cursor.span.pieceIndex==255U?NCG76SphereRetreat::NoPiece:cursor.span.pieceIndex;
+    Cursor expected{};const auto check=MakeCursorByFraction(p,cursor.span.stage,cursor.span.layerIndex,cursor.fraction,expected,pieceIndex);
     // MakeCursor local and Locate station retain the caller's representable
     // value; both must still match the same admitted span and fraction.
     if(check!=Status::Ok||!Detail::SameSpan(cursor.span,expected.span)||
@@ -395,6 +456,26 @@ inline Status Evaluate(const Descriptor& p,const Cursor& cursor,Sample& output) 
         std::fabs(cursor.localProgressMm-expected.localProgressMm)>p.stationErrorBoundMm)return Status::InvalidCursor;
     Sample sample{};sample.cursor=cursor;const auto stage=cursor.span.stage;
     if(stage==Stage::Complete){sample.position=sample.center=p.geometry.endMCS;sample.terminal=true;}
+    else if(NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)){
+        NCG76SphereRetreat::Span span{};
+        if(!NCG76SphereRetreat::GetSpan(p.geometry,Detail::ContourRetreatStage(stage),cursor.span.layerIndex,span,pieceIndex)||
+           !NCG76SphereRetreat::Evaluate(p.geometry,span,cursor.fraction,sample.position,sample.center))return Status::InvalidGeometry;
+        double angleStart=0.0,angleEnd=0.0,radius=0.0;unsigned circleLayer=0U;
+        if(NCG76SphereRetreat::ArcParameters(p.geometry,span,angleStart,angleEnd,radius,circleLayer)){
+            Point8 point{};Point3 curvature{};
+            const double angle=cursor.fraction==0.0?angleStart:cursor.fraction==1.0?angleEnd:
+                angleStart+(angleEnd-angleStart)*cursor.fraction;
+            if(!NCG76SphereRuntimeGeometry::CircleAt(p.geometry,circleLayer,angle,point,sample.tangent,curvature))return Status::InvalidGeometry;
+        }else{
+            Point8 begin{},end{},center{};
+            if(!NCG76SphereRetreat::Evaluate(p.geometry,span,0.0,begin,center)||
+               !NCG76SphereRetreat::Evaluate(p.geometry,span,1.0,end,center))return Status::InvalidGeometry;
+            Point3 delta{};for(unsigned a=0U;a<3U;++a)delta[a]=end[a]-begin[a];
+            const double norm=NCG76SphereRuntimeGeometry::Detail::Norm(delta);
+            if(!Detail::Positive(norm))return Status::PrecisionLoss;
+            for(unsigned a=0U;a<3U;++a)sample.tangent[a]=delta[a]/norm;
+        }
+    }
     else if(p.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour){
         NCG76SphereRetreat::Span span{};const auto mapped=Detail::ContourRetreatStage(stage);
         if(!NCG76SphereRetreat::GetSpan(p.geometry,mapped,cursor.span.layerIndex,span)||
@@ -493,4 +574,5 @@ inline Status SampleAt(const Descriptor& p,double stationMm,Sample& output) noex
 }
 static_assert(std::is_trivially_copyable<Descriptor>::value,"P50 station descriptor is value metadata only");
 static_assert(std::is_trivially_copyable<Cursor>::value,"P50 cursor grants no execution authority");
+static_assert(sizeof(Span)==32U&&sizeof(Cursor)==64U,"Sector cursor must reuse existing stage padding");
 }

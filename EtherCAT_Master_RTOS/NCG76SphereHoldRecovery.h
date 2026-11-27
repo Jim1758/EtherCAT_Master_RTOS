@@ -25,14 +25,15 @@ inline const NCG76SphereCycle::Geometry& Cycle::RecoveryGeometry(unsigned ordina
 // may use only a proved conservative station floor; the saved leg, scalar
 // progress and physical command remain unchanged in either case.
 inline bool ResolveStoppedRecoveryStation(const Geometry& geometry,NCG76SphereRetreat::Stage stage,
-    unsigned layer,double progress,double length,double speed,const Point8& anchor,double& station) noexcept
+    unsigned layer,double progress,double length,double speed,const Point8& anchor,double& station,
+    unsigned pieceIndex=NCG76SphereRetreat::NoPiece) noexcept
 {
     if(!Detail::Positive(length)||!std::isfinite(progress)||progress<0.0||progress>length||
        !std::isfinite(speed)||speed!=0.0||!Detail::Finite(anchor))return false;
     const double fraction=progress/length;
     if(!(fraction>0.0&&fraction<1.0))return false;
     NCG76SphereRetreat::Span span{};
-    if(!NCG76SphereRetreat::GetSpan(geometry,stage,layer,span))return false;
+    if(!NCG76SphereRetreat::GetSpan(geometry,stage,layer,span,pieceIndex))return false;
     const double rounded=span.start+(span.end-span.start)*fraction;
     const bool atStart=rounded==span.start,atEnd=rounded==span.end;
     if(!atStart&&!atEnd)return false;
@@ -120,11 +121,12 @@ inline bool Cycle::RecoveryStation(Phase phase,unsigned layer,const Leg& leg,dou
     {station=0.0;return true;}
     if(!Detail::IsNominal(phase)||!Detail::Positive(leg.length))return false;
     const auto stage=RecoveryNominalStage(phase);
-    if(NCG76SphereRetreat::Station(request_.geometry,stage,layer,leg.position/leg.length,station))return true;
+    const unsigned piece=phase==Phase::Orbit?leg.boundaryPiece:NCG76SphereRetreat::NoPiece;
+    if(NCG76SphereRetreat::Station(request_.geometry,stage,layer,leg.position/leg.length,station,piece))return true;
     if(feedback_.gapHistoryActive)return false;
-    const Point8& anchor=feedback_.flushCheckpointSaved?savedAnchor_:output_.commandMCS;
+    const Point8& anchor=(feedback_.flushCheckpointSaved||returnGapWork_.active)?savedAnchor_:output_.commandMCS;
     return ResolveStoppedRecoveryStation(request_.geometry,stage,layer,
-        leg.position,leg.length,leg.speed,anchor,station);
+        leg.position,leg.length,leg.speed,anchor,station,piece);
 }
 inline bool Cycle::ConfigureHoldRecovery(const NCHoldRecovery::Config& config,std::uint32_t declaredCount,
     const NCG76SphereCycle::Geometry* completedOldestFirst,std::uint32_t completedCount) noexcept
@@ -163,7 +165,7 @@ inline bool Cycle::ConfigureHoldRecoveryAdmitted(const NCHoldRecovery::Config& c
             if((request_.travelMask&(1U<<a))&&(g.boundsMinMCS[a]<request_.travelMin[a]||g.boundsMaxMCS[a]>request_.travelMax[a]))return false;
         }
     }
-    recovery_.config=config;recovery_.history=completedOldestFirst;recovery_.historyCount=completedCount;
+    recovery_.retreatConfigured=true;recovery_.config=config;recovery_.history=completedOldestFirst;recovery_.historyCount=completedCount;
     recovery_.enabled=true;feedback_.holdRecoveryEnabled=true;feedback_.holdRecoveryPhase=1U;
     feedback_.holdDeclaredCount=declaredCount;feedback_.holdAvailableCount=completedCount;
     feedback_.holdEffectiveCount=(std::min)(declaredCount,completedCount);
@@ -209,17 +211,18 @@ inline void Cycle::RefreshRecoveryFeedback() noexcept
     if(recovery_.captured){
         feedback_.nominalProgressMm=recovery_.sourceFeedback.nominalProgressMm;
         feedback_.nominalLengthMm=recovery_.sourceFeedback.nominalLengthMm;
+        feedback_.nominalPieceIndex=recovery_.sourceFeedback.nominalPieceIndex;
         feedback_.previousParentHistoryActive=recovery_.sourceFeedback.previousParentHistoryActive;
         feedback_.previousParentProgressMm=recovery_.sourceFeedback.previousParentProgressMm;
         feedback_.previousParentLengthMm=recovery_.sourceFeedback.previousParentLengthMm;
-    }else if(!feedback_.flushCheckpointSaved&&!feedback_.gapHistoryActive){
+    }else if(!feedback_.flushCheckpointSaved&&!feedback_.gapHistoryActive&&!returnGapWork_.active){
         feedback_.nominalProgressMm=leg_.position;feedback_.nominalLengthMm=leg_.length;
     }
     feedback_.holdActive=true;feedback_.gapApplied=false;
     using S=RecoveryStage;
     const auto stage=recovery_.stage;
     feedback_.inspectionJogActive=stage==S::Jog||stage==S::JogStopping||stage==S::JogSettle;
-    feedback_.holdRecoveryPhase=stage==S::Capture?2U:
+    feedback_.holdRecoveryPhase=stage==S::Capture||stage==S::HeldRequalify?2U:
         stage==S::Held||stage==S::Paused||stage==S::PauseSettle?4U:
         stage==S::Jog||stage==S::JogStopping||stage==S::JogSettle?5U:
         stage==S::JogReturn?6U:stage==S::Forward?7U:
@@ -229,6 +232,7 @@ inline void Cycle::RefreshRecoveryFeedback() noexcept
 inline bool Cycle::StartRecoveryLine(const Point8& end,bool returning,Phase phase) noexcept
 {
     if(!InsideTravel(end)){Fail(Fault::TravelLimit);return false;}
+    recovery_.trackingWaitSeconds=0.0;
     const auto& c=recovery_.config;
     const bool jog=recovery_.stage==RecoveryStage::JogReturn;
     const double feed=jog?c.jogRecoveryFeedMmMin:returning?c.resumeFeedMmMin:c.retreatFeedMmMin;
@@ -247,6 +251,7 @@ inline bool Cycle::StartRecoveryPath(const NCG76SphereCycle::Geometry& g,double 
 {
     using namespace NCG76SphereRetreat;
     if(fromStation==toStation)return false;
+    recovery_.trackingWaitSeconds=0.0;
     const bool reverse=toStation<fromStation;
     Span span{};if(!Locate(g,fromStation,reverse,span)){Fail(Fault::Numeric);return false;}
     const double finish=reverse?(std::max)(toStation,span.start):(std::min)(toStation,span.end);
@@ -258,19 +263,25 @@ inline bool Cycle::StartRecoveryPath(const NCG76SphereCycle::Geometry& g,double 
     if(recovery_.stage==RecoveryStage::BridgeOutPath&&finish==recovery_.bridgeEndStation)end=recovery_.nominalAnchor;
     if(recovery_.stage==RecoveryStage::BridgeInPath&&finish==recovery_.bridgeStartStation)end=recovery_.processPoint;
     recovery_.legStartStation=fromStation;recovery_.legEndStation=finish;
-    const bool arc=g.kind==NCG76SphereRuntimeGeometry::Kind::Arc||span.stage==Stage::Orbit;
-    if(!arc){const bool ok=StartRecoveryLine(end,returning);recovery_.evaluationGeometry=&g;return ok;}
-    NCG76SphereRuntimeGeometry::Layer layer{};
-    if(g.kind!=NCG76SphereRuntimeGeometry::Kind::Arc&&!NCG76SphereRuntimeGeometry::LayerAt(g,span.layer,layer)){Fail(Fault::Numeric);return false;}
-    const double angle=g.kind==NCG76SphereRuntimeGeometry::Kind::Arc?g.arcSweepRad:NCG76SphereRuntimeGeometry::TwoPi;
-    const double radius=g.kind==NCG76SphereRuntimeGeometry::Kind::Arc?g.radiusMm:layer.radiusMm;
+    double angleStart=0.0,angleEnd=0.0,radius=0.0;unsigned circleLayer=0U;
+    if(!ArcParameters(g,span,angleStart,angleEnd,radius,circleLayer)){
+        const bool ok=StartRecoveryLine(end,returning);recovery_.evaluationGeometry=&g;return ok;
+    }
     const auto& c=recovery_.config;
     const double feed=returning?c.resumeFeedMmMin:c.retreatFeedMmMin;
     const double acc=returning?c.resumeAccelSeconds:c.retreatAccelSeconds;
     const double dec=returning?c.resumeDecelSeconds:c.retreatDecelSeconds;
-    Leg next{};next.circle=true;next.circleLayer=span.layer;next.start=output_.commandMCS;next.end=end;
-    next.center=center;next.circleStartAngle=from*angle;next.circleEndAngle=to*angle;next.length=std::fabs(to-from)*span.length;
-    const double budget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
+    Leg next{};next.circle=true;next.circleLayer=circleLayer;next.boundaryPiece=span.pieceIndex;
+    next.start=output_.commandMCS;next.end=end;
+    next.center=center;next.circleStartAngle=angleStart+from*(angleEnd-angleStart);
+    next.circleEndAngle=angleStart+to*(angleEnd-angleStart);next.length=std::fabs(to-from)*span.length;
+    double budget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
+    if(IsPhysicalOrbit(request_)&&feedback_.holdRoute==HoldRoute::RetainedProcessPath){
+        // On a small arc the configured HOLD ramps must accommodate both
+        // the change in path speed and the change in tangent direction.
+        const double configuredSpeed=(std::min)(feed/60.0,request_.velocityCapMmS);
+        budget=(std::min)(budget,0.5*configuredSpeed/(std::max)(acc,dec));
+    }
     next.speedLimit=(std::min)((std::min)(feed/60.0,request_.velocityCapMmS),std::sqrt(budget)*std::sqrt(radius));
     next.acceleration=(std::min)(budget,next.speedLimit/acc);next.deceleration=(std::min)(budget,next.speedLimit/dec);
     if(!InsideTravel(end)||!Detail::Positive(next.length)||!Detail::Positive(next.speedLimit)||!LimitNativeLine(next,&g)||!StartProfile(next)){Fail(Fault::Numeric);return false;}
@@ -279,12 +290,17 @@ inline bool Cycle::StartRecoveryPath(const NCG76SphereCycle::Geometry& g,double 
 }
 inline bool Cycle::BeginRecoveryHold(const Input& input) noexcept
 {
-    if(feedback_.phase==Phase::GapHistorySettle&&settleAction_==SettleAction::EnterGapHistory){
+    const bool physicalOrbit=IsPhysicalOrbit(request_);
+    if(!physicalOrbit&&feedback_.phase==Phase::GapHistorySettle&&settleAction_==SettleAction::EnterGapHistory){
         feedback_.gapHistoryActive=false;feedback_.phase=feedback_.nominalPhase;
     }
-    if(!(Detail::IsNominal(feedback_.phase)||feedback_.phase==Phase::Settle||feedback_.phase==Phase::FlushBrake||
+    if(!(Detail::IsNominal(feedback_.phase)||feedback_.phase==Phase::ReturnGapMachining||feedback_.phase==Phase::Settle||feedback_.phase==Phase::FlushBrake||
          feedback_.phase==Phase::FlushSettle||Detail::IsFlushMotionPhase(feedback_.phase)||
-         feedback_.phase==Phase::GapHistory||feedback_.phase==Phase::GapHistorySettle))return false;
+         feedback_.phase==Phase::GapHistory||feedback_.phase==Phase::GapHistorySettle||
+         (physicalOrbit&&machiningTime_.totalExpired&&(feedback_.phase==Phase::TimeLimitBrake||
+          feedback_.phase==Phase::TimeLimitSettle||feedback_.phase==Phase::TimedHistoryReturn||
+          feedback_.phase==Phase::TimedReturnCenter))))return false;
+    feedback_.holdRoute=HoldRoute::Unselected;
     recovery_.active=true;recovery_.captured=false;recovery_.stage=RecoveryStage::Capture;
     recovery_.sourcePhase=feedback_.phase;recovery_.sourceAction=settleAction_;
     recovery_.sourceFeedback=feedback_;recovery_.inspectionCount=0U;
@@ -292,11 +308,169 @@ inline bool Cycle::BeginRecoveryHold(const Input& input) noexcept
     if(leg_.speed!=0.0){recovery_.brakingCapture=true;return StartBrake(Phase::RecoveryBrake);}
     return CaptureRecoveryStop(input);
 }
+inline bool Cycle::PhysicalStoppedStation(double& station,bool contourApproachOnly) const noexcept
+{
+    using namespace NCG76SphereRetreat;
+    const auto& g=request_.geometry;
+    const auto phase=recovery_.sourcePhase;
+    const auto action=recovery_.sourceAction;
+    const bool washCapture=feedback_.flushActive&&!feedback_.flushCheckpointSaved&&
+        (phase==Phase::FlushBrake||(phase==Phase::FlushSettle&&action==SettleAction::CaptureFlush));
+    if(machiningTime_.totalExpired||returnGapAwaitingSend_||previousPrimitiveLegActive_)return false;
+    if(contourApproachOnly&&(g.kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour||
+        returnGapWork_.active||feedback_.flushActive||feedback_.flushCheckpointSaved))return false;
+    if(returnGapWork_.active){
+        // A local GAP wash can reverse the current leg. Project the stopped
+        // point onto its original B2 return span, rather than rewinding from
+        // the saved machining anchor (which can be ahead of the electrode).
+        const auto& path=returnGapWork_.pathLeg;
+        const bool localWash=returnGapWork_.washing&&feedback_.flushActive&&(washCapture||
+            (feedback_.flushCheckpointSaved&&(phase==Phase::FlushLift||phase==Phase::FlushReturn||
+            (phase==Phase::FlushSettle&&action==SettleAction::NextFlushLeg))));
+        const bool work=!returnGapWork_.washing&&(phase==Phase::ReturnGapMachining||
+            (phase==Phase::FlushSettle&&(action==SettleAction::ReturnGapContinue||action==SettleAction::ReturnGapPrevious)));
+        if((!work&&!localWash)||returnGapWork_.returnPhase!=Phase::FlushPathReturn||!Detail::Positive(path.length))return false;
+        double progress=0.0,speed=0.0,acceleration=0.0;
+        if(!ProjectReturnLeg(path,progress,speed,acceleration))return false;
+        station=progress==path.length?flushPathLegEnd_:
+            flushPathLegStart_+(flushPathLegEnd_-flushPathLegStart_)*(progress/path.length);
+    }else if(feedback_.flushCheckpointSaved){
+        const bool pathSettle=phase==Phase::FlushSettle&&(action==SettleAction::NextFlushLeg||
+            action==SettleAction::RestoreAfterFlush||action==SettleAction::ReturnGapPrevious);
+        if(!feedback_.flushActive||!(phase==Phase::FlushPathRetreat||phase==Phase::FlushPathReturn||pathSettle))return false;
+        station=feedback_.flushPathStationMm;
+    }else{
+        // EnterGapHistory still owns the current nominal leg until its stopped
+        // dwell completes. After that transition the physical leg is the
+        // preceding span, including its actual quadrant piece when present.
+        const bool enteringHistory=phase==Phase::GapHistorySettle&&action==SettleAction::EnterGapHistory;
+        const bool history=feedback_.gapHistoryActive&&!enteringHistory;
+        if(feedback_.gapHistoryActive){
+            if(!previousLegValid_||!(phase==Phase::GapHistory||enteringHistory||
+               (phase==Phase::GapHistorySettle&&action==SettleAction::RestoreGapHistory)))return false;
+        }else{
+            const bool nominalSettle=phase==Phase::Settle&&(action==SettleAction::BeginNominal||
+                action==SettleAction::NextNominal||action==SettleAction::TimeCheck);
+            if(!(phase==feedback_.nominalPhase||nominalSettle||washCapture))return false;
+        }
+        const auto nominal=history?previousPhase_:feedback_.nominalPhase;
+        const auto layer=history?previousLayer_:feedback_.layerIndex;
+        if(contourApproachOnly&&(nominal!=Phase::ContourNominal||layer>=Detail::NominalWorkEndIndex(g)))return false;
+        if(!RecoveryStation(nominal,layer,leg_,station))return false;
+    }
+    // The reverse walker must start on the very branch that the stopped
+    // command occupies. An XYZ crossing alone never selects a path station.
+    if(station==0.0)return recovery_.processPoint==g.startMCS;
+    Span span{};Point8 mapped{},center{};
+    if(!Locate(g,station,true,span)||station<span.start||station>span.end||
+       !Evaluate(g,span,Fraction(span,station),mapped,center)||
+       !NCG76OrbitContour::Detail::SameFixed(mapped,recovery_.processPoint))return false;
+    Point3 delta{};
+    for(unsigned a=0U;a<3U;++a)delta[a]=mapped[a]-recovery_.processPoint[a];
+    return Detail::Finite(delta)&&Detail::Norm(delta)<=g.arithmeticErrorBoundMm;
+}
+inline bool Cycle::PrepareHoldOnCenterReturn() noexcept
+{
+    const auto mode=request_.retreatMode;
+    const auto phase=recovery_.sourcePhase;
+    if((mode!=3U&&mode!=4U)||machiningTime_.totalExpired||
+       recovery_.targetOrdinal!=recovery_.historyCount||returnGapAwaitingSend_||
+       !returnGapWork_.active||returnGapWork_.washing||feedback_.flushActive||feedback_.flushCheckpointSaved||
+       !(phase==Phase::ReturnGapMachining||
+         (phase==Phase::FlushSettle&&recovery_.sourceAction==SettleAction::ReturnGapContinue)))return false;
+
+    const auto& path=returnGapWork_.pathLeg;
+    const auto& point=recovery_.processPoint;
+    const auto& fixed=request_.geometry.startMCS;
+    const bool fromCenter=returnGapWork_.returnPhase==Phase::FlushFromCenter;
+    const bool knownLeg=fromCenter?path.start==flushWaypoint_&&path.end==savedAnchor_:
+        returnGapWork_.returnPhase==Phase::FlushReturn&&path.start==flushTop_&&path.end==flushWaypoint_;
+    if(!knownLeg||path.circle||leg_.start!=path.start||leg_.end!=path.end||leg_.speed!=0.0||
+       !NCG76OrbitContour::Detail::SameFixed(point,fixed)||!NCG76OrbitContour::Detail::SameFixed(path.start,fixed)||
+       !NCG76OrbitContour::Detail::SameFixed(flushTop_,fixed)||
+       !InsideTravel(point)||!InsideTravel(path.start)||!InsideTravel(flushTop_))return false;
+    double position=0.0,speed=0.0,acceleration=0.0;
+    if(point!=path.start&&point!=path.end&&
+       (!ProjectReturnLeg(path,position,speed,acceleration)||speed!=0.0))return false;
+
+    // Reverse the proved prefix of the active return, then the previous
+    // centerline leg. Both lead to the same clearance point already visited.
+    if(point!=path.start)recovery_.bridgePoints[recovery_.bridgeCount++]=path.start;
+    if(recovery_.bridgePoints[recovery_.bridgeCount-1U]!=flushTop_)
+        recovery_.bridgePoints[recovery_.bridgeCount++]=flushTop_;
+    recovery_.nominalStation=0.0;
+    recovery_.retreatAnchor=flushTop_;
+    return true;
+}
+inline void Cycle::PreparePhysicalOrbitHoldRoute() noexcept
+{
+    const auto& geometry=request_.geometry;
+    const auto& start=geometry.startMCS;
+    const auto& end=geometry.endMCS;
+    const auto& point=recovery_.processPoint;
+    const auto& source=geometry.orbit.source;
+    const double budget=geometry.arithmeticErrorBoundMm;
+    // Keep the stopped position unless the traversed path or taper is proved.
+    feedback_.holdRoute=HoldRoute::CapturedPoint;
+    recovery_.retreatAnchor=point;
+    if(!recovery_.retreatConfigured)return;
+    const bool originalPathMode=request_.retreatMode==2U;
+    // The stopped point can be inside a straight chord of the descending
+    // contour. Reuse its own station instead of projecting onto the cone.
+    if(PhysicalStoppedStation(recovery_.nominalStation,!originalPathMode)){
+        recovery_.retreatAnchor=RecoveryGeometry(recovery_.targetOrdinal).startMCS;
+        feedback_.holdRoute=HoldRoute::RetainedProcessPath;
+        return;
+    }
+    if(PrepareHoldOnCenterReturn()){
+        feedback_.holdRoute=HoldRoute::RetainedProcessPath;
+        return;
+    }
+    if(originalPathMode||machiningTime_.totalExpired||
+       geometry.kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour||
+       NCG76OrbitContour::ModeP(geometry)!=11U||recovery_.targetOrdinal!=recovery_.historyCount||
+       !NCG76OrbitContour::IsAngleTaperContour(geometry)||
+       feedback_.flushActive||feedback_.flushCheckpointSaved||returnGapWork_.active||
+       returnGapAwaitingSend_||feedback_.gapHistoryActive||previousPrimitiveLegActive_||
+       !(Detail::IsNominal(recovery_.sourcePhase)||(recovery_.sourcePhase==Phase::Settle&&
+         (recovery_.sourceAction==SettleAction::BeginNominal||recovery_.sourceAction==SettleAction::NextNominal)))||
+       source.start[0]!=source.end[0]||source.start[1]!=source.end[1]||start[2]<=end[2]||
+       !Detail::Positive(budget)||std::hypot(end[0]-start[0],end[1]-start[1])>budget||
+       !NCG76OrbitContour::Detail::SameFixed(start,end)||
+       !NCG76OrbitContour::Detail::SameFixed(point,start)||
+       !InsideTravel(start)||!InsideTravel(point))return;
+    Point8 coneStart=start;
+    if(NCG76OrbitContour::HasTaperLead(geometry)&&
+       !NCG76OrbitContour::EndpointAt(geometry,1U,coneStart))return;
+    const double grow=coneStart[2]-end[2];
+    const double radius=std::hypot(point[0]-coneStart[0],point[1]-coneStart[1]);
+    // A WCS inverse/forward map may spell the same native X/Y a few ULPs
+    // apart. Program X/Y identity above stays exact; bound only native error.
+    if(std::hypot(coneStart[0]-start[0],coneStart[1]-start[1])>budget||
+       !NCG76OrbitContour::Detail::SameFixed(coneStart,start)||
+       !Detail::Positive(grow)||!std::isfinite(radius)||
+       radius>geometry.radiusMm+budget||point[2]>start[2]||point[2]<end[2])return;
+    if(radius>budget){
+        const double lift=radius*(grow/geometry.radiusMm);
+        // The first leg must end at the one programmed swing origin. A
+        // point at the same Z on an interior chord cannot prove this taper.
+        if(!Detail::Positive(lift)||std::fabs((coneStart[2]-point[2])-lift)>budget||
+           coneStart[2]<=point[2]||!InsideTravel(coneStart))return;
+        recovery_.bridgePoints[recovery_.bridgeCount++]=coneStart;
+    }else if(point[2]<coneStart[2])return; // Keep only the axial lead above the apex.
+    if(recovery_.bridgePoints[recovery_.bridgeCount-1U]!=start)
+        recovery_.bridgePoints[recovery_.bridgeCount++]=start;
+    // The bridge replaces the current parent's reverse/forward contour.
+    // Its exact stopped endpoint is restored only after fresh START.
+    recovery_.nominalStation=0.0;
+    recovery_.retreatAnchor=start;
+    feedback_.holdRoute=HoldRoute::TaperCenterline;
+}
 inline bool Cycle::CaptureRecoveryStop(const Input& input) noexcept
 {
     using S=RecoveryStage;
     const auto sourcePhase=recovery_.sourcePhase;
-    if(feedback_.flushCheckpointSaved&&request_.retreatMode==2U&&
+    if(feedback_.flushCheckpointSaved&&EffectiveFlushRouteMode()==2U&&
        (sourcePhase==Phase::FlushPathRetreat||sourcePhase==Phase::FlushPathReturn)){
         feedback_.flushPathStationMm=leg_.position==leg_.length?flushPathLegEnd_:
             flushPathLegStart_+(flushPathLegEnd_-flushPathLegStart_)*(leg_.length==0.0?1.0:leg_.position/leg_.length);
@@ -305,8 +479,16 @@ inline bool Cycle::CaptureRecoveryStop(const Input& input) noexcept
     recovery_.sourceLeg=leg_;recovery_.sourceFeedback=feedback_;recovery_.sourceFeedback.phase=sourcePhase;
     recovery_.processPoint=output_.commandMCS;recovery_.nominalAnchor=output_.commandMCS;
     recovery_.bridgeGeometry=nullptr;recovery_.bridgeCount=1U;recovery_.bridgePoints[0]=output_.commandMCS;
+    if(IsPhysicalOrbit(request_)){
+        PreparePhysicalOrbitHoldRoute();
+        recovery_.captured=true;recovery_.brakingCapture=false;recovery_.stage=S::Capture;
+        StartSettle(Phase::RecoverySettle,SettleAction::RecoveryContinue,input);
+        return !output_.faulted;
+    }
+    feedback_.holdRoute=HoldRoute::RetainedProcessPath;
     Phase nominalPhase=feedback_.nominalPhase;const Leg* nominal=&leg_;
-    if(feedback_.gapHistoryActive)nominal=&historyNominalLeg_;
+    if(returnGapWork_.active){nominal=&savedLeg_;nominalPhase=savedPhase_;}
+    else if(feedback_.gapHistoryActive)nominal=&historyNominalLeg_;
     else if(feedback_.flushCheckpointSaved)nominal=&savedLeg_;
     if(!RecoveryStation(nominalPhase,feedback_.layerIndex,*nominal,recovery_.nominalStation)){Fail(Fault::Numeric);return false;}
     NCG76SphereRetreat::Span nominalSpan{};Point8 center{};
@@ -314,27 +496,45 @@ inline bool Cycle::CaptureRecoveryStop(const Input& input) noexcept
         recovery_.nominalAnchor=request_.geometry.startMCS;
     else{
         const auto stage=RecoveryNominalStage(nominalPhase);
-        if(!NCG76SphereRetreat::GetSpan(request_.geometry,stage,feedback_.layerIndex,nominalSpan)||
+        if(!NCG76SphereRetreat::GetSpan(request_.geometry,stage,feedback_.layerIndex,nominalSpan,
+            nominalPhase==Phase::Orbit?nominal->boundaryPiece:NCG76SphereRetreat::NoPiece)||
            !NCG76SphereRetreat::Evaluate(request_.geometry,nominalSpan,nominal->position/nominal->length,recovery_.nominalAnchor,center))
         {Fail(Fault::Numeric);return false;}
     }
-    if(feedback_.flushCheckpointSaved)recovery_.nominalAnchor=savedAnchor_;
+    if(feedback_.flushCheckpointSaved||returnGapWork_.active)recovery_.nominalAnchor=savedAnchor_;
     else if(!feedback_.gapHistoryActive)recovery_.nominalAnchor=recovery_.processPoint;
-    if(feedback_.gapHistoryActive){
+    if(returnGapWork_.active){
+        if(returnGapWork_.returnPhase==Phase::FlushPathReturn){
+            double p=0.0,v=0.0,a=0.0;
+            if(!ProjectReturnLeg(returnGapWork_.pathLeg,p,v,a)){Fail(Fault::Numeric);return false;}
+            recovery_.bridgeGeometry=&request_.geometry;
+            recovery_.bridgeStartStation=flushPathLegStart_+(flushPathLegEnd_-flushPathLegStart_)*(p/returnGapWork_.pathLeg.length);
+            recovery_.bridgeEndStation=recovery_.nominalStation;
+        }else{
+            // Every bridge point is on the original bounded return route.
+            // Inner washes only visit a prefix of this same current leg.
+            const auto& corner=returnGapWork_.pathLeg.end;
+            if(corner!=recovery_.processPoint&&corner!=recovery_.nominalAnchor)
+                recovery_.bridgePoints[recovery_.bridgeCount++]=corner;
+            if(recovery_.bridgePoints[recovery_.bridgeCount-1U]!=recovery_.nominalAnchor)
+                recovery_.bridgePoints[recovery_.bridgeCount++]=recovery_.nominalAnchor;
+        }
+    }else if(feedback_.gapHistoryActive){
         recovery_.bridgeGeometry=previousPrimitiveLegActive_?&previousPrimitive_:&request_.geometry;
         if(previousPrimitiveLegActive_){
             recovery_.bridgeStartStation=leg_.position;recovery_.bridgeEndStation=previousPrimitive_.travelMm;
         }else{
             const auto stage=RecoveryNominalStage(previousPhase_);
-            if(!NCG76SphereRetreat::Station(request_.geometry,stage,previousLayer_,leg_.position/leg_.length,recovery_.bridgeStartStation))
+            if(!NCG76SphereRetreat::Station(request_.geometry,stage,previousLayer_,leg_.position/leg_.length,
+                recovery_.bridgeStartStation,previousPhase_==Phase::Orbit?leg_.boundaryPiece:NCG76SphereRetreat::NoPiece))
             {Fail(Fault::Numeric);return false;}
             recovery_.bridgeEndStation=recovery_.nominalStation;
         }
-    }else if(feedback_.flushActive&&feedback_.flushCheckpointSaved&&request_.retreatMode==2U){
+    }else if(feedback_.flushActive&&feedback_.flushCheckpointSaved&&EffectiveFlushRouteMode()==2U){
         recovery_.bridgeGeometry=&request_.geometry;recovery_.bridgeStartStation=feedback_.flushPathStationMm;
         recovery_.bridgeEndStation=feedback_.flushAnchorStationMm;
     }else if(feedback_.flushActive&&feedback_.flushCheckpointSaved){
-        const bool side=request_.retreatMode>=3U&&
+        const bool side=EffectiveFlushRouteMode()>=3U&&
             (sourcePhase==Phase::FlushLift||sourcePhase==Phase::FlushReturn||
              (sourcePhase==Phase::FlushSettle&&(flushRouteIndex_==1U)));
         if(side&&output_.commandMCS!=flushWaypoint_)recovery_.bridgePoints[recovery_.bridgeCount++]=flushWaypoint_;
@@ -386,12 +586,22 @@ inline void Cycle::RestoreRecoveryCheckpoint(const Input& input) noexcept
 {
     if(output_.commandMCS!=recovery_.processPoint){Fail(Fault::Numeric);return;}
     const auto hold=feedback_.holdSequence,resume=feedback_.resumeSequence,tick=feedback_.tick;
+    const auto route=feedback_.holdRoute;
+    const auto requalifications=feedback_.heldRequalificationSequence;
     feedback_=recovery_.sourceFeedback;feedback_.holdSequence=hold;feedback_.resumeSequence=resume;feedback_.tick=tick;
+    feedback_.holdRoute=route;
+    if(IsPhysicalOrbit(request_)){
+        feedback_.heldRequalificationSequence=requalifications;
+        if(returnGapAwaitingSend_)returnGapHandoffTick_=input.tick;
+    }
     leg_=recovery_.sourceLeg;leg_.speed=leg_.accelerationNow=0.0;
     recovery_.active=false;recovery_.stage=RecoveryStage::None;recovery_.evaluationGeometry=nullptr;
     feedback_.holdActive=false;feedback_.held=false;feedback_.gapApplied=false;feedback_.inspectionJogActive=false;
     if(Detail::IsSettling(recovery_.sourcePhase)){
         StartSettle(recovery_.sourcePhase,recovery_.sourceAction,input);return;
+    }
+    if(recovery_.sourcePhase==Phase::TimeLimitBrake&&machiningTime_.totalExpired){
+        StartSettle(Phase::TimeLimitSettle,SettleAction::TimedStop,input);return;
     }
     if(recovery_.sourcePhase==Phase::FlushBrake){
         StartSettle(Phase::FlushSettle,SettleAction::CaptureFlush,input);return;
@@ -406,6 +616,10 @@ inline void Cycle::ContinueRecovery(const Input& input) noexcept
     using S=RecoveryStage;
     switch(recovery_.stage){
     case S::Capture:
+        if(feedback_.holdRoute==HoldRoute::CapturedPoint){
+            recovery_.stage=S::Held;feedback_.phase=Phase::HeldAtCapturedPoint;
+            heldStartFloor_=input.startSequence;RefreshOutput();return;
+        }
         if(recovery_.bridgeGeometry&&recovery_.bridgeStartStation!=recovery_.bridgeEndStation){
             recovery_.stage=S::BridgeOutPath;recovery_.pathStation=recovery_.bridgeStartStation;
             (void)StartRecoveryPath(*recovery_.bridgeGeometry,recovery_.pathStation,recovery_.bridgeEndStation,false);return;
@@ -438,8 +652,9 @@ inline void Cycle::ContinueRecovery(const Input& input) noexcept
     case S::BridgeInLines:
         if(--recovery_.bridgeIndex>0U){(void)StartRecoveryLine(recovery_.bridgePoints[recovery_.bridgeIndex-1U],true);return;}
         RestoreRecoveryCheckpoint(input);return;
-    case S::JogSettle:
-        recovery_.stage=S::Held;recovery_.evaluationGeometry=nullptr;feedback_.phase=Phase::HeldAtStart;
+    case S::HeldRequalify:case S::JogSettle:
+        recovery_.stage=S::Held;recovery_.evaluationGeometry=nullptr;
+        feedback_.phase=feedback_.holdRoute==HoldRoute::CapturedPoint?Phase::HeldAtCapturedPoint:Phase::HeldAtStart;
         heldStartFloor_=input.startSequence;RefreshOutput();return;
     case S::JogReturn:
         if(--recovery_.inspectionIndex>0U){
@@ -449,7 +664,9 @@ inline void Cycle::ContinueRecovery(const Input& input) noexcept
         recovery_.inspectionCount=0U;recovery_.stage=S::Forward;recovery_.ordinal=recovery_.targetOrdinal;recovery_.pathStation=0.0;
         DriveRecoveryPath(input,true);return;
     case S::PauseSettle:
-        recovery_.stage=S::Paused;feedback_.phase=Phase::HeldAtStart;heldStartFloor_=input.startSequence;RefreshOutput();return;
+        recovery_.stage=S::Paused;
+        feedback_.phase=IsPhysicalOrbit(request_)?Phase::HeldAtCapturedPoint:Phase::HeldAtStart;
+        heldStartFloor_=input.startSequence;RefreshOutput();return;
     default:Fail(Fault::Numeric);return;
     }
 }
@@ -483,7 +700,93 @@ inline bool Cycle::EndInspectionJog() noexcept
     if(recovery_.stage!=RecoveryStage::Jog)return false;
     recovery_.jogStop=true;recovery_.stage=RecoveryStage::JogStopping;feedback_.phase=Phase::InspectionJogBrake;RefreshOutput();return true;
 }
-inline void Cycle::StepRecovery(const Input& input,double dt,bool holdEdge) noexcept
+inline void Cycle::StepRecoveryMove(const Input& input,double dt) noexcept
+{
+    // These lines join the captured machining point, swing origin and axis
+    // start. Both directions must follow encoder feedback right up to the corner.
+    const bool bridgeLines=recovery_.stage==RecoveryStage::BridgeOutLines||recovery_.stage==RecoveryStage::BridgeInLines;
+    const bool retainedPath=feedback_.holdRoute==HoldRoute::RetainedProcessPath&&
+        (recovery_.evaluationGeometry||bridgeLines);
+    const bool taperBridge=(request_.retreatMode==3U||request_.retreatMode==4U)&&
+        feedback_.holdRoute==HoldRoute::TaperCenterline&&bridgeLines;
+    const bool pace=feedback_.phase==Phase::RecoveryMove&&IsPhysicalOrbit(request_)&&(retainedPath||taperBridge);
+    bool finished=false;
+    if(pace){
+        double maximumError=0.0;
+        for(unsigned axis=0U;axis<3U;++axis)
+            maximumError=(std::max)(maximumError,std::fabs(output_.commandMCS[axis]-input.actualMCS[axis]));
+        const double room=request_.positionToleranceMm-maximumError;
+        const double deceleration=leg_.deceleration;
+        const double longestTick=static_cast<double>(request_.maximumTickUs)*1.e-6;
+        const double linearTerm=0.5*deceleration*(dt+longestTick);
+        const double c=deceleration*(2.0*room-dt*leg_.speed);
+        if(!std::isfinite(c)||!Detail::Positive(linearTerm)){Fail(Fault::Numeric);return;}
+        // Reserve one complete trapezoidal step and the distance to stop
+        // from its final speed. Reserve the last braking half-step at the
+        // longest admitted tick: it can be longer than this callback.
+        double target=0.0;
+        if(c>0.0&&room>LegCoordinateError())
+            target=c/(std::sqrt(linearTerm*linearTerm+c)+linearTerm);
+        // The minimum measurable progress over a timeout may be smaller than
+        // the position window when the operator requests a very slow ramp or feed.
+        const double timeout=request_.settleTimeoutSeconds;
+        const double ramp=(std::min)(leg_.acceleration,leg_.deceleration);
+        const double reachableSpeed=(std::min)(leg_.speedLimit,ramp*timeout);
+        const double progress=(std::min)(request_.positionToleranceMm,
+            reachableSpeed*(timeout-0.5*reachableSpeed/ramp));
+        const double progressSpeed=progress/timeout;
+        const double idealC=deceleration*(2.0*request_.positionToleranceMm-dt*leg_.speed);
+        const bool tooSlow=target<progressSpeed&&idealC>=progressSpeed*(progressSpeed+2.0*linearTerm);
+        if(tooSlow&&recovery_.trackingWaitSeconds==0.0)recovery_.trackingWaitStation=leg_.position;
+        // Reacquiring the inner half-window clears an earlier wait even at a
+        // deliberate microfeed. Counts dithering at its outer edge cannot.
+        if((tooSlow||recovery_.trackingWaitSeconds>0.0)&&maximumError>0.5*request_.positionToleranceMm&&
+           target<leg_.speedLimit&&leg_.position-recovery_.trackingWaitStation<progress){
+            // A few counts of noise can free a tiny positive feed without
+            // delivering useful progress. Keep timing through those samples.
+            recovery_.trackingWaitSeconds+=dt;
+            if(recovery_.trackingWaitSeconds>timeout){Fail(Fault::SettleTimeout);return;}
+        }else recovery_.trackingWaitSeconds=0.0;
+        if(taperBridge||(retainedPath&&request_.retreatMode!=2U)){
+            // Approach a change in direction or the saved machining point at
+            // a speed that covers the remaining distance in at least one
+            // physical settle window. The finite final band lets the ordinary
+            // endpoint profile reach the exact target and prove standstill.
+            const double arrivalSeconds=(std::max)(0.05,request_.minimumSettleSeconds);
+            const double distance=(std::max)(request_.positionToleranceMm,leg_.length-leg_.position);
+            target=(std::min)(target,distance/arrivalSeconds);
+        }
+        if(!AdvanceGap(dt,60.0*(std::min)(leg_.speedLimit,target),finished,true,false)){Fail(Fault::Numeric);return;}
+    }else if(!AdvanceLeg(dt,false,finished)){Fail(Fault::Numeric);return;}
+    if(finished)StartSettle(Phase::RecoverySettle,SettleAction::RecoveryContinue,input);
+    RefreshOutput();
+}
+inline bool Cycle::RequalifyLateHeldClock(const Input& input) noexcept
+{
+    using S=RecoveryStage;
+    if(!input.heldClockRequalificationAllowed||!input.physicalSettled||!input.zeroFinalSend||
+       input.zeroSendTick!=lastTick_||input.physicalSequence<=lastPhysical_||input.physicalSequence-lastPhysical_!=1ULL||
+       input.holdSequence!=lastHold_||input.startSequence<lastStart_||
+       !IsPhysicalOrbit(request_)||!recovery_.active||!feedback_.holdActive||!feedback_.held||
+       !IsHeldPhase(feedback_.phase)||!output_.stopped||!output_.zeroDemand||
+       (recovery_.stage!=S::Held&&recovery_.stage!=S::Paused)||
+       !InsideTravel(input.actualMCS)||!AtCommand(input.actualMCS)||
+       feedback_.heldRequalificationSequence==(std::numeric_limits<std::uint64_t>::max)()||
+       !Detail::IsBoundedHeldClockDelay(input.nowUs-lastNowUs_,request_.maximumTickUs)||
+       !CanRemainTransportPaused(input.nowUs))return false;
+
+    // This elapsed time counts against the watchdog only. No interpolation,
+    // GAP work or START from the delayed sample may move the electrode.
+    elapsed_+=static_cast<double>(input.nowUs-lastNowUs_)*1e-6;
+    lastTick_=input.tick;lastNowUs_=input.nowUs;lastPhysical_=input.physicalSequence;
+    lastStart_=input.startSequence;lastHoldLevel_=input.hold;
+    heldStartFloor_=(std::max)(heldStartFloor_,input.startSequence);
+    ++feedback_.heldRequalificationSequence;
+    recovery_.stage=recovery_.stage==S::Paused?S::PauseSettle:S::HeldRequalify;
+    StartSettle(Phase::RecoverySettle,SettleAction::RecoveryContinue,input);
+    return true;
+}
+inline void Cycle::StepRecovery(const Input& input,double dt,double elapsedDt,bool holdEdge) noexcept
 {
     using S=RecoveryStage;
     // A latched inspection interlock may keep the HOLD level high after the
@@ -491,6 +794,7 @@ inline void Cycle::StepRecovery(const Input& input,double dt,bool holdEdge) noex
     // interlock cannot promote an already queued button into a fresh START.
     if(input.hold)heldStartFloor_=(std::max)(heldStartFloor_,input.startSequence);
     if(holdEdge){
+        recovery_.trackingWaitSeconds=0.0;
         feedback_.holdSequence=input.holdSequence;heldStartFloor_=input.startSequence;
         if(recovery_.stage==S::Jog||recovery_.stage==S::JogStopping)(void)EndInspectionJog();
         else if(feedback_.phase==Phase::RecoveryMove||feedback_.phase==Phase::InspectionJogReturn){
@@ -501,7 +805,7 @@ inline void Cycle::StepRecovery(const Input& input,double dt,bool holdEdge) noex
             StartSettle(Phase::RecoverySettle,SettleAction::RecoveryContinue,input);return;
         }
         else if(feedback_.phase==Phase::RecoverySettle&&recovery_.stage!=S::Capture&&
-                recovery_.stage!=S::JogSettle&&recovery_.stage!=S::PauseSettle){
+                recovery_.stage!=S::JogSettle&&recovery_.stage!=S::HeldRequalify&&recovery_.stage!=S::PauseSettle){
             recovery_.pausedStage=recovery_.stage;
             recovery_.pausedMovePhase=recovery_.stage==S::JogReturn?Phase::InspectionJogReturn:Phase::RecoveryMove;
             recovery_.pausedMoveLeg=leg_;recovery_.stage=S::PauseSettle;
@@ -520,7 +824,7 @@ inline void Cycle::StepRecovery(const Input& input,double dt,bool holdEdge) noex
         }
         RefreshOutput();return;
     }
-    if(feedback_.phase==Phase::RecoverySettle){if(Settled(input,dt))ContinueRecovery(input);RefreshOutput();return;}
+    if(feedback_.phase==Phase::RecoverySettle){if(Settled(input,dt,elapsedDt))ContinueRecovery(input);RefreshOutput();return;}
     if(recovery_.stage==S::Jog||recovery_.stage==S::JogStopping){
         // An early START is consumed; it can never queue an inspection return.
         heldStartFloor_=(std::max)(heldStartFloor_,input.startSequence);
@@ -535,11 +839,13 @@ inline void Cycle::StepRecovery(const Input& input,double dt,bool holdEdge) noex
         }
         RefreshOutput();return;
     }
-    if(feedback_.phase==Phase::HeldAtStart){
+    if(IsHeldPhase(feedback_.phase)){
         if(!AtCommand(input.actualMCS)){
             if(feedback_.heldRequalificationSequence==(std::numeric_limits<std::uint64_t>::max)()){Fail(Fault::Numeric);return;}
             ++feedback_.heldRequalificationSequence;
-            recovery_.stage=recovery_.stage==S::Paused?S::PauseSettle:S::JogSettle;
+            if(recovery_.stage==S::Paused)recovery_.stage=S::PauseSettle;
+            else if(IsPhysicalOrbit(request_)&&!recovery_.inspectionCount)recovery_.stage=S::HeldRequalify;
+            else recovery_.stage=S::JogSettle;
             StartSettle(Phase::RecoverySettle,SettleAction::RecoveryContinue,input);return;
         }
         if(!input.hold&&input.startSequence>heldStartFloor_){
@@ -550,6 +856,7 @@ inline void Cycle::StepRecovery(const Input& input,double dt,bool holdEdge) noex
                 feedback_.phase=recovery_.pausedMovePhase;RefreshOutput();return;
             }
             if(recovery_.stage!=S::Held){Fail(Fault::Numeric);return;}
+            if(feedback_.holdRoute==HoldRoute::CapturedPoint){RestoreRecoveryCheckpoint(input);return;}
             if(recovery_.inspectionCount){
                 recovery_.stage=S::JogReturn;recovery_.inspectionIndex=recovery_.inspectionCount;
                 const auto& end=recovery_.inspectionIndex==1U?recovery_.retreatAnchor:recovery_.inspectionPoints[recovery_.inspectionIndex-2U];
@@ -561,9 +868,7 @@ inline void Cycle::StepRecovery(const Input& input,double dt,bool holdEdge) noex
         RefreshOutput();return;
     }
     if(feedback_.phase==Phase::RecoveryMove||feedback_.phase==Phase::InspectionJogReturn){
-        bool finished=false;if(!AdvanceLeg(dt,false,finished)){Fail(Fault::Numeric);return;}
-        if(finished)StartSettle(Phase::RecoverySettle,SettleAction::RecoveryContinue,input);
-        RefreshOutput();return;
+        StepRecoveryMove(input,dt);return;
     }
     Fail(Fault::Numeric);
 }

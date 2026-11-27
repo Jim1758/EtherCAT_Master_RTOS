@@ -2,6 +2,8 @@
 #include "NCMachiningTime.h"
 #include "NC_Types.h"
 #include "GCodeParser.h"
+#include "NCG76TaperPolicy.h"
+#include "NCG76QuadrantPolicy.h"
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -31,7 +33,8 @@ inline bool AllowedAddress(int code,char a,double mode=0.0) noexcept
     if(a=='N'||a=='F'||a=='B'||a==TotalAddress||a==AdditionalAddress||a=='X'||a=='Y'||a=='Z')return true;
     // Auxiliary native position words belong only to a coordinated G01.
     if(code==1&&(a=='C'||a=='U'||a=='V'))return true;
-    return code==76?(a=='L'||a=='P'||a=='R'||a=='K'||(a=='Q'&&PolygonMode(mode))):
+    return code==76?(a=='L'||a=='P'||a=='R'||a=='K'||(a=='J'&&NCG76QuadrantPolicy::Applies(mode))||(a=='Q'&&PolygonMode(mode))||
+        (NCG76TaperPolicy::Applies(mode)&&(a=='I'||a=='A'))):
         (a=='L'||((code==2||code==3)&&(a=='I'||a=='J'||a=='K'||a=='R')));
 }
 inline bool LiteralNumber(const std::string& expression,double& output) noexcept
@@ -102,6 +105,10 @@ inline bool TimedP11Intent(const NCParsedBlock& block) noexcept
 }
 template<class Block> inline bool RequestsImpl(const Block& block) noexcept
 {
+    // Explicit quadrant intent owns complete G76 validation before generic
+    // resolution, tool/frame effects or a legacy AIR fallback. No D/H value
+    // is synthesized, and Decode still requires independent physical scope.
+    if(Contains(block,76)&&block.has('J'))return true;
     if(TimedP11Intent(block))return true;
     const bool words=(block.has(TotalAddress)&&!LegacyOwner(block,TotalAddress))||
         (block.has(AdditionalAddress)&&!LegacyOwner(block,AdditionalAddress));
@@ -152,14 +159,18 @@ inline bool CanonicalMinutes(double value,std::uint64_t& output) noexcept
 }
 // Shape-only owner classification for generic parameter guards/reducers. Full
 // authored Decode and an exact EDM grant remain mandatory before dispatch.
-inline bool ResolvedOwner(const NCBlock& block) noexcept
+inline bool ResolvedOwner(const NCBlock& block,bool physicalInput=false) noexcept
 {
     if(block.isEmpty||block.isBlockSkip||block.isGoto||!block.hasG||block.gCount!=1||
        block.gCodes[0]!=block.gCode||!IsProcessCode(block.gCode)||block.mCount!=0||block.gotoTarget!=-1||
-       (block.gCode==76&&(!block.has('P')||(block.val('P')!=50.0&&
-           !(TimedContourMode(block.val('P'))&&
-             (block.has(TotalAddress)||block.has(AdditionalAddress)||
-              block.has('L')))))))return false;
+       (block.gCode==76&&(!block.has('P')||(block.val('P')!=50.0&&!TimedContourMode(block.val('P'))))))return false;
+    if(block.gCode==76){
+        unsigned taperMode=0U;double taperAngle=0.0;
+        if(!NCG76TaperPolicy::Resolve(block.val('P'),physicalInput,block.has('I'),block.val('I'),
+            block.has('A'),block.val('A'),taperMode,taperAngle))return false;
+        unsigned quadrantMask=NCG76QuadrantPolicy::FullMask;
+        if(!NCG76QuadrantPolicy::Resolve(block.val('P'),physicalInput,block.has('J'),block.val('J'),quadrantMask))return false;
+    }
     if(block.gCode==76&&PolygonMode(block.val('P'))&&(!block.has('Q')||!std::isfinite(block.val('Q'))||
        block.val('Q')<3.0||block.val('Q')>12.0||std::floor(block.val('Q'))!=block.val('Q')))return false;
     if(block.gCode==76&&block.has('L')&&(std::signbit(block.val('L'))||block.val('L')>99.0||std::floor(block.val('L'))!=block.val('L')))return false;
@@ -173,19 +184,23 @@ inline bool ResolvedOwner(const NCBlock& block) noexcept
     return (!block.has(TotalAddress)||CanonicalMinutes(block.val(TotalAddress),ignored))&&
         (!block.has(AdditionalAddress)||CanonicalMinutes(block.val(AdditionalAddress),ignored));
 }
-inline bool Decode(const NCParsedBlock& parsed,const NCBlock& block,Config& output) noexcept
+inline bool Decode(const NCParsedBlock& parsed,const NCBlock& block,Config& output,bool physicalInput=false) noexcept
 {
     if(parsed.error!=NCParseError::NONE||parsed.isEmpty||parsed.isBlockSkip||parsed.dependsOnMacroState||
        parsed.duplicateAddressMask||parsed.controlType!=NCParsedControlType::NONE||parsed.gCount!=1||parsed.mCount!=0||
        parsed.assignment.prefix!=0||!parsed.assignment.indexExpression.empty()||!parsed.assignment.valueExpression.empty()||
        parsed.gotoStatement.conditional||!parsed.gotoStatement.conditionExpression.empty()||!parsed.gotoStatement.targetExpression.empty()||
-       !ResolvedOwner(block)||block.gotoTarget!=-1)return false;
+       !ResolvedOwner(block,physicalInput)||block.gotoTarget!=-1)return false;
     for(std::size_t i=1U;i<NC_MAX_G_CODES_PER_BLOCK;++i)if(block.gCodes[i]!=0)return false;
     for(int value:block.mCode)if(value!=-1)return false;
     double code=0.;if(!LiteralNumber(parsed.gExpressions[0],code)||code!=block.gCode)return false;
     if(block.gCode==76&&TimedContourMode(block.val('P'))&&
         (!ExactIntegerLiteral(parsed.gExpressions[0],76U)||
          !ExactIntegerLiteral(parsed.expression('P'),static_cast<unsigned>(block.val('P')))))return false;
+    if(block.gCode==76&&NCG76TaperPolicy::Applies(block.val('P'))&&block.has('I')&&
+       !ExactIntegerLiteral(parsed.expression('I'),static_cast<unsigned>(block.val('I'))))return false;
+    if(block.gCode==76&&block.has('J')&&
+       !ExactIntegerLiteral(parsed.expression('J'),static_cast<unsigned>(block.val('J'))))return false;
     if(block.gCode==76&&PolygonMode(block.val('P'))&&
        !ExactIntegerLiteral(parsed.expression('Q'),static_cast<unsigned>(block.val('Q'))))return false;
     if(block.gCode==76&&block.has('L')&&!ExactIntegerLiteral(parsed.expression('L'),static_cast<unsigned>(block.val('L'))))return false;
@@ -210,15 +225,15 @@ inline void StripResolved(NCBlock& geometry) noexcept
 {
     for(char a:{TotalAddress,AdditionalAddress}){geometry.hasParam[a-'A']=false;geometry.param[a-'A']=0.0;}
 }
-inline bool StripValidated(const NCParsedBlock& parsed,const NCBlock& block,NCBlock& geometry,Config& output) noexcept
+inline bool StripValidated(const NCParsedBlock& parsed,const NCBlock& block,NCBlock& geometry,Config& output,bool physicalInput=false) noexcept
 {
-    Config candidate{};if(!Decode(parsed,block,candidate))return false;
+    Config candidate{};if(!Decode(parsed,block,candidate,physicalInput))return false;
     geometry=block;StripResolved(geometry);output=candidate;return true;
 }
 inline bool StripParsedValidated(const NCParsedBlock& parsed,const NCBlock& block,
-    NCParsedBlock& geometryParsed,NCBlock& geometry,Config& output) noexcept
+    NCParsedBlock& geometryParsed,NCBlock& geometry,Config& output,bool physicalInput=false) noexcept
 {
-    Config candidate{};if(!Decode(parsed,block,candidate))return false;
+    Config candidate{};if(!Decode(parsed,block,candidate,physicalInput))return false;
     geometryParsed=parsed;geometry=block;StripResolved(geometry);
     for(char a:{TotalAddress,AdditionalAddress}){geometryParsed.hasParam[a-'A']=false;geometryParsed.paramExpressions[a-'A'].clear();}
     output=candidate;return true;

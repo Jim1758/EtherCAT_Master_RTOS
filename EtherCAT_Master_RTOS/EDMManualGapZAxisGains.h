@@ -11,13 +11,21 @@ enum class Bank : std::uint8_t {None,Discharge,Flush};
 inline Bank Resolve(const NCG76SphereCycle::Feedback& f) noexcept {
  using Phase=NCG76SphereCycle::Phase;
  if(f.fault!=NCG76SphereCycle::Fault::None||f.holdActive||f.held||f.inspectionJogActive)return Bank::None;
+ // The auxiliary return stroke is real GAP work, including its first
+ // accepted-send fence. Do not leave a previous pump PID bank selected.
+ if(f.phase==Phase::ReturnGapMachining||
+    (f.flushActive&&f.phase==f.nominalPhase&&f.gapApplied&&
+     ((f.phase>=Phase::InitialDepth&&f.phase<=Phase::AdvanceCenter)||
+      f.phase==Phase::ContourNominal||f.phase==Phase::ContourFinish)))return Bank::Discharge;
  if(f.flushActive){switch(f.phase){
   case Phase::FlushBrake:case Phase::FlushSettle:case Phase::FlushLift:case Phase::FlushReturn:
   case Phase::FlushToCenter:case Phase::FlushFromCenter:case Phase::FlushPathRetreat:case Phase::FlushPathReturn:
    return Bank::Flush;
   default:return Bank::None;
  }}
- switch(f.phase){case Phase::InitialDepth:case Phase::Settle:case Phase::GapHistorySettle:case Phase::GapHistory:
+ switch(f.phase){case Phase::InitialDepth:case Phase::InitialRetreat:case Phase::CircleEntry:case Phase::Orbit:
+  case Phase::ReturnCenter:case Phase::AdvanceCenter:case Phase::ContourNominal:case Phase::ContourFinish:
+  case Phase::Settle:case Phase::GapHistorySettle:case Phase::GapHistory:
   return Bank::Discharge;
  default:return Bank::None;}
 }

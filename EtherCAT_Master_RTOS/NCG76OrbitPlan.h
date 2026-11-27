@@ -86,6 +86,12 @@ struct PlanInput
     double shapeAngleDeg = 0.0; // K: local orbit orientation; center path is unchanged.
     unsigned polygonSides = 0U; // Literal Q for polygon modes (P06/07/16/17/26/27); otherwise zero.
     bool targetAxis = false; // Internal sealed-lane opt-in; no additional NC word.
+    // These slots are idle in timed native contours. Descriptor::taperMode
+    // gives them angle-taper semantics without changing the fixed bank ABI.
+    double& TaperLeadFraction() noexcept {return heightMm;}
+    double TaperLeadFraction() const noexcept {return heightMm;}
+    double& TaperAngleDeg() noexcept {return centerReturnFeedMmMin;}
+    double TaperAngleDeg() const noexcept {return centerReturnFeedMmMin;}
 };
 
 enum class Phase : std::uint8_t
@@ -280,11 +286,12 @@ inline bool Append(ProgramPlan& p, const Endpoint& point, bool flush) noexcept
     return true;
 }
 inline bool ValidInput(const PlanInput& in, Point3& delta, double& coordinateScale,
-    bool allowTargetAxisRetained = false) noexcept
+    bool allowTargetAxisRetained = false, double maximumFeedMmMin = MaximumFeedMmMin,
+    bool enforceLegacyCenterTravelLimit = true) noexcept
 {
     if (!FinitePoint(in.start) || !FinitePoint(in.end) ||
         !Finite(in.radiusMm) || !(in.radiusMm > 0.0) || in.radiusMm > MaximumRadiusMm ||
-        !Finite(in.feedMmMin) || !(in.feedMmMin > 0.0) || in.feedMmMin > MaximumFeedMmMin ||
+        !Finite(maximumFeedMmMin) || !Finite(in.feedMmMin) || !(in.feedMmMin > 0.0) || in.feedMmMin > maximumFeedMmMin ||
         !Finite(in.heightMm) || !Finite(in.centerReturnFeedMmMin) || !ValidShapeAngle(in.shapeAngleDeg) ||
         in.centerReturnFeedMmMin < 0.0 || in.centerReturnFeedMmMin > MaximumFeedMmMin ||
         (in.flushMode != 0U && in.flushMode != 2U && in.flushMode != 3U && in.flushMode != 4U))
@@ -313,7 +320,7 @@ inline bool ValidInput(const PlanInput& in, Point3& delta, double& coordinateSca
         if (!Finite(low) || !Finite(high) || !Finite(high-low)) return false;
         coordinateScale = (std::max)(coordinateScale,(std::max)(std::fabs(low),std::fabs(high)));
     }
-    return Finite(travel) && travel <= MaximumCenterTravelMm &&
+    return Finite(travel) && (!enforceLegacyCenterTravelLimit || travel <= MaximumCenterTravelMm) &&
         (!in.targetAxis || travel > 0.0);
 }
 } // namespace Detail

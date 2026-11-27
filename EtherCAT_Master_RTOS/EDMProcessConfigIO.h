@@ -161,6 +161,9 @@ namespace EDMProcessConfigIO
             AddUnsigned(rules, "ShortCircuit.ExitMs", profile.servo.shortExitMs);
             AddReal(rules, "ShortCircuit.HysteresisV", profile.servo.shortHysteresisV);
             AddReal(rules, "ShortCircuit.RetreatMmPerMin", profile.servo.shortRetreatMmPerMin);
+            AddUnsigned(rules, "ShortCircuit.RetreatBoundaryTimeoutMs", profile.shortRetreatBoundaryTimeoutMs, 0U, 600000U);
+            AddUnsigned(rules, "Communication.MaxMissedPdoCycles", profile.maxMissedPdoCycles,
+                0U, EDM20::MaximumMissedPdoCycles);
             AddReal(rules, "Flush.FinalApproachMmPerMin", profile.flush.finalApproachMmPerMin, 0.0, true);
             AddReal(rules, "Flush.CenterRetractMmPerMin", profile.flush.centerRetractMmPerMin, 0.0, true);
             AddReal(rules, "Flush.MainRetractMmPerMin", profile.flush.mainRetractMmPerMin, 0.0, true);
@@ -376,7 +379,9 @@ namespace EDMProcessConfigIO
                 else if (document == Detail::DocumentKind::Process &&
                     (rules[index].name.compare(0U,20U,"MachiningAxisLimits.")==0 ||
                      rules[index].name.compare(0U,16U,"FlushAxisLimits.")==0 ||
-                     rules[index].name.compare(0U,12U,"E5WorkTimer.")==0))
+                     rules[index].name.compare(0U,12U,"E5WorkTimer.")==0 ||
+                     rules[index].name == "Communication.MaxMissedPdoCycles" ||
+                     rules[index].name == "ShortCircuit.RetreatBoundaryTimeoutMs"))
                     continue;
                 else if (document == Detail::DocumentKind::Process &&
                     (rules[index].name == "Flush.AccelerationTimeSeconds" ||

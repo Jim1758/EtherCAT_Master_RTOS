@@ -1,12 +1,16 @@
 #pragma once
 
 #include "NCG76SphereSource.h"
+#include "NCG76OrbitPlan.h"
 #include "NCMachiningTimePolicy.h"
 #include "NCOrbitCompletionPolicy.h"
 
 // EDM358: source/provenance for P01-P07 D/H/L and the released contours. No omitted
 // timer word, numeric default, or shape-only result grants this common parent.
 // R remains program radius and K remains the legacy contour angle in degrees.
+// Physical P11..P17 use block-local I0 (legacy) or I1 (specified taper),
+// defaulting to I1 A45. A is measured from the local orbit plane.
+// J is a block-local quadrant digit set; omitted/J0 means the full contour.
 // Native radius/travel/frame limits belong to the separate geometry builder.
 namespace NCG76TimedP11Source
 {
@@ -24,33 +28,33 @@ struct Words
     NCG76Sphere::Point3 authoredXYZ{};
     unsigned targetMask=0U,polygonSides=0U,inspectionRounds=0U;
     double radiusProgramMm=0.0,contourAngleDeg=0.0,feedMmMin=0.0;
-    unsigned requestedB=0U;
+    unsigned requestedB=0U,quadrantMask=NCG76QuadrantPolicy::FullMask;
+    // Canonical legacy options are 0/0; specified options carry the angle.
+    unsigned taperMode=0U;
+    double taperAngleDeg=0.0;
     bool explicitB=false,inheritedB=false;
     NCG76SphereSource::ModalB inheritedBSource{};
     bool valid=false;
 };
-// Dispatch must still prove the complete authored source and current frame.
-// An authored D, H or L selects this parent. Absence retains legacy execution;
-// the complete literal, E-condition and runtime checks still follow.
-inline bool IsOptIn(const NCBlock& block) noexcept
+// All supported contour modes use the same inspection-capable parent. The
+// source decoder checks the literal words and physical-only options separately.
+inline bool IsOptIn(const NCBlock& block,bool /*physicalInput*/=false) noexcept
 {
-    return block.hasG&&block.gCode==76&&block.has('P')&&SupportedMode(block.val('P'))&&
-        (block.has(NCMachiningTimePolicy::TotalAddress)||block.has(NCMachiningTimePolicy::AdditionalAddress)||
-         block.has('L'));
+    return block.hasG&&block.gCode==76&&block.has('P')&&SupportedMode(block.val('P'));
 }
 inline Status Decode(const NCParsedBlock& parsed,const NCBlock& resolved,
-    const NCG76SphereSource::ModalB& inherited,Words& output) noexcept
+    const NCG76SphereSource::ModalB& inherited,Words& output,bool physicalInput=false) noexcept
 {
     // Freeze aliases before clearing caller storage, including its authored
     // block or modal proof. Failures leave an empty, invalid source receipt.
     const NCBlock frozen=resolved;
     const NCG76SphereSource::ModalB modal=inherited;
     output=Words{};
-    if(!IsOptIn(frozen))return Status::UnsupportedBlock;
+    if(!IsOptIn(frozen,physicalInput))return Status::UnsupportedBlock;
     std::uint32_t inspectionRounds=0U;
-    if(!NCOrbitCompletionPolicy::Decode(parsed,frozen,inspectionRounds))return Status::InvalidSource;
+    if(!NCOrbitCompletionPolicy::Decode(parsed,frozen,inspectionRounds,physicalInput))return Status::InvalidSource;
     NCMachiningTime::Config timing{};
-    if(!NCMachiningTimePolicy::Decode(parsed,frozen,timing))return Status::InvalidSource;
+    if(!NCMachiningTimePolicy::Decode(parsed,frozen,timing,physicalInput))return Status::InvalidSource;
     NCBlock literal{};
     if(!NCPreparedBlockQueueShadow::TryBuildLiteralBlock(parsed,literal))return Status::NonLiteral;
     if(literal.hasG!=frozen.hasG||literal.gCode!=frozen.gCode||literal.gCount!=frozen.gCount||
@@ -63,17 +67,22 @@ inline Status Decode(const NCParsedBlock& parsed,const NCBlock& resolved,
     for(int i=0;i<NC_MAX_M_CODES_PER_BLOCK;++i)if(literal.mCode[i]!=frozen.mCode[i])return Status::InvalidSource;
     if(!NCMachiningTimePolicy::ExactIntegerLiteral(parsed.gExpressions[0],76U)||
        !NCMachiningTimePolicy::ExactIntegerLiteral(parsed.expression('P'),static_cast<unsigned>(frozen.val('P'))))return Status::NonLiteral;
-    if(!frozen.has('R')||!frozen.has('F')||
-       !(frozen.has('X')||frozen.has('Y')||frozen.has('Z')))return Status::UnsupportedBlock;
-    if(!(frozen.val('R')>0.0)||!(frozen.val('F')>0.0)||frozen.val('F')>30.0||
+    if(!frozen.has('R')||!(frozen.has('X')||frozen.has('Y')||frozen.has('Z')))return Status::UnsupportedBlock;
+    const double maximumFeedMmMin=physicalInput?NCG76Sphere::MaximumNativeFeedMmMin:NCG76::MaximumFeedMmMin;
+    if(!(frozen.val('R')>0.0)||(frozen.has('F')&&(!std::isfinite(frozen.val('F'))||
+       frozen.val('F')<=0.0||frozen.val('F')>maximumFeedMmMin))||
        (frozen.has('K')&&(frozen.val('K')< -180.0||frozen.val('K')>180.0)))return Status::InvalidScalar;
     const bool explicitB=frozen.has('B');
-    if(explicitB&&((frozen.val('B')!=0.0&&frozen.val('B')!=2.0)||
+    if(explicitB&&(!NCG76Mode::ContourRetreatAllowed(frozen.val('B'),physicalInput)||
        !NCMachiningTimePolicy::ExactIntegerLiteral(parsed.expression('B'),static_cast<unsigned>(frozen.val('B')))))
         return Status::InvalidProcessOption;
     if(!explicitB&&!NCG76SphereSource::ValidModalB(modal))return Status::UnresolvedModalB;
-    if(!explicitB&&modal.value!=0U&&modal.value!=2U)return Status::InvalidProcessOption;
+    if(!explicitB&&!NCG76Mode::ContourRetreatAllowed(modal.value,physicalInput))return Status::InvalidProcessOption;
     Words candidate{};
+    if(!NCG76TaperPolicy::Resolve(frozen.val('P'),physicalInput,frozen.has('I'),frozen.val('I'),
+        frozen.has('A'),frozen.val('A'),candidate.taperMode,candidate.taperAngleDeg))return Status::InvalidProcessOption;
+    if(!NCG76QuadrantPolicy::Resolve(frozen.val('P'),physicalInput,frozen.has('J'),frozen.val('J'),
+        candidate.quadrantMask))return Status::InvalidProcessOption;
     candidate.authored=frozen;candidate.inspectionRounds=inspectionRounds;
     for(unsigned axis=0U;axis<3U;++axis){
         const char address=static_cast<char>('X'+axis);
@@ -89,14 +98,14 @@ inline Status Decode(const NCParsedBlock& parsed,const NCBlock& resolved,
     candidate.valid=true;output=candidate;return Status::Ok;
 }
 inline Status Decode(const NCParsedBlock& parsed,const NCG76SphereSource::ModalB& inherited,
-    Words& output) noexcept
+    Words& output,bool physicalInput=false) noexcept
 {
     NCBlock literal{};
     if(!NCPreparedBlockQueueShadow::TryBuildLiteralBlock(parsed,literal)){
         output=Words{};return Status::NonLiteral;
     }
-    return Decode(parsed,literal,inherited,output);
+    return Decode(parsed,literal,inherited,output,physicalInput);
 }
-inline Status Decode(const NCParsedBlock& parsed,Words& output) noexcept
-{return Decode(parsed,NCG76SphereSource::ModalB{},output);}
+inline Status Decode(const NCParsedBlock& parsed,Words& output,bool physicalInput=false) noexcept
+{return Decode(parsed,NCG76SphereSource::ModalB{},output,physicalInput);}
 }

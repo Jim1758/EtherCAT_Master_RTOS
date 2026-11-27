@@ -1,6 +1,7 @@
 #pragma once
 #include "NCMachiningTime.h"
 #include "NCG76OrbitCompletion.h"
+#include "NCOrbitCompletionPolicy.h"
 #include "NCG76OscillationMode.h"
 #include <array>
 #include <cstdint>
@@ -14,9 +15,11 @@ namespace NCG76DHBatchDiagnostic
 constexpr unsigned Capacity=16U;
 inline bool SupportedMode(unsigned modeP) noexcept
 {return NCG76Mode::IsFixedRadius(modeP)||NCG76Mode::IsTaper(modeP)||NCG76Mode::IsHoleExpansion(modeP)||modeP==50U;}
-inline bool SupportedRetreatMode(unsigned modeP,unsigned retreatMode) noexcept
-{return SupportedMode(modeP)&&(retreatMode==0U||retreatMode==2U||
-    (modeP==50U&&(retreatMode==3U||retreatMode==4U)));}
+inline bool SupportedRetreatMode(unsigned modeP,unsigned retreatMode,bool physicalInput=false) noexcept
+{
+    if(modeP==50U)return retreatMode==0U||retreatMode==2U||retreatMode==3U||retreatMode==4U;
+    return SupportedMode(modeP)&&NCG76Mode::ContourRetreatAllowed(retreatMode,physicalInput);
+}
 enum class Result : std::uint8_t { Complete=1U,TimeLimit=2U,TimedComplete=3U,RetryExhausted=4U };
 struct Scope
 {
@@ -34,7 +37,7 @@ struct Row
     std::uint64_t totalLimitUs=0ULL,additionalUs=0ULL,totalElapsedUs=0ULL,additionalElapsedUs=0ULL,flushes=0ULL;
     int pc=-1,line=0,sequenceN=-1;
     unsigned modeP=0U,polygonSides=0U,retreatMode=0U;
-    bool hasD=false,hasH=false,hasL=false,inheritedB=false,endpointCommitted=false;
+    bool hasD=false,hasH=false,hasL=false,inheritedB=false,endpointCommitted=false,physicalInput=false;
     std::uint64_t orbitAttemptCount=0ULL;
     std::uint32_t orbitRequiredPasses=0U,orbitQualifiedPasses=0U;
     std::uint32_t orbitPercentScaled=0U,orbitTargetPercentScaled=0U,orbitCompletionState=0U;
@@ -51,7 +54,7 @@ inline bool Same(const Row& a,const Row& b) noexcept
         a.additionalElapsedUs==b.additionalElapsedUs&&a.flushes==b.flushes&&a.pc==b.pc&&
         a.line==b.line&&a.sequenceN==b.sequenceN&&a.modeP==b.modeP&&a.polygonSides==b.polygonSides&&
         a.retreatMode==b.retreatMode&&a.hasD==b.hasD&&a.hasH==b.hasH&&a.inheritedB==b.inheritedB&&
-        a.endpointCommitted==b.endpointCommitted&&a.result==b.result&&a.hasL==b.hasL&&
+        a.endpointCommitted==b.endpointCommitted&&a.physicalInput==b.physicalInput&&a.result==b.result&&a.hasL==b.hasL&&
         a.orbitAttemptCount==b.orbitAttemptCount&&a.orbitRequiredPasses==b.orbitRequiredPasses&&
         a.orbitQualifiedPasses==b.orbitQualifiedPasses&&a.orbitPercentScaled==b.orbitPercentScaled&&
         a.orbitTargetPercentScaled==b.orbitTargetPercentScaled&&a.orbitCompletionState==b.orbitCompletionState&&
@@ -62,7 +65,7 @@ inline bool Same(const Row& a,const Row& b) noexcept
 inline bool ValidOrbit(const Row& r) noexcept
 {
     if(!NCG76OrbitCompletion::ValidConfig(r.orbitRequiredPasses,r.orbitTargetPercentScaled)||
-       (!r.hasL&&r.orbitRequiredPasses)||r.orbitQualifiedPasses>r.orbitRequiredPasses||
+       (!r.hasL&&r.orbitRequiredPasses!=NCOrbitCompletionPolicy::DefaultPasses)||r.orbitQualifiedPasses>r.orbitRequiredPasses||
        r.orbitAttemptCount<r.orbitQualifiedPasses||r.orbitPercentScaled>NCG76OrbitCompletion::FullPercent||
        r.orbitRetryLimit>99U||(!r.orbitRequiredPasses&&r.orbitRetryLimit)||
        !NCG76OrbitCompletion::ValidAttemptEvidence(r.orbitEvaluation,r.orbitAttemptCount,
@@ -90,7 +93,7 @@ inline bool ValidOrbit(const Row& r) noexcept
 inline bool Valid(const Row& r) noexcept
 {
     if(!r.session||!r.dispatch||r.pc<0||r.line<=0||r.sequenceN< -1||!SupportedMode(r.modeP)||
-       !SupportedRetreatMode(r.modeP,r.retreatMode)||(!r.hasD&&!r.hasH&&!r.hasL)||!ValidOrbit(r)||
+       !SupportedRetreatMode(r.modeP,r.retreatMode,r.physicalInput)||!ValidOrbit(r)||
        (!r.hasD&&r.totalLimitUs)||(!r.hasH&&r.additionalUs)||
        !NCMachiningTime::ValidConfig({r.totalLimitUs,r.additionalUs})||
        r.totalElapsedUs>r.totalLimitUs||r.additionalElapsedUs>r.additionalUs||

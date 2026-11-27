@@ -1,5 +1,5 @@
 #pragma once
-#include "NCG76OrbitCompletion.h"
+#include "NCG76PhysicalOrbitCoverage.h"
 #include "NCG76SphereRuntimeGeometry.h"
 #include "NCG76SphereRetreat.h"
 #include "NCG76SphereDeepFlush.h"
@@ -57,13 +57,19 @@ enum class Phase : std::uint8_t
     ContourFinish,
     // EDM359: D ends normally after the admitted history/flush return and
     // current-center return. Existing published phase values stay unchanged.
-    TimedHistoryReturn, TimedReturnCenter
+    TimedHistoryReturn, TimedReturnCenter,
+    // Actual GAP work on a bounded return leg, before its canonical path join.
+    ReturnGapMachining,
+    HeldAtCapturedPoint
 };
+inline bool IsHeldPhase(Phase phase) noexcept
+{ return phase==Phase::HeldAtStart || phase==Phase::HeldAtCapturedPoint; }
+enum class HoldRoute : std::uint8_t { Unselected, CapturedPoint, TaperCenterline, RetainedProcessPath };
 enum class Fault : std::uint8_t
 {
     None, InvalidRequest, SourceLost, PdoLost, PowerNotInhibited, Clock,
     PhysicalSequence, IntentSequence, Numeric, TravelLimit, SettleTimeout,
-    CycleTimeout, RepeatedHold, Cancelled, TimeLimit
+    CycleTimeout, RepeatedHold, Cancelled, TimeLimit, ShortRetreatBoundaryTimeout
 };
 enum class FinishPhase : std::uint8_t { Disabled, Machining, ForcedFlush, Recheck, Passed, Fault, StoppedByTime };
 enum class FlushOrigin : std::uint8_t { None, Periodic, Finish };
@@ -82,6 +88,8 @@ struct Request
     double rotaryToleranceDeg = 0.005;
     unsigned settleSamples = 3U;
     double minimumSettleSeconds = 0.05, settleTimeoutSeconds = 5.0, maximumCycleSeconds = 86400.0;
+    // Physical cycles use the upper value to bound interpolation and dwell
+    // credit. PDO continuity and source freshness qualify the data separately.
     std::uint64_t minimumTickUs = 50ULL, maximumTickUs = 1000ULL;
     // EDM308: line/arc machining uses the frozen condition and pump speed
     // envelope. An authored F is optional and caps nominal GAP motion only;
@@ -93,9 +101,13 @@ struct Request
     // EDM366: E29 retries after the first rejected complete sweep;0 is unlimited.
     std::uint8_t orbitRetryLimit=0U;
     std::uint32_t orbitThresholdScaled=0U;
+    // Optional authored F for nominal line, arc and physical G76 machining.
     double nominalFeedCapMmMin = 0.0;
     // Exact microseconds from nonmodal D/H minute literals; zero disables.
     std::uint64_t totalLimitUs=0ULL,additionalUs=0ULL;
+    // Physical G76 uses the captured E6 field maximum in millionths of a mm.
+    // -1 selects the legacy path limit when no catalog limit is attached.
+    std::int64_t recipeFlushHeightLimitScaled=-1LL;
 };
 
 struct Input
@@ -106,10 +118,22 @@ struct Input
     bool sourceValid = false, pdoValid = false, powerInhibited = false;
     bool hold = false, cancel = false;
     bool physicalSettled = false, zeroFinalSend = false;
+    // The RT adapter has a confirmed PDO return and prior scoped wire zero.
+    bool heldClockRequalificationAllowed = false;
     std::uint64_t zeroSendTick = 0ULL;
     std::uint64_t flushRequestSequence = 0ULL;
     double signedGapSpeedMmMin = 0.0;
+    // Current qualified physical G76 clearance feed. Zero is unavailable.
+    double orbitPositioningFeedMmMin = 0.0;
     bool gapValid = false;
+    // Qualified machining short from the exact GAP observation whose demand
+    // this callback consumes. A negative N-curve demand alone is insufficient.
+    bool qualifiedShort = false;
+    // EDM386: one coherent, already-qualified physical GAP observation for
+    // the B0 straight-Z return owner. Capture is an absolute voltage.
+    bool gapReturnMonitoring = false;
+    double gapVoltageV = 0.0, gapReferenceV = 0.0, gapReturnCaptureV = 0.0;
+    std::uint64_t acceptedSendTick = 0ULL;
 };
 
 struct Output
@@ -145,6 +169,8 @@ struct Feedback
 {
     Phase phase = Phase::Idle, nominalPhase = Phase::InitialDepth;
     Fault fault = Fault::None;
+    std::uint8_t nominalPieceIndex = 255U; // Restricted P50 Orbit piece; consumes existing alignment padding.
+    HoldRoute holdRoute = HoldRoute::Unselected;
     std::uint64_t session = 0ULL, tick = 0ULL, holdSequence = 0ULL, resumeSequence = 0ULL;
     unsigned layerIndex = 0U, completedLayers = 0U;
     double nominalProgressMm = 0.0, nominalLengthMm = 0.0;
@@ -202,6 +228,24 @@ struct Feedback
 };
 static_assert(sizeof(Feedback) <= 512U, "P50 pure-cycle feedback remains bounded");
 
+inline bool HasParkedContourHistory(const Feedback& feedback) noexcept
+{
+    return feedback.gapHistoryActive&&!feedback.previousParentHistoryActive&&
+        feedback.nominalPhase==Phase::ContourNominal&&feedback.layerIndex>0U&&
+        feedback.nominalProgressMm==0.0&&feedback.historyBoundarySequence>feedback.historyReturnSequence;
+}
+inline bool SuspendsForGapHistory(const Feedback& feedback) noexcept
+{
+    return feedback.gapHistoryActive&&feedback.phase!=Phase::ReturnGapMachining;
+}
+
+inline bool HasCapturedHoldRoute(const Feedback& f,bool physicalOrbit) noexcept
+{
+    if(f.holdRoute==HoldRoute::CapturedPoint)return true;
+    return f.holdRecoveryPaused&&(f.holdRoute==HoldRoute::TaperCenterline||
+        (physicalOrbit&&f.holdRoute==HoldRoute::RetainedProcessPath));
+}
+
 // Separate from Request: the existing motion publication remains below its
 // unchanged 4096-byte bound. Height is physical native mm, not authored scale.
 struct FlushConfig
@@ -233,6 +277,8 @@ struct FlushConfig
 // RT-proved completed primitive during admission; its old NC row stays closed.
 struct GapConfig {
     bool enabled = false, crossLegRetreatEnabled = false;
+    // Frozen per parent. Zero disables only the exhausted-retreat watchdog.
+    std::uint64_t shortRetreatBoundaryTimeoutUs = 3000000ULL;
     // EDM307: RT-proved continuity across completed line/arc parents only.
     // The current parent's count remains local; this offset selects deep
     // flush ordinals without resetting at every short G01/G02/G03 block.
@@ -250,9 +296,14 @@ inline bool ValidateLiveFlushConfig(const Request& request,const FlushConfig& co
 inline bool ValidateLiveFlushValues(const Request& request,const FlushConfig& config,
     std::uint32_t finishRequiredCount) noexcept;
 
+inline unsigned EffectiveFlushRouteMode(const Request& request) noexcept
+{return NCG76SphereRetreat::RouteMode(request.geometry,request.retreatMode);}
+
 class Cycle
 {
 public:
+    unsigned EffectiveFlushRouteMode() const noexcept
+    {return NCG76SphereCycle::EffectiveFlushRouteMode(request_);}
     bool Begin(const Request& request,const Input& input,const FlushConfig* flush = nullptr,
         const GapConfig* gap = nullptr) noexcept;
     Output Step(const Input& input) noexcept;
@@ -271,7 +322,13 @@ public:
     std::uint8_t LiveOrbitRetryLimit() const noexcept {return liveOrbitCriteria_?liveOrbitRetry_:request_.orbitRetryLimit;}
     std::uint64_t ArchivedOrbitAttempts() const noexcept {return archivedOrbitAttempts_;}
     std::uint64_t ArchivedOrbitFailures() const noexcept {return archivedOrbitFailures_;}
+    const NCG76OrbitCompletion::SweepDiagnostic& LastOrbitSweepDiagnostic() const noexcept
+    {return lastOrbitSweepDiagnostic_;}
     const Feedback& Current() const noexcept { return feedback_; }
+    bool ShortRetreatBoundaryWaiting() const noexcept { return shortRetreatBoundary_.waiting; }
+    std::uint64_t ShortRetreatBoundaryElapsedUs() const noexcept { return shortRetreatBoundary_.elapsedUs; }
+    std::uint64_t ShortRetreatBoundaryStartUs() const noexcept { return shortRetreatBoundary_.startUs; }
+    std::uint64_t ShortRetreatBoundaryTimeoutUs() const noexcept { return gap_.shortRetreatBoundaryTimeoutUs; }
     // EDM339: the forward cursor is saved during historical GAP motion; the
     // live leg may instead be an earlier pure depth or circle-entry segment.
     Phase ResolveGapFeedPhase() const noexcept
@@ -279,7 +336,7 @@ public:
         const Phase phase=feedback_.gapHistoryActive?previousPhase_:feedback_.nominalPhase;
         const unsigned index=feedback_.gapHistoryActive?previousLayer_:feedback_.layerIndex;
         if(phase==Phase::ContourNominal){
-            if(NCG76OrbitContour::IsExpansionContour(request_.geometry)&&index==0U)return Phase::InitialDepth;
+            if(NCG76OrbitContour::IsCenterApproachLeg(request_.geometry,index))return Phase::InitialDepth;
             return index+1U<NCG76OrbitContour::NominalLegCountFor(request_.geometry)?
                 Phase::Orbit:Phase::ReturnCenter;
         }
@@ -291,6 +348,22 @@ public:
     bool ZeroDemand() const noexcept { return output_.zeroDemand; }
     // The admitted leg owns its mode through braking and zero-speed settle.
     bool UsingFlushAxisLimits() const noexcept { return leg_.flushAxisLimits; }
+    bool ReturnGapControlActive() const noexcept
+    { return feedback_.flushActive && !feedback_.holdActive &&
+        ((returnGapLatched_ && DetailReturnGapPhase()) ||
+         (returnGapAwaitingSend_ && (feedback_.phase==savedPhase_||feedback_.phase==Phase::ReturnGapMachining))); }
+    bool ReturnGapMachiningActive() const noexcept { return returnGapWork_.active; }
+    double ReturnGapMachiningTopZ() const noexcept { return returnGapWork_.active?returnGapWork_.pathLeg.start[2]:0.0; }
+    double ReturnGapMachiningLengthMm() const noexcept { return returnGapWork_.active?returnGapWork_.pathLeg.length:0.0; }
+    std::uint8_t ReturnGapMachiningReturnPhase() const noexcept
+    { return static_cast<std::uint8_t>(returnGapWork_.active?returnGapWork_.returnPhase:Phase::Idle); }
+    double ReturnGapMachiningStartStationMm() const noexcept
+    { return returnGapWork_.active&&returnGapWork_.returnPhase==Phase::FlushPathReturn?flushPathLegStart_:0.0; }
+    double ReturnGapMachiningEndStationMm() const noexcept
+    { return returnGapWork_.active&&returnGapWork_.returnPhase==Phase::FlushPathReturn?flushPathLegEnd_:0.0; }
+    bool ReturnGapHandoffPending() const noexcept { return returnGapAwaitingSend_; }
+    std::uint32_t ReturnGapCaptureCount() const noexcept { return returnGapCaptureCount_; }
+    std::uint32_t ReturnGapHandoffCount() const noexcept { return returnGapHandoffCount_; }
     bool ConfigureFinishVerification(std::uint32_t requiredCount) noexcept;
     // completedOldestFirst is immutable RT-owned storage. It must outlive
     // this admitted parent, including its HOLD, inspection and return route.
@@ -326,7 +399,8 @@ private:
     enum class SettleAction : std::uint8_t
     { BeginNominal, NextNominal, HoldCenter, HoldStart, Held, ResumeCenter, ResumeAnchor, RestoreNominal, Complete, Fault,
       CaptureFlush, FlushReturn, RestoreAfterFlush, EnterGapHistory, RestoreGapHistory, NextFlushLeg, RestorePrimitivePause,
-      RecoveryContinue, FinishCheck, TimeCheck, TimeLimitFault, TimedStop, TimedHistoryRestored, TimedComplete };
+      RecoveryContinue, FinishCheck, TimeCheck, TimeLimitFault, TimedStop, TimedHistoryRestored, TimedComplete,
+      ReturnGapContinue, ReturnGapPrevious };
     struct ProfilePart
     {
         double length=0.0, initialSpeed=0.0, finalSpeed=0.0, peak=0.0;
@@ -348,6 +422,9 @@ private:
         bool circle = false;
         bool flushAxisLimits = false;
         unsigned circleLayer = 0U;
+        // Restricted P50 rings retain one exact stop-delimited boundary piece.
+        // This value travels with saved/history/recovery legs across all pauses.
+        unsigned boundaryPiece = NCG76SphereRetreat::NoPiece;
         double circleStartAngle = 0.0, circleEndAngle = NCG76SphereRuntimeGeometry::TwoPi;
         ProfilePart approachPrefix{}, approachTail{};
         double approachStart = 0.0, approachSpeed = 0.0;
@@ -371,12 +448,35 @@ private:
     double FlushDeceleration(double targetSpeed,bool circle=false,const Native6* direction=nullptr) const noexcept;
     double FlushRampTime(bool acceleration,bool circle,const Native6& direction) const noexcept;
     bool StartNominal(Phase phase) noexcept;
+    bool StartBoundaryPiece(Phase phase,unsigned pieceIndex) noexcept;
+    bool MachiningWorkPhase(Phase phase) const noexcept;
     bool EvaluateLeg() noexcept;
     bool AdvanceLeg(double dt,bool brake,bool& finished) noexcept;
-    bool AdvanceGap(double dt,double signedTarget,bool& finished) noexcept;
+    bool AdvanceGap(double dt,double signedTarget,bool& finished,bool flushReturn=false,bool gapControlled=true) noexcept;
+    void ClearShortRetreatBoundary() noexcept;
+    bool ObserveShortRetreatBoundary(const Input& input,std::uint64_t deltaUs) noexcept;
+    bool ReturnGapEligible() const noexcept;
+    bool AdvanceReturnGap(const Input& input,double dt,bool& finished) noexcept;
+    bool TryReturnGapHandoff(const Input& input) noexcept;
+    bool TryReturnGapNominalJoin(const Input& input) noexcept;
+    bool AcknowledgeReturnGapHandoff(const Input& input) noexcept;
+    bool DetailReturnGapPhase() const noexcept;
+    bool ProjectReturnLeg(const Leg& target,double& position,double& speed,double& acceleration) const noexcept;
+    bool ReturnHandoffReady(const Leg& target,double position,double speed,double acceleration,const Input& input) const noexcept;
+    bool BeginReturnGapMachining(const Input& input) noexcept;
+    enum class CenterWashStage : std::uint8_t { None, ToCenter, Lift, ReturnAxis, ReturnToWork, ToRadialTop };
+    bool CenterReturnWashEnabled() const noexcept;
+    bool CenterReturnWashRouteValid() const noexcept;
+    bool StartCenterWashLeg(CenterWashStage stage) noexcept;
+    bool ContinueCenterWash() noexcept;
+    bool StartReturnGapWashLeg(bool returning) noexcept;
+    void CaptureReturnGapWash(const Input& input) noexcept;
+    void ContinueReturnGapMachining(const Input& input) noexcept;
+    bool CanReturnGapPrevious() const noexcept;
+    void ContinueReturnGapPrevious(const Input& input) noexcept;
     bool StartBrake(Phase phase) noexcept;
     void StartSettle(Phase phase,SettleAction action,const Input& input) noexcept;
-    bool Settled(const Input& input,double dt) noexcept;
+    bool Settled(const Input& input,double dt,double elapsedDt) noexcept;
     void ContinueAfterSettle(const Input& input) noexcept;
     void NextNominal(const Input& input) noexcept;
     void RefreshMachiningTimeFeedback() noexcept;
@@ -391,9 +491,11 @@ private:
     bool ApplyPendingLiveOrbitCriteria() noexcept;
     void RefreshOrbitCompletionFeedback() noexcept;
     void ObserveOrbitCompletion(const Input&,bool holdEdge) noexcept;
-    bool BeginOrbitInspectionSweep(const Input&) noexcept;
+    bool BeginOrbitInspectionSweep(const Input&,bool atPerimeter=false) noexcept;
+    bool StartJoinedBottomLap(const Input&) noexcept;
     void FinishOrbitInspectionCircle() noexcept;
-    void CompleteOrbitInspectionSweep(const Input&) noexcept;
+    void CompleteOrbitInspectionSweep(const Input&,bool atPerimeter=false) noexcept;
+    void CaptureOrbitSweepDiagnostic(const Input&,bool atPerimeter,bool accepted) noexcept;
     void CheckFinishEndpoint(const Input& input) noexcept;
     void BeginFinishFlush(const Input& input) noexcept;
     bool ObserveFinishProgress(double previousPosition) noexcept;
@@ -404,6 +506,7 @@ private:
     void BeginFlush(const Input& input) noexcept;
     void CaptureFlush(const Input& input) noexcept;
     bool FlushDistanceAvailable() const noexcept;
+    bool HistoryCenterFlushAvailable(const Leg& historyLeg) const noexcept;
     double NextFlushHeight(bool& deep,std::uint64_t& ordinal) const noexcept;
     bool StartFlushPathLeg(bool reverse) noexcept;
     void NextFlushLeg(const Input& input) noexcept;
@@ -421,7 +524,7 @@ private:
     void RefreshOutput() noexcept;
     enum class RecoveryStage:std::uint8_t
     {None,Capture,BridgeOutPath,BridgeOutLines,Retreat,Held,Jog,JogStopping,JogSettle,
-     JogReturn,Forward,BridgeInPath,BridgeInLines,Restore,PauseBraking,PauseSettle,Paused};
+     JogReturn,Forward,BridgeInPath,BridgeInLines,Restore,PauseBraking,PauseSettle,Paused,HeldRequalify};
     struct RecoveryState {
         NCHoldRecovery::Config config{};
         const NCG76SphereRuntimeGeometry::Geometry* history=nullptr;
@@ -443,20 +546,26 @@ private:
         double nominalStation=0.0,pathStation=0.0,pathTarget=0.0;
         double legStartStation=0.0,legEndStation=0.0;
         double bridgeStartStation=0.0,bridgeEndStation=0.0;
-        double inspectionFeed=0.0;
+        double inspectionFeed=0.0,trackingWaitSeconds=0.0,trackingWaitStation=0.0;
         bool enabled=false,active=false,captured=false,brakingCapture=false,jogStop=false,inspectionTravelReady=false;
+        bool retreatConfigured=false;
     } recovery_{};
     const NCG76SphereRuntimeGeometry::Geometry& RecoveryGeometry(unsigned ordinal) const noexcept;
     bool RecoveryTotal(const NCG76SphereRuntimeGeometry::Geometry&,double&) const noexcept;
     bool RecoveryStation(Phase,unsigned,const Leg&,double&) const noexcept;
     bool StartRecoveryLine(const Point8&,bool returning,Phase=Phase::RecoveryMove) noexcept;
     bool StartRecoveryPath(const NCG76SphereRuntimeGeometry::Geometry&,double,double,bool returning) noexcept;
+    void StepRecoveryMove(const Input&,double dt) noexcept;
     bool BeginRecoveryHold(const Input&) noexcept;
+    bool PhysicalStoppedStation(double& station,bool contourApproachOnly) const noexcept;
+    bool PrepareHoldOnCenterReturn() noexcept;
+    void PreparePhysicalOrbitHoldRoute() noexcept;
     bool CaptureRecoveryStop(const Input&) noexcept;
     void ContinueRecovery(const Input&) noexcept;
     void DriveRecoveryPath(const Input&,bool returning) noexcept;
     void RestoreRecoveryCheckpoint(const Input&) noexcept;
-    void StepRecovery(const Input&,double,bool holdEdge) noexcept;
+    void StepRecovery(const Input&,double dt,double elapsedDt,bool holdEdge) noexcept;
+    bool RequalifyLateHeldClock(const Input&) noexcept;
     void RefreshRecoveryFeedback() noexcept;
 
     Request request_{};
@@ -464,9 +573,25 @@ private:
     FlushConfig pendingFlushConfig_{};
     bool pendingFlushFeeds_=false;
     GapConfig gap_{};
+    struct ShortRetreatBoundaryState {
+        std::uint64_t startUs=0ULL,elapsedUs=0ULL,lastTick=0ULL;
+        bool waiting=false;
+    } shortRetreatBoundary_{};
     Output output_{};
     Feedback feedback_{};
     Leg leg_{}, savedLeg_{};
+    bool returnGapLatched_=false,returnGapAwaitingSend_=false,historyReturnContact_=false;
+    std::uint64_t returnGapHandoffTick_=0ULL;
+    std::uint32_t returnGapCaptureCount_=0U,returnGapHandoffCount_=0U;
+    struct ReturnGapWorkState {
+        Leg pathLeg{},workLeg{};
+        Point8 workAnchor{}, centerWashTop{};
+        double retreatPosition=0.0;
+        std::uint64_t previousFlushHighWater=0ULL;
+        Phase returnPhase=Phase::Idle;
+        CenterWashStage centerStage=CenterWashStage::None;
+        bool active=false,washing=false,returning=false;
+    } returnGapWork_{};
     // Persistent, bounded history: no stack array, allocator or prior parent.
     Leg previousLeg_{}, historyNominalLeg_{};
     Phase previousPhase_ = Phase::Idle;
@@ -485,6 +610,16 @@ private:
     } machiningTime_{};
     struct OrbitInspectionState {
         NCG76OrbitCompletion::Coverage coverage{};
+        NCG76OrbitCompletion::PhysicalCoverage physicalCoverage{};
+        double voltageThresholdV=0.0;
+        bool physicalVoltageRule=false,voltageThresholdValid=false;
+        std::uint32_t QualifiedPercent(double credited) const noexcept
+        {return physicalVoltageRule?NCG76OrbitCompletion::PhysicalPercent(credited,expectedLength):
+            NCG76OrbitCompletion::Percent(credited,expectedLength);}
+        bool BeginCoverage(double length) noexcept
+        {return physicalVoltageRule?physicalCoverage.Begin(length):coverage.Begin(length);}
+        double CurrentQualifiedLength() const noexcept
+        {return physicalVoltageRule?physicalCoverage.QualifiedLength():coverage.QualifiedLength();}
         double expectedLength=0.0,qualifiedLength=0.0,lastStation=0.0;
         unsigned expectedCircles=0U,closedCircles=0U;
         std::uint32_t qualifiedPasses=0U,percent=0U;
@@ -493,8 +628,14 @@ private:
         std::uint64_t failedSweeps=0ULL;
         NCG76OrbitCompletion::State state=NCG76OrbitCompletion::State::Disabled;
         bool active=false,lastStationValid=false,circleOpen=false,percentAvailable=false,attemptInvalid=false;
+        bool awaitingCenter=false;
         NCG76OrbitCompletion::AttemptEvidence evaluation{};
+        NCG76OrbitCompletion::SweepDiagnostic diagnostic{};
     } orbitInspection_{};
+    // A recipe edit reconstructs OrbitInspectionState. The last completed
+    // snapshot and its session sequence survive until the whole Cycle resets.
+    NCG76OrbitCompletion::SweepDiagnostic lastOrbitSweepDiagnostic_{};
+    bool previousInspectionLap_=false;
     std::uint32_t liveOrbitThreshold_=0U,pendingOrbitThreshold_=0U;
     std::uint8_t liveOrbitRetry_=0U,pendingOrbitRetry_=0U;
     bool liveOrbitCriteria_=false,pendingLiveOrbitCriteria_=false;
@@ -539,13 +680,23 @@ inline std::uint32_t ClassifyClockFault(std::uint64_t previousTick,
     else {
         const std::uint64_t delta = input.nowUs - previousNowUs;
         if(delta < minimumTickUs) reasons |= IntervalTooShort;
-        if(delta > maximumTickUs) reasons |= IntervalTooLong;
+        if(maximumTickUs && delta > maximumTickUs) reasons |= IntervalTooLong;
     }
     return reasons;
+}
+inline bool IsBoundedHeldClockDelay(std::uint64_t intervalUs,std::uint64_t normalLimitUs) noexcept
+{
+    // Permit one additional nominal 250-us EtherCAT period only at standstill.
+    return intervalUs>normalLimitUs&&intervalUs-normalLimitUs<=250ULL;
 }
 inline bool IsNominal(Phase phase) noexcept
 { return (phase>=Phase::InitialDepth && phase<=Phase::AdvanceCenter)||
     phase==Phase::ContourNominal||phase==Phase::ContourFinish; }
+inline bool IsFallbackHoldTransit(Phase phase) noexcept
+{
+    return phase==Phase::HoldToCenter||phase==Phase::HoldToStart||
+        phase==Phase::ResumeToCenter||phase==Phase::ResumeToAnchor;
+}
 inline bool IsRecovery(Phase phase) noexcept
 {return phase>=Phase::RecoveryBrake&&phase<=Phase::InspectionJogReturn;}
 inline bool IsExcursion(Phase phase) noexcept
@@ -562,10 +713,11 @@ inline unsigned NominalWorkEndIndex(const Geometry& geometry) noexcept
     return count?count-1U:24U;
 }
 inline bool IsFlushWorkPhase(Phase phase,unsigned layer=0U,unsigned finishLegCount=4U,
-    unsigned nominalWorkEndIndex=24U) noexcept
+    unsigned nominalWorkEndIndex=24U,bool restricted=false) noexcept
 { return phase==Phase::InitialDepth || phase==Phase::CircleEntry || phase==Phase::Orbit ||
     (phase==Phase::ContourNominal&&layer<nominalWorkEndIndex)||
-    (phase==Phase::ContourFinish&&finishLegCount>=3U&&finishLegCount<=12U&&layer<finishLegCount); }
+    (phase==Phase::ContourFinish&&(restricted?(finishLegCount>=1U&&finishLegCount<=56U):
+        (finishLegCount>=3U&&finishLegCount<=12U))&&layer<finishLegCount); }
 inline bool IsFlushMotionPhase(Phase phase) noexcept
 {return phase==Phase::FlushToCenter||phase==Phase::FlushLift||phase==Phase::FlushReturn||
     phase==Phase::FlushFromCenter||phase==Phase::FlushPathRetreat||phase==Phase::FlushPathReturn;}
@@ -606,15 +758,16 @@ inline bool MixedLineProjection(const Geometry& geometry,const Point8& candidate
 // under the existing physical arithmetic budget; never rewrite the cursor or
 // its exact saved command. The final return still targets that saved command.
 inline bool ResolveStoppedFlushStation(const Geometry& geometry,NCG76SphereRetreat::Stage stage,
-    unsigned layer,double progress,double length,const Point8& anchor,double height,double& station) noexcept
+    unsigned layer,double progress,double length,const Point8& anchor,double height,double& station,
+    unsigned pieceIndex=NCG76SphereRetreat::NoPiece) noexcept
 {
     if(!Positive(length)||!std::isfinite(progress)||progress<0.0||progress>length||
        !Finite(anchor)||!Positive(height))return false;
     const double fraction=progress/length;
-    if(NCG76SphereRetreat::Station(geometry,stage,layer,fraction,station))return true;
+    if(NCG76SphereRetreat::Station(geometry,stage,layer,fraction,station,pieceIndex))return true;
     if(!(fraction>0.0&&fraction<1.0))return false;
     NCG76SphereRetreat::Span span{};
-    if(!NCG76SphereRetreat::GetSpan(geometry,stage,layer,span))return false;
+    if(!NCG76SphereRetreat::GetSpan(geometry,stage,layer,span,pieceIndex))return false;
     const double rounded=span.start+(span.end-span.start)*fraction;
     const bool atStart=rounded==span.start,atEnd=rounded==span.end;
     if(!atStart&&!atEnd)return false;
@@ -663,12 +816,57 @@ inline bool ResolveStoppedFlushStation(const Geometry& geometry,NCG76SphereRetre
 }
 }
 
+inline bool Cycle::MachiningWorkPhase(Phase phase) const noexcept
+{
+    return Detail::IsFlushWorkPhase(phase,feedback_.layerIndex,NCG76OrbitContour::FinishLegCount(request_.geometry),
+        Detail::NominalWorkEndIndex(request_.geometry),NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry))||
+        (request_.physicalZManual&&request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere&&phase==Phase::AdvanceCenter);
+}
+
+inline bool IsPhysicalOrbit(const Request& r) noexcept
+{
+    using Kind=NCG76SphereRuntimeGeometry::Kind;
+    return r.physicalZManual&&(r.geometry.kind==Kind::Sphere||r.geometry.kind==Kind::OrbitContour);
+}
+inline bool ValidNominalFeedCap(const Request& r) noexcept
+{
+    const double cap=r.nominalFeedCapMmMin;
+    if(!std::isfinite(cap)||cap<0.0)return false;
+    if(IsPhysicalOrbit(r))return !r.parameterFeeds&&cap<=NCG76Sphere::MaximumNativeFeedMmMin;
+    if(!r.parameterFeeds)return cap==0.0;
+    using Kind=NCG76SphereRuntimeGeometry::Kind;
+    return (r.geometry.kind==Kind::Line||(r.geometry.kind==Kind::Arc&&r.retreatMode==2U))&&cap<=100.0;
+}
+// The source geometry retains its bound feed. Live G76 demand may grow
+// beyond that birth value while the native/curvature and authored F limits
+// stay fixed for the active leg.
+inline double NominalLegFeed(const Request& r,double frozenFeed) noexcept
+{
+    if(IsPhysicalOrbit(r))return r.nominalFeedCapMmMin>0.0?r.nominalFeedCapMmMin:NCG76Sphere::MaximumNativeFeedMmMin;
+    return r.parameterFeeds&&r.nominalFeedCapMmMin>0.0?(std::min)(frozenFeed,r.nominalFeedCapMmMin):frozenFeed;
+}
+
+inline bool ValidRecipeFlushHeightLimit(const Request& r) noexcept
+{
+    using Kind=NCG76SphereRuntimeGeometry::Kind;
+    return r.recipeFlushHeightLimitScaled==-1LL||
+        (r.recipeFlushHeightLimitScaled>=0LL&&r.physicalZManual&&!r.parameterFeeds&&
+         (r.geometry.kind==Kind::Sphere||r.geometry.kind==Kind::OrbitContour));
+}
 inline bool ValidateRequest(const Request& r) noexcept
 {
+    if(!ValidRecipeFlushHeightLimit(r))return false;
     if(r.physicalZManual!=r.geometry.frame.physicalZManual)return false;
-    if(r.physicalZManual&&(r.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Line||r.retreatMode>4U||
-       r.orbitInspectionRounds||r.orbitRetryLimit||r.orbitThresholdScaled||
-       r.geometry.travelMm<=0.0))return false;
+    if(r.physicalZManual){
+        const auto kind=r.geometry.kind;
+        const bool line=kind==NCG76SphereRuntimeGeometry::Kind::Line&&r.retreatMode<=4U;
+        const bool arc=kind==NCG76SphereRuntimeGeometry::Kind::Arc&&r.retreatMode==2U;
+        const bool sphere=kind==NCG76SphereRuntimeGeometry::Kind::Sphere&&
+            (r.retreatMode==0U||r.retreatMode==2U||r.retreatMode==3U||r.retreatMode==4U);
+        const bool contour=kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+            NCG76SphereRetreat::ValidMode(r.geometry,r.retreatMode);
+        if((!line&&!arc&&!sphere&&!contour)||r.geometry.travelMm<=0.0)return false;
+    }
     if(!NCMachiningTime::ValidConfig({r.totalLimitUs,r.additionalUs}))return false;
     if(!NCG76OrbitCompletion::ValidConfig(r.orbitInspectionRounds,r.orbitThresholdScaled,r.orbitRetryLimit)||
        (r.orbitInspectionRounds&&r.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&
@@ -676,13 +874,11 @@ inline bool ValidateRequest(const Request& r) noexcept
     if(r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
        (r.parameterFeeds||
         NCG76OrbitContour::FinishEnabled(r.geometry)!=(r.additionalUs!=0ULL||r.orbitInspectionRounds!=0U)||
-        (r.retreatMode!=0U&&r.retreatMode!=2U)))return false;
-    if(r.parameterFeeds){
-        if((r.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Line&&
-            r.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Arc)||
-           (r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Arc&&r.retreatMode!=2U)||
-           !std::isfinite(r.nominalFeedCapMmMin)||r.nominalFeedCapMmMin<0.0||r.nominalFeedCapMmMin>100.0)return false;
-    }else if(r.nominalFeedCapMmMin!=0.0)return false;
+        !NCG76SphereRetreat::ValidMode(r.geometry,r.retreatMode)))return false;
+    if(NCG76SphereRuntimeGeometry::HasJoinedBottomContour(r.geometry)&&
+       (!r.physicalZManual||!NCG76SphereRuntimeGeometry::SupportsJoinedBottomContour(r.retreatMode)||
+        (!r.additionalUs&&!r.orbitInspectionRounds)))return false;
+    if(!ValidNominalFeedCap(r))return false;
     if(!r.session || !NCG76SphereRuntimeGeometry::Valid(r.geometry) ||
        !Detail::Positive(r.feedMmMin) || r.feedMmMin!=r.geometry.feedMmMin ||
        !Detail::Positive(r.returnFeedMmMin) || r.returnFeedMmMin>r.feedMmMin ||
@@ -707,9 +903,28 @@ inline bool ValidateRequest(const Request& r) noexcept
 
 inline double MaximumFlushHeightMm(const Request& request) noexcept
 {
+    if(request.recipeFlushHeightLimitScaled>=0LL)
+        return static_cast<double>(request.recipeFlushHeightLimitScaled)/1000000.0;
     return request.parameterFeeds&&
         (request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line||
          request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Arc)?10.0:2.0;
+}
+
+inline double FlushFeedCeiling(const Request& request,const FlushConfig& config) noexcept
+{
+    const auto kind=request.geometry.kind;
+    if(request.physicalZManual&&!request.parameterFeeds&&
+       (kind==NCG76SphereRuntimeGeometry::Kind::Sphere||kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)&&
+       config.axisLimitsEnabled&&(config.axisMask&7U)==7U&&
+       (config.axisMask&~EDM384Axes::ExistingMask(request.geometry.frame.translation.axisIdentity))==0U){
+        const EDM384Axes::Budget installed{config.axisVelocityMmS,config.axisAccelerationMmS2,
+            config.axisDecelerationMmS2,config.axisMask};
+        // Physical G76's authored F is a machining ceiling. Independent pump
+        // feeds retain a finite protocol ceiling and every real native-axis
+        // MAX/A/D check; an unguarded AIR request cannot borrow this opt-in.
+        if(EDM384Axes::Valid(installed))return 100000.0;
+    }
+    return request.feedMmMin;
 }
 
 // Both the ordinary and periodically selected height must independently fit
@@ -717,11 +932,13 @@ inline double MaximumFlushHeightMm(const Request& request) noexcept
 // max(height) would miss a smaller B4 height below the admitted sphere radius.
 inline bool ValidateFlushHeight(const Request& r,double height) noexcept
 {
-    if(!Detail::Positive(height)||height>MaximumFlushHeightMm(r)||!NCG76SphereRetreat::ValidMode(r.geometry,r.retreatMode))return false;
+    const unsigned routeMode=EffectiveFlushRouteMode(r);
+    if(!ValidRecipeFlushHeightLimit(r)||!Detail::Positive(height)||height>MaximumFlushHeightMm(r)||
+       !NCG76SphereRetreat::ValidMode(r.geometry,routeMode))return false;
     // Zero G01 can only settle and complete. Typed configuration remains
     // checked, while no unused lift or retained-path capacity is invented.
     if(r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line&&r.geometry.travelMm==0.0)return true;
-    if(r.retreatMode==2U){
+    if(routeMode==2U){
         double maximum=0.0;
         if(!NCG76SphereRetreat::MaximumFlushStation(r.geometry,maximum)||height>maximum)return false;
         const double ulp=std::nextafter(maximum,std::numeric_limits<double>::infinity())-maximum;
@@ -730,12 +947,12 @@ inline bool ValidateFlushHeight(const Request& r,double height) noexcept
         return Detail::Positive(budget)&&ulp<=budget&&height>64.0*(std::max)(ulp,r.geometry.coordinateErrorBoundMm)&&
             Detail::Positive(delta)&&std::fabs(delta-height)<=budget;
     }
-    if(r.retreatMode==4U&&height<r.geometry.radiusMm)return false;
+    if(routeMode==4U&&height<r.geometry.radiusMm)return false;
     // G02/G03 B0 freezes its instantaneous tangent only after braking.
     // Admit every possible tangent direction for this immutable arc before
     // motion starts. B1 has the separate, fixed machine +Z meaning.
     if((r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Arc||
-        r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)&&r.retreatMode==0U){
+        r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)&&routeMode==0U){
         Point3 error{};bool resolved=false;
         for(unsigned a=0U;a<3U;++a){
             const double low=r.geometry.boundsMinMCS[a]-height,high=r.geometry.boundsMaxMCS[a]+height;
@@ -750,7 +967,7 @@ inline bool ValidateFlushHeight(const Request& r,double height) noexcept
         const double budget=(std::min)(r.geometry.arithmeticErrorBoundMm,height/64.0);
         return resolved&&Detail::Positive(budget)&&Detail::Norm(error)<=budget;
     }
-    if(r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line&&(r.retreatMode==0U||r.retreatMode==3U||r.retreatMode==4U)){
+    if(r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line&&(routeMode==0U||routeMode==3U||routeMode==4U)){
         Point8 ratio{};if(!NCG76SphereRuntimeGeometry::LineNativeRatio(r.geometry,ratio))return false;
         const double budget=(std::min)(r.geometry.arithmeticErrorBoundMm,height/64.0);
         if(!Detail::Positive(budget))return false;
@@ -774,9 +991,12 @@ inline bool ValidateFlushHeight(const Request& r,double height) noexcept
         }
         return resolved;
     }
-    Point3 lift{};
-    if(r.retreatMode==1U)lift[2]=height;
-    else for(unsigned a=0U;a<3U;++a)lift[a]=-r.geometry.axis[a]*height;
+    Point3 lift{},machiningAxis=r.geometry.axis;
+    const bool contourCenter=r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+        (routeMode==3U||routeMode==4U);
+    if(contourCenter&&!NCG76OrbitContour::CenterFlushAxis(r.geometry,machiningAxis))return false;
+    if(routeMode==1U)lift[2]=height;
+    else for(unsigned a=0U;a<3U;++a)lift[a]=-machiningAxis[a]*height;
     if(!Detail::Finite(lift) || !Detail::Positive(Detail::Norm(lift)))return false;
     bool resolvedLow=false,resolvedHigh=false;Point3 rounding{};
     for(unsigned a=0U;a<3U;++a)
@@ -784,8 +1004,9 @@ inline bool ValidateFlushHeight(const Request& r,double height) noexcept
         const double low=r.geometry.boundsMinMCS[a]+(std::min)(0.0,lift[a]);
         const double high=r.geometry.boundsMaxMCS[a]+(std::max)(0.0,lift[a]);
         if(!std::isfinite(low) || !std::isfinite(high))return false;
-        const double outwardLow=std::nextafter(low,-std::numeric_limits<double>::infinity());
-        const double outwardHigh=std::nextafter(high,std::numeric_limits<double>::infinity());
+        double outwardLow=std::nextafter(low,-std::numeric_limits<double>::infinity());
+        double outwardHigh=std::nextafter(high,std::numeric_limits<double>::infinity());
+        if(contourCenter&&!NCG76SphereRetreat::AxisEnvelope(r.geometry,routeMode,height,a,outwardLow,outwardHigh))return false;
         if(!std::isfinite(outwardLow) || !std::isfinite(outwardHigh))return false;
         if((r.travelMask&(1U<<a)) && (outwardLow<r.travelMin[a] || outwardHigh>r.travelMax[a]))return false;
         const double lowDelta=(r.geometry.boundsMinMCS[a]+lift[a])-r.geometry.boundsMinMCS[a];
@@ -800,6 +1021,7 @@ inline bool ValidateFlushHeight(const Request& r,double height) noexcept
 
 inline bool ValidateFlushConfig(const Request& r,const FlushConfig& config) noexcept
 {
+    const double feedCeiling=FlushFeedCeiling(r,config);
     if(!EDM385::Valid(config.axisModeLimits)||(!config.axisLimitsEnabled&&!EDM385::Empty(config.axisModeLimits)))return false;
     if(!std::isfinite(config.accelerationTimeSeconds)||config.accelerationTimeSeconds<0.0||
        !std::isfinite(config.decelerationTimeSeconds)||config.decelerationTimeSeconds<0.0)return false;
@@ -821,14 +1043,14 @@ inline bool ValidateFlushConfig(const Request& r,const FlushConfig& config) noex
     if(config.independentFeedsEnabled){
         const double feeds[]={config.centerRetreatFeedMmMin,config.axisRetreatFeedMmMin,
             config.centerReturnFeedMmMin,config.axisReturnFeedMmMin,config.pathRetreatFeedMmMin};
-        for(double feed:feeds)if(!Detail::Positive(feed)||feed>r.feedMmMin)return false;
+        for(double feed:feeds)if(!Detail::Positive(feed)||feed>feedCeiling)return false;
     }
     if(config.finalApproachEnabled&&(!Detail::Positive(config.finalApproachFeedMmMin)||
-        config.finalApproachFeedMmMin>r.feedMmMin||!std::isfinite(config.finalApproachDistanceMm)||
+        config.finalApproachFeedMmMin>feedCeiling||!std::isfinite(config.finalApproachDistanceMm)||
         config.finalApproachDistanceMm<0.0))return false;
     if(config.initialSlowEnabled){
         if(!config.independentFeedsEnabled||!Detail::Positive(config.initialSlowFeedMmMin)||
-           !Detail::Positive(config.initialSlowFeedMmMin/60.0)||config.initialSlowFeedMmMin>r.feedMmMin||
+           !Detail::Positive(config.initialSlowFeedMmMin/60.0)||config.initialSlowFeedMmMin>feedCeiling||
            !Detail::Positive(config.initialSlowDistanceMm)||config.initialSlowDistanceMm>900.0)return false;
     }else if(config.initialSlowFeedMmMin!=0.0||config.initialSlowDistanceMm!=0.0)return false;
     if(config.deepFlushEnabled){
@@ -836,7 +1058,7 @@ inline bool ValidateFlushConfig(const Request& r,const FlushConfig& config) noex
            !Detail::Positive(config.deepFlushHeightMm)||config.deepFlushHeightMm>maximumHeight)return false;
     }else if(config.deepFlushCycleInterval!=0U||config.deepFlushHeightMm!=0.0)return false;
     if(!ValidateRequest(r) || !Detail::Positive(config.heightMm) || config.heightMm>maximumHeight ||
-       !Detail::Positive(config.feedMmMin) || config.feedMmMin>r.feedMmMin ||
+       !Detail::Positive(config.feedMmMin) || config.feedMmMin>feedCeiling ||
        r.settleTimeoutSeconds<=(std::max)(0.05,r.minimumSettleSeconds)+static_cast<double>(r.maximumTickUs)*1.e-6)return false;
     return ValidateFlushHeight(r,config.heightMm)&&
         (!config.deepFlushEnabled||ValidateFlushHeight(r,config.deepFlushHeightMm));
@@ -849,7 +1071,7 @@ inline bool ValidateFlushConfig(const Request& r,const FlushConfig& config) noex
 inline bool ValidateLiveFlushValues(const Request& r,const FlushConfig& config,
     std::uint32_t finishRequiredCount) noexcept
 {
-    if(finishRequiredCount>99U||(!config.enabled&&finishRequiredCount)||
+    if(!ValidRecipeFlushHeightLimit(r)||finishRequiredCount>99U||(!config.enabled&&finishRequiredCount)||
        !EDM385::Valid(config.axisModeLimits)||(!config.axisLimitsEnabled&&!EDM385::Empty(config.axisModeLimits))||
        !std::isfinite(config.accelerationTimeSeconds)||config.accelerationTimeSeconds<0.0||
        !std::isfinite(config.decelerationTimeSeconds)||config.decelerationTimeSeconds<0.0||
@@ -865,7 +1087,8 @@ inline bool ValidateLiveFlushValues(const Request& r,const FlushConfig& config,
             if(!Detail::Positive(v)||!Detail::Positive(acc)||!Detail::Positive(dec))return false;
         }else if(v!=0.0||acc!=0.0||dec!=0.0)return false;
     }
-    const auto feed=[&](double v) noexcept {return Detail::Positive(v)&&Detail::Positive(v/60.0)&&v<=r.feedMmMin;};
+    const double feedCeiling=FlushFeedCeiling(r,config);
+    const auto feed=[&](double v) noexcept {return Detail::Positive(v)&&Detail::Positive(v/60.0)&&v<=feedCeiling;};
     const double independent[]={config.centerRetreatFeedMmMin,config.axisRetreatFeedMmMin,
         config.centerReturnFeedMmMin,config.axisReturnFeedMmMin,config.pathRetreatFeedMmMin};
     if(!config.enabled){
@@ -928,7 +1151,7 @@ inline bool Cycle::UpdateFlushFeeds(const FlushConfig& config) noexcept
     if(!initialized_||!output_.active||output_.faulted||output_.complete||
        !SameFlushFeedEnvelope(flush_,config))return false;
     const auto validFeed=[&](double value) noexcept {
-        return Detail::Positive(value)&&Detail::Positive(value/60.0)&&value<=request_.feedMmMin;
+        return Detail::Positive(value)&&Detail::Positive(value/60.0)&&value<=FlushFeedCeiling(request_,config);
     };
     const auto same=[](double x,double y) noexcept {return std::memcmp(&x,&y,sizeof(double))==0;};
     // Revalidate only the changed numerical feeds. The unchanged envelope was
@@ -1014,6 +1237,7 @@ inline bool Cycle::AtCommand(const Point8& actual) const noexcept
 }
 inline void Cycle::Fail(Fault fault,bool emergency) noexcept
 {
+    if(fault!=Fault::ShortRetreatBoundaryTimeout)ClearShortRetreatBoundary();
     pendingFlushFeeds_=false;pendingFlushConfig_=FlushConfig{};pendingLiveOrbitCriteria_=false;
     if(recovery_.enabled){
         recovery_.active=false;recovery_.evaluationGeometry=nullptr;
@@ -1032,6 +1256,8 @@ inline void Cycle::Fail(Fault fault,bool emergency) noexcept
         orbitInspection_.state=NCG76OrbitCompletion::State::Fault;
     }
     feedback_.flushCheckpointSaved=false;
+    returnGapLatched_=returnGapAwaitingSend_=historyReturnContact_=false;returnGapHandoffTick_=0ULL;
+    returnGapWork_=ReturnGapWorkState{};
     feedback_.gapHistoryActive=false;
     feedback_.previousParentHistoryReady=false;previousPrimitiveLegActive_=false;
     feedback_.timedCompletion=false;
@@ -1084,27 +1310,31 @@ inline void Cycle::RefreshOutput() noexcept
     output_.active=initialized_ && phase!=Phase::Idle && phase!=Phase::Complete && phase!=Phase::Fault;
     output_.complete=phase==Phase::Complete;output_.faulted=phase==Phase::Fault;
     output_.stopped=leg_.speed==0.0;
-    output_.zeroDemand=Detail::IsSettling(phase) || phase==Phase::HeldAtStart ||
+    output_.zeroDemand=Detail::IsSettling(phase) || IsHeldPhase(phase) ||
         phase==Phase::Complete || phase==Phase::Fault || phase==Phase::Idle;
-    feedback_.held=phase==Phase::HeldAtStart;
+    feedback_.held=IsHeldPhase(phase);
     feedback_.phaseProgressMm=leg_.position;feedback_.phaseLengthMm=leg_.length;feedback_.speedMmS=std::fabs(leg_.speed);
     feedback_.signedSpeedMmS=leg_.speed;
     feedback_.previousParentHistoryActive=feedback_.gapHistoryActive&&previousPrimitiveLegActive_;
     feedback_.previousParentLengthMm=feedback_.previousParentHistoryReady?previousPrimitive_.travelMm:0.0;
     feedback_.previousParentProgressMm=feedback_.previousParentHistoryReady?
         (previousPrimitiveLegActive_?leg_.position:previousPrimitive_.travelMm):0.0;
-    if((!Detail::IsFlushWorkPhase(phase,feedback_.layerIndex,NCG76OrbitContour::FinishLegCount(request_.geometry),Detail::NominalWorkEndIndex(request_.geometry))&&phase!=Phase::GapHistory)||feedback_.holdActive||feedback_.flushActive)feedback_.gapApplied=false;
-    // History movement is an excursion around the unchanged current forward
-    // cursor. Its old layer/stage must not earn new work or layer completion.
-    if(feedback_.gapHistoryActive)
-    {feedback_.nominalProgressMm=historyNominalLeg_.position;feedback_.nominalLengthMm=historyNominalLeg_.length;}
-    else if(feedback_.flushActive && feedback_.flushCheckpointSaved)
-    {feedback_.nominalProgressMm=savedLeg_.position;feedback_.nominalLengthMm=savedLeg_.length;}
-    else if(Detail::IsNominal(phase) || phase==Phase::HoldBrake || phase==Phase::FlushBrake ||
-        (phase==Phase::FlushSettle && !feedback_.flushCheckpointSaved) || (phase==Phase::Settle && !feedback_.holdActive))
-    {feedback_.nominalProgressMm=leg_.position;feedback_.nominalLengthMm=leg_.length;}
-    else if(feedback_.holdActive)
-    {feedback_.nominalProgressMm=savedLeg_.position;feedback_.nominalLengthMm=savedLeg_.length;}
+    if(((!MachiningWorkPhase(phase)&&phase!=Phase::GapHistory&&phase!=Phase::ReturnGapMachining)||feedback_.flushActive)&&
+       !ReturnGapControlActive())feedback_.gapApplied=false;
+    if(feedback_.holdActive)feedback_.gapApplied=false;
+    // History movement is an excursion around the unchanged forward cursor.
+    // Piece identity and scalar progress always come from the same saved leg.
+    const Leg* nominalLeg=nullptr;
+    if(feedback_.gapHistoryActive)nominalLeg=&historyNominalLeg_;
+    else if(returnGapWork_.active)nominalLeg=&savedLeg_;
+    else if(feedback_.flushActive&&feedback_.flushCheckpointSaved)nominalLeg=&savedLeg_;
+    else if(Detail::IsNominal(phase)||phase==Phase::HoldBrake||phase==Phase::FlushBrake||
+        (phase==Phase::FlushSettle&&!feedback_.flushCheckpointSaved)||(phase==Phase::Settle&&!feedback_.holdActive))nominalLeg=&leg_;
+    else if(feedback_.holdActive)nominalLeg=&savedLeg_;
+    if(nominalLeg){feedback_.nominalProgressMm=nominalLeg->position;feedback_.nominalLengthMm=nominalLeg->length;}
+    feedback_.nominalPieceIndex=nominalLeg&&request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere&&
+        NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry)&&feedback_.nominalPhase==Phase::Orbit&&
+        nominalLeg->boundaryPiece<255U?static_cast<std::uint8_t>(nominalLeg->boundaryPiece):255U;
     if(recovery_.enabled)RefreshRecoveryFeedback();
     RefreshMachiningTimeFeedback();
 }
@@ -1189,7 +1419,7 @@ inline double Cycle::FlushFeed(Phase phase) const noexcept
     else if(phase==Phase::FlushLift)feed=flush_.axisRetreatFeedMmMin;
     else if(phase==Phase::FlushReturn||phase==Phase::FlushPathReturn)feed=flush_.axisReturnFeedMmMin;
     else if(phase==Phase::FlushPathRetreat)feed=flush_.pathRetreatFeedMmMin;
-    return (std::min)(feed,request_.feedMmMin);
+    return (std::min)(feed,FlushFeedCeiling(request_,flush_));
 }
 // Physical path distance already completed before this outbound leg. All
 // sources are frozen per flush; no catalog, allocation or layer walk on RT.
@@ -1197,8 +1427,11 @@ inline bool Cycle::FlushOutboundStartDistance(Phase phase,double& distance) cons
 {
     distance=0.0;
     if(phase==Phase::FlushPathRetreat)distance=feedback_.flushAnchorStationMm-flushPathLegStart_;
-    else if(phase==Phase::FlushLift&&(request_.retreatMode==3U||request_.retreatMode==4U)){
-        Point3 radial{};for(unsigned a=0U;a<3U;++a)radial[a]=flushWaypoint_[a]-savedAnchor_[a];
+    else if(phase==Phase::FlushLift&&(EffectiveFlushRouteMode()==3U||EffectiveFlushRouteMode()==4U)){
+        const bool centerWash=returnGapWork_.centerStage==CenterWashStage::Lift;
+        if(centerWash&&returnGapWork_.returnPhase!=Phase::FlushFromCenter)return true;
+        const auto& anchor=centerWash?returnGapWork_.workAnchor:savedAnchor_;
+        Point3 radial{};for(unsigned a=0U;a<3U;++a)radial[a]=flushWaypoint_[a]-anchor[a];
         distance=Detail::Norm(radial);
     }else if(phase!=Phase::FlushLift&&phase!=Phase::FlushToCenter)return false;
     return std::isfinite(distance)&&distance>=0.0;
@@ -1337,6 +1570,8 @@ inline bool Cycle::StartLine(const Point8& end,Phase phase,double feed,double ac
 {
     Leg next{};if(!InitializeLine(end,next))return false;
     next.flushAxisLimits=Detail::IsFlushMotionPhase(phase);
+    if(IsPhysicalOrbit(request_)&&(Detail::IsFallbackHoldTransit(phase)||phase==Phase::TimedReturnCenter))
+        feed=NominalLegFeed(request_,feed);
     next.speedLimit=(std::min)(feed/60.0,request_.velocityCapMmS);
     next.acceleration=acceleration>0.0?(std::min)(acceleration,request_.accelerationMmS2):request_.accelerationMmS2;
     next.deceleration=deceleration>0.0?(std::min)(deceleration,request_.decelerationMmS2):request_.decelerationMmS2;
@@ -1350,8 +1585,49 @@ inline bool Cycle::StartLine(const Point8& end,Phase phase,double feed,double ac
     output_.velocityNative.fill(0.0);output_.accelerationNative.fill(0.0);
     RefreshOutput();return true;
 }
+inline bool Cycle::StartBoundaryPiece(Phase phase,unsigned pieceIndex) noexcept
+{
+    const auto& geometry=request_.geometry;
+    const bool contour=geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour;
+    if(!NCG76SphereRuntimeGeometry::QuadrantRestricted(geometry)||
+       (contour?phase!=Phase::ContourFinish:geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere||phase!=Phase::Orbit))
+    {Fail(Fault::Numeric);return false;}
+    const unsigned layerIndex=contour?0U:feedback_.layerIndex;
+    NCG76SphereRuntimeGeometry::BoundaryPiece piece{};
+    if(!NCG76SphereRuntimeGeometry::QuadrantPieceAt(geometry,layerIndex,pieceIndex,piece)||
+       output_.commandMCS!=piece.start||!Detail::Positive(piece.length))
+    {Fail(Fault::Numeric);return false;}
+    feedback_.nominalPhase=phase;
+    const double feed=NominalLegFeed(request_,request_.feedMmMin);
+    if(!piece.circle){
+        if(!StartLine(piece.end,phase,feed))return false;
+        leg_.center=piece.center;leg_.boundaryPiece=pieceIndex;
+    }else{
+        Leg next{};next.circle=true;next.circleLayer=layerIndex;next.boundaryPiece=pieceIndex;
+        next.start=piece.start;next.end=piece.end;next.center=piece.center;next.length=piece.length;
+        next.circleStartAngle=piece.circleStartAngle;next.circleEndAngle=piece.circleEndAngle;
+        NCG76SphereRuntimeGeometry::Layer layer{};
+        if(!NCG76SphereRuntimeGeometry::LayerAt(geometry,layerIndex,layer)){Fail(Fault::Numeric);return false;}
+        const double budget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
+        next.acceleration=next.deceleration=budget;
+        const double radialSpeed=std::sqrt(budget)*std::sqrt(layer.radiusMm);
+        next.speedLimit=(std::min)((std::min)(feed/60.0,request_.velocityCapMmS),radialSpeed);
+        if(!Detail::Positive(radialSpeed)||!Detail::Positive(next.speedLimit)||!LimitNativeLine(next)||!StartProfile(next))
+        {Fail(Fault::Numeric);return false;}
+        leg_=next;feedback_.phase=phase;
+        output_.velocityNative.fill(0.0);output_.accelerationNative.fill(0.0);RefreshOutput();
+    }
+    if(!contour&&orbitInspection_.active&&pieceIndex==0U){
+        const double length=NCG76SphereRuntimeGeometry::QuadrantPathLength(geometry,layerIndex);
+        if(!orbitInspection_.BeginCoverage(length)){Fail(Fault::Numeric);return false;}
+        orbitInspection_.circleOpen=true;orbitInspection_.lastStationValid=false;
+    }
+    return true;
+}
 inline bool Cycle::StartNominal(Phase phase) noexcept
 {
+    const double nominalFeed=NominalLegFeed(request_,request_.feedMmMin);
+    const double returnFeed=NominalLegFeed(request_,request_.returnFeedMmMin);
     const bool contour=request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour;
     if(contour&&(phase==Phase::InitialDepth||phase==Phase::ContourNominal)){
         Point8 begin{},end{},center{};double length=0.0,prefix=0.0;
@@ -1361,14 +1637,12 @@ inline bool Cycle::StartNominal(Phase phase) noexcept
         {Fail(Fault::Numeric);return false;}
         feedback_.nominalPhase=Phase::ContourNominal;
         if(!StartLine(end,Phase::ContourNominal,
-            feedback_.layerIndex<Detail::NominalWorkEndIndex(request_.geometry)?request_.feedMmMin:request_.returnFeedMmMin))return false;
+            feedback_.layerIndex<Detail::NominalWorkEndIndex(request_.geometry)?nominalFeed:returnFeed))return false;
         leg_.center=center;return true;
     }
     if(request_.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&!contour){
         if(phase!=Phase::InitialDepth||feedback_.layerIndex!=0U){Fail(Fault::Numeric);return false;}
         feedback_.nominalPhase=phase;
-        const double nominalFeed=request_.parameterFeeds&&request_.nominalFeedCapMmMin>0.0?
-            (std::min)(request_.feedMmMin,request_.nominalFeedCapMmMin):request_.feedMmMin;
         if(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line)
             return StartLine(request_.geometry.endMCS,phase,nominalFeed);
         if(request_.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Arc){Fail(Fault::Numeric);return false;}
@@ -1389,17 +1663,20 @@ inline bool Cycle::StartNominal(Phase phase) noexcept
         // Each straight finish side is independently stopped and qualified.
         // P16 uses its admitted Q count; no polygon is routed through CircleAt.
         const unsigned finishLegCount=NCG76OrbitContour::FinishLegCount(request_.geometry);
+        const bool restricted=NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry);
         if((!(machiningTime_.additionalStarted&&machiningTime_.additionalSweeping)&&!orbitInspection_.active)||
-           (finishLegCount<3U||finishLegCount>12U))
+           (restricted?(finishLegCount<1U||finishLegCount>56U):(finishLegCount<3U||finishLegCount>12U)))
         {Fail(Fault::Numeric);return false;}
         Point8 begin{},end{},center{};double length=0.0,prefix=0.0;
         if(phase==Phase::ContourFinish){
+            if(restricted)return StartBoundaryPiece(phase,feedback_.layerIndex);
             if(feedback_.layerIndex>=finishLegCount||!NCG76OrbitContour::FinishLegAt(request_.geometry,
                 feedback_.layerIndex,begin,end,center,length,prefix)||output_.commandMCS!=begin)
             {Fail(Fault::Numeric);return false;}
         }else{
             if(feedback_.layerIndex!=0U||(phase!=Phase::CircleEntry&&phase!=Phase::ReturnCenter)||
-               !NCG76OrbitContour::FinishVertexAt(request_.geometry,0U,end))
+               !NCG76OrbitContour::FinishVertexAt(request_.geometry,
+                   phase==Phase::ReturnCenter?finishLegCount:0U,end))
             {Fail(Fault::Numeric);return false;}
             center=request_.geometry.endMCS;
             begin=phase==Phase::CircleEntry?center:end;
@@ -1407,7 +1684,7 @@ inline bool Cycle::StartNominal(Phase phase) noexcept
             if(output_.commandMCS!=begin){Fail(Fault::Numeric);return false;}
         }
         feedback_.nominalPhase=phase;
-        if(!StartLine(end,phase,phase==Phase::ReturnCenter?request_.returnFeedMmMin:request_.feedMmMin))return false;
+        if(!StartLine(end,phase,phase==Phase::ReturnCenter?returnFeed:nominalFeed))return false;
         leg_.center=center;return true;
     }
     if(contour&&((!(machiningTime_.additionalStarted&&machiningTime_.additionalSweeping)&&!orbitInspection_.active)||
@@ -1417,18 +1694,25 @@ inline bool Cycle::StartNominal(Phase phase) noexcept
     if(!NCG76SphereRuntimeGeometry::LayerAt(request_.geometry,feedback_.layerIndex,layer))
     {Fail(Fault::Numeric);return false;}
     feedback_.nominalPhase=phase;
-    if(phase==Phase::InitialDepth)return StartLine(request_.geometry.endMCS,phase,request_.feedMmMin);
-    if(phase==Phase::InitialRetreat)return StartLine(layer.center,phase,request_.feedMmMin);
+    if(phase==Phase::InitialDepth)return StartLine(request_.geometry.endMCS,phase,nominalFeed);
+    if(phase==Phase::InitialRetreat)return StartLine(layer.center,phase,nominalFeed);
     if(phase==Phase::CircleEntry)
     {
         Point8 point{};Point3 tangent{},curvature{};
         if(!NCG76SphereRuntimeGeometry::CircleAt(request_.geometry,feedback_.layerIndex,0.0,point,tangent,curvature))
         {Fail(Fault::Numeric);return false;}
-        if(!StartLine(point,phase,request_.feedMmMin))return false;
+        if(NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry)){
+            NCG76SphereRuntimeGeometry::BoundaryPiece piece{};
+            if(!NCG76SphereRuntimeGeometry::QuadrantPieceAt(request_.geometry,feedback_.layerIndex,0U,piece))
+            {Fail(Fault::Numeric);return false;}
+            point=piece.start;
+        }
+        if(!StartLine(point,phase,nominalFeed))return false;
         leg_.center=layer.center;return true;
     }
     if(phase==Phase::Orbit)
     {
+        if(NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry))return StartBoundaryPiece(phase,0U);
         Leg next{};next.circle=true;next.circleLayer=feedback_.layerIndex;next.start=next.end=output_.commandMCS;next.center=layer.center;
         next.length=layer.arcLengthMm;
         // Around a circle an individual axis may decelerate while the scalar
@@ -1437,19 +1721,19 @@ inline bool Cycle::StartNominal(Phase phase) noexcept
         const double normalBudget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
         next.acceleration=next.deceleration=normalBudget;
         const double radialSpeed=std::sqrt(normalBudget)*std::sqrt(layer.radiusMm);
-        next.speedLimit=(std::min)((std::min)(request_.feedMmMin/60.0,request_.velocityCapMmS),radialSpeed);
+        next.speedLimit=(std::min)((std::min)(nominalFeed/60.0,request_.velocityCapMmS),radialSpeed);
         if(!Detail::Positive(next.length) || !Detail::Positive(radialSpeed) || !Detail::Positive(next.speedLimit) ||
            !LimitNativeLine(next)||!StartProfile(next)) {Fail(Fault::Numeric);return false;}
         leg_=next;feedback_.phase=phase;
         if(orbitInspection_.active){
-            if(!orbitInspection_.coverage.Begin(leg_.length)){Fail(Fault::Numeric);return false;}
+            if(!orbitInspection_.BeginCoverage(leg_.length)){Fail(Fault::Numeric);return false;}
             orbitInspection_.circleOpen=true;orbitInspection_.lastStationValid=false;
         }
         output_.velocityNative.fill(0.0);output_.accelerationNative.fill(0.0);RefreshOutput();return true;
     }
     if(phase==Phase::ReturnCenter)
     {
-        if(!StartLine(layer.center,phase,contour?request_.returnFeedMmMin:request_.feedMmMin))return false;
+        if(!StartLine(layer.center,phase,contour?returnFeed:nominalFeed))return false;
         leg_.center=layer.center;return true;
     }
     if(phase==Phase::AdvanceCenter)
@@ -1457,7 +1741,7 @@ inline bool Cycle::StartNominal(Phase phase) noexcept
         NCG76SphereRuntimeGeometry::Layer next{};
         if(!NCG76SphereRuntimeGeometry::LayerAt(request_.geometry,feedback_.layerIndex+1U,next))
         {Fail(Fault::Numeric);return false;}
-        return StartLine(next.center,phase,request_.feedMmMin);
+        return StartLine(next.center,phase,nominalFeed);
     }
     Fail(Fault::Numeric);return false;
 }
@@ -1562,12 +1846,16 @@ inline bool Cycle::AdvanceLeg(double dt,bool brake,bool& finished) noexcept
         (std::min)(leg_.length,(std::max)(previous,leg_.position));
     return EvaluateLeg();
 }
-inline bool Cycle::AdvanceGap(double dt,double signedTarget,bool& finished) noexcept
+inline bool Cycle::AdvanceGap(double dt,double signedTarget,bool& finished,bool flushReturn,bool gapControlled) noexcept
 {
-    finished=false;feedback_.gapApplied=true;
+    finished=false;feedback_.gapApplied=gapControlled;
     if(!Detail::Positive(dt)||!std::isfinite(signedTarget)||!std::isfinite(leg_.speed)||
        !std::isfinite(leg_.position)||leg_.position<0.0||leg_.position>leg_.length)return false;
     const double acceleration=(std::min)(leg_.acceleration,leg_.deceleration);
+    // A captured return may already be following an asymmetric pump ramp.
+    // Keep its admitted D for braking, while never increasing speed faster
+    // than its A. Ordinary nominal GAP retains its original symmetric budget.
+    const double deceleration=flushReturn?leg_.deceleration:acceleration;
     const double target=(std::max)(-leg_.speedLimit,(std::min)(leg_.speedLimit,signedTarget/60.0));
     const double old=leg_.speed,speed=std::fabs(old);
     // Reversal is always two distinct passes: brake to zero, then accelerate
@@ -1578,8 +1866,8 @@ inline bool Cycle::AdvanceGap(double dt,double signedTarget,bool& finished) noex
     const double remaining=direction>0.0?leg_.length-leg_.position:leg_.position;
     const double tolerance=(std::max)(8.0*LegCoordinateError(),
         64.0*std::numeric_limits<double>::epsilon()*(std::max)(1.0,leg_.length));
-    const double stopDistance=0.5*speed*(speed/acceleration),step=acceleration*dt;
-    if(!Detail::Positive(acceleration)||!std::isfinite(stopDistance)||!std::isfinite(step)||
+    const double stopDistance=0.5*speed*(speed/deceleration),step=deceleration*dt,upStep=acceleration*dt;
+    if(!Detail::Positive(acceleration)||!Detail::Positive(deceleration)||!std::isfinite(stopDistance)||!std::isfinite(step)||!std::isfinite(upStep)||
        stopDistance>remaining+tolerance)return false;
     if(speed==0.0&&(goal==0.0||remaining==0.0))
     {
@@ -1595,7 +1883,7 @@ inline bool Cycle::AdvanceGap(double dt,double signedTarget,bool& finished) noex
     {
         const double next=speed-step;
         leg_.position+=direction*0.5*(speed+next)*dt;
-        leg_.speed=direction*next;leg_.accelerationNow=-direction*acceleration;
+        leg_.speed=direction*next;leg_.accelerationNow=-direction*deceleration;
         if(leg_.position<0.0-tolerance||leg_.position>leg_.length+tolerance)return false;
         leg_.position=(std::max)(0.0,(std::min)(leg_.length,leg_.position));
         return EvaluateLeg();
@@ -1613,16 +1901,16 @@ inline bool Cycle::AdvanceGap(double dt,double signedTarget,bool& finished) noex
     // The prospective velocity must still be able to stop AFTER this entire
     // trapezoidal step: dt*(v0+v1)/2 + v1^2/(2*a) <= remaining.
     // The stable positive root avoids subtracting almost equal quantities.
-    const double c=2.0*acceleration*remaining-step*speed;
+    const double c=2.0*deceleration*remaining-step*speed;
     if(!std::isfinite(c)||c<0.0)return false;
     const double divisor=std::sqrt(step*step+4.0*c)+step;
     const double endpointCap=divisor>0.0?2.0*c/divisor:0.0;
-    const double lower=(std::max)(0.0,speed-step),upper=speed+step;
+    const double lower=(std::max)(0.0,speed-step),upper=speed+upStep;
     // Near a boundary, a distance-rounding residual is magnified by division
     // through a tiny speed. Compare the unavoidable next-step STOP DISTANCE,
     // in the admitted geometry's metric error budget, rather than adding an
     // arbitrary speed tolerance or allowing stronger acceleration.
-    const double unavoidable=0.5*(speed+lower)*dt+0.5*lower*(lower/acceleration);
+    const double unavoidable=0.5*(speed+lower)*dt+0.5*lower*(lower/deceleration);
     if(!std::isfinite(endpointCap)||!std::isfinite(unavoidable)||unavoidable>remaining+tolerance)return false;
     const double next=(std::max)(lower,(std::min)(goal,(std::min)(upper,endpointCap)));
     leg_.position+=direction*0.5*(speed+next)*dt;
@@ -1630,6 +1918,40 @@ inline bool Cycle::AdvanceGap(double dt,double signedTarget,bool& finished) noex
     if(leg_.position<0.0-tolerance||leg_.position>leg_.length+tolerance)return false;
     leg_.position=(std::max)(0.0,(std::min)(leg_.length,leg_.position));
     return EvaluateLeg();
+}
+inline void Cycle::ClearShortRetreatBoundary() noexcept
+{ shortRetreatBoundary_=ShortRetreatBoundaryState{}; }
+inline bool Cycle::ObserveShortRetreatBoundary(const Input& input,std::uint64_t deltaUs) noexcept
+{
+    const Phase phase=feedback_.phase;
+    const bool nominal=gap_.enabled&&!feedback_.flushActive&&
+        (MachiningWorkPhase(phase)||phase==Phase::GapHistory);
+    const bool returnWork=phase==Phase::ReturnGapMachining&&!returnGapWork_.washing;
+    const bool returnControl=ReturnGapControlActive();
+    const bool boundary=request_.physicalZManual&&gap_.enabled&&gap_.shortRetreatBoundaryTimeoutUs&&
+        input.qualifiedShort&&input.gapValid&&std::isfinite(input.signedGapSpeedMmMin)&&
+        input.signedGapSpeedMmMin<0.0&&!input.hold&&!feedback_.holdActive&&!feedback_.held&&
+        !recovery_.active&&!primitivePaused_&&!machiningTime_.totalExpired&&
+        !returnGapAwaitingSend_&&(nominal||returnWork||returnControl)&&
+        leg_.position==0.0&&leg_.speed==0.0&&output_.commandMCS==leg_.start&&
+        !CanEnterGapHistory()&&!CanReturnGapPrevious()&&input.physicalSettled&&
+        input.zeroFinalSend&&input.tick>0ULL&&input.zeroSendTick==input.tick-1ULL&&
+        AtCommand(input.actualMCS);
+    if(!boundary){ClearShortRetreatBoundary();return true;}
+    auto& state=shortRetreatBoundary_;
+    // The first fully proved stationary callback starts the interval. A
+    // skipped physical callback cannot contribute unobserved dwell credit.
+    if(!state.waiting||state.lastTick==0ULL||input.tick-state.lastTick!=1ULL){
+        state.startUs=input.nowUs;state.elapsedUs=0ULL;state.waiting=true;
+    }else{
+        const auto remaining=gap_.shortRetreatBoundaryTimeoutUs-state.elapsedUs;
+        state.elapsedUs+=(std::min)(deltaUs,remaining);
+    }
+    state.lastTick=input.tick;
+    if(state.elapsedUs<gap_.shortRetreatBoundaryTimeoutUs)return true;
+    // Position, physical settle and the immediately preceding complete zero
+    // send are already proved. Retain evidence while retiring this parent.
+    Fail(Fault::ShortRetreatBoundaryTimeout,false);return false;
 }
 inline bool Cycle::StartBrake(Phase phase) noexcept
 {
@@ -1663,7 +1985,7 @@ inline void Cycle::StartSettle(Phase phase,SettleAction action,const Input& inpu
     // EDM329: a retained B2 HOLD can finish its final brake step here. Seal
     // that stopped path station before changing to HoldSettle; otherwise
     // the command is at the stop while feedback retains the previous tick.
-    const bool retainedPathHold=feedback_.phase==Phase::FlushHoldBrake&&request_.retreatMode==2U&&
+    const bool retainedPathHold=feedback_.phase==Phase::FlushHoldBrake&&EffectiveFlushRouteMode()==2U&&
         feedback_.flushActive&&feedback_.flushCheckpointSaved;
     if(feedback_.phase==Phase::FlushPathRetreat||feedback_.phase==Phase::FlushPathReturn||retainedPathHold)
     {
@@ -1676,9 +1998,9 @@ inline void Cycle::StartSettle(Phase phase,SettleAction action,const Input& inpu
     leg_.speed=0.0;leg_.accelerationNow=0.0;
     output_.velocityNative.fill(0.0);output_.accelerationNative.fill(0.0);RefreshOutput();
 }
-inline bool Cycle::Settled(const Input& input,double dt) noexcept
+inline bool Cycle::Settled(const Input& input,double dt,double elapsedDt) noexcept
 {
-    settleElapsed_+=dt;
+    settleElapsed_+=elapsedDt;
     if(settleElapsed_>request_.settleTimeoutSeconds) {Fail(Fault::SettleTimeout);return false;}
     const bool proof=input.tick>settleTick_ && input.physicalSequence>settlePhysical_ &&
         input.physicalSettled && input.zeroFinalSend && input.zeroSendTick>=settleTick_ &&
@@ -1701,6 +2023,26 @@ inline bool Cycle::Settled(const Input& input,double dt) noexcept
 }
 inline void Cycle::NextNominal(const Input& input) noexcept
 {
+    const bool perimeter=orbitInspection_.active&&feedback_.nominalPhase==Phase::Orbit&&
+        request_.physicalZManual&&EffectiveFlushRouteMode()==4U&&
+        request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+        NCG76OrbitContour::ModeP(request_.geometry)==11U&&
+        !NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry);
+    const auto& geometry=request_.geometry;
+    const bool joined=NCG76SphereRuntimeGeometry::HasJoinedBottomContour(geometry);
+    const Phase nominal=feedback_.nominalPhase;
+    const bool atGrowthEnd=joined&&nominal==Phase::ContourNominal&&
+        feedback_.layerIndex+2U==NCG76OrbitContour::NominalLegCountFor(geometry);
+    const bool atLapEnd=joined&&(nominal==Phase::Orbit||(nominal==Phase::ContourFinish&&
+        feedback_.layerIndex+1U==NCG76OrbitContour::FinishLegCount(geometry)));
+    if(perimeter||atGrowthEnd||atLapEnd){
+        if(!gap_.enabled||!input.gapValid||!std::isfinite(input.signedGapSpeedMmMin))
+        {Fail(Fault::SourceLost);return;}
+        // A nonpositive GAP at the seam still owns motion along this very arc.
+        // Leave the ledger open until a fresh forward endpoint is proved.
+        if(input.signedGapSpeedMmMin<=0.0){feedback_.phase=nominal;RefreshOutput();return;}
+    }
+    previousInspectionLap_=false;
     // Only a normal forward leg which has completed its ordinary physical
     // stop proof becomes history. HOLD/flush/replayed motion never replaces it.
     if(gap_.crossLegRetreatEnabled&&(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere||
@@ -1710,6 +2052,22 @@ inline void Cycle::NextNominal(const Input& input) noexcept
             leg_.position==leg_.length&&leg_.length>0.0;
         if(previousLegValid_)
         {previousLeg_=leg_;previousPhase_=feedback_.nominalPhase;previousLayer_=feedback_.layerIndex;}
+    }
+    if(atGrowthEnd||atLapEnd){
+        if(orbitInspection_.active){
+            if(!atLapEnd){Fail(Fault::Numeric);return;}
+            FinishOrbitInspectionCircle();
+            if(!output_.faulted)CompleteOrbitInspectionSweep(input,true);
+        }else if(request_.additionalUs&&!machiningTime_.additionalSatisfied){
+            machiningTime_.additionalStarted=machiningTime_.additionalSweeping=true;
+            machiningTime_.additionalPause=NCMachiningTime::PauseReason::Qualification;
+            (void)StartJoinedBottomLap(input);
+        }else if(request_.orbitInspectionRounds){
+            (void)BeginOrbitInspectionSweep(input,true);
+        }else{
+            feedback_.layerIndex=0U;(void)StartNominal(Phase::ReturnCenter);
+        }
+        return;
     }
     if(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour){
         if(feedback_.nominalPhase==Phase::ContourNominal){
@@ -1727,7 +2085,9 @@ inline void Cycle::NextNominal(const Input& input) noexcept
         }
         if(feedback_.nominalPhase==Phase::ContourFinish){
             const unsigned finishLegCount=NCG76OrbitContour::FinishLegCount(request_.geometry);
-            if(!NCG76OrbitContour::IsStraightSideContour(request_.geometry)||finishLegCount<3U||finishLegCount>12U||
+            const bool restricted=NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry);
+            if(!NCG76OrbitContour::IsStraightSideContour(request_.geometry)||
+               (restricted?(finishLegCount<1U||finishLegCount>56U):(finishLegCount<3U||finishLegCount>12U))||
                feedback_.layerIndex>=finishLegCount)
             {Fail(Fault::Numeric);return;}
             if(feedback_.layerIndex+1U<finishLegCount){
@@ -1736,7 +2096,13 @@ inline void Cycle::NextNominal(const Input& input) noexcept
             if(orbitInspection_.active)FinishOrbitInspectionCircle();
             feedback_.layerIndex=0U;(void)StartNominal(Phase::ReturnCenter);return;
         }
-        if(feedback_.nominalPhase==Phase::Orbit){if(orbitInspection_.active)FinishOrbitInspectionCircle();(void)StartNominal(Phase::ReturnCenter);return;}
+        if(feedback_.nominalPhase==Phase::Orbit){
+            if(orbitInspection_.active){
+                FinishOrbitInspectionCircle();if(output_.faulted)return;
+                if(perimeter){CompleteOrbitInspectionSweep(input,true);return;}
+            }
+            (void)StartNominal(Phase::ReturnCenter);return;
+        }
         if(feedback_.nominalPhase==Phase::ReturnCenter){CompleteContourWithAdditional(input);return;}
         Fail(Fault::Numeric);return;
     }
@@ -1753,9 +2119,15 @@ inline void Cycle::NextNominal(const Input& input) noexcept
     case Phase::InitialRetreat:(void)StartNominal(Phase::CircleEntry);break;
     case Phase::CircleEntry:(void)StartNominal(Phase::Orbit);break;
     case Phase::Orbit:
+        if(NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry)&&
+           leg_.boundaryPiece+1U<NCG76SphereRuntimeGeometry::QuadrantPieceCount(request_.geometry)){
+            (void)StartBoundaryPiece(Phase::Orbit,leg_.boundaryPiece+1U);return;
+        }
         if(orbitInspection_.active)FinishOrbitInspectionCircle();
         else if(request_.orbitInspectionRounds&&!machiningTime_.additionalSweeping){
-            orbitInspection_.expectedLength+=leg_.length;++orbitInspection_.expectedCircles;
+            orbitInspection_.expectedLength+=NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry)?
+                NCG76SphereRuntimeGeometry::QuadrantPathLength(request_.geometry,feedback_.layerIndex):leg_.length;
+            ++orbitInspection_.expectedCircles;
         }
         (void)StartNominal(Phase::ReturnCenter);break;
     case Phase::ReturnCenter:(void)StartNominal(Phase::AdvanceCenter);break;
@@ -1778,7 +2150,7 @@ inline void Cycle::CapturePrimitiveHold(const Input& input) noexcept
     // The current leg remains persistent storage throughout this hold. Its
     // exact stopped scalar cursor and analytic arc angles are never replaced
     // with an excursion to the block's start or a straight return chord.
-    if(!feedback_.flushCheckpointSaved){
+    if(!feedback_.flushCheckpointSaved&&!returnGapWork_.active){
         savedLeg_=leg_;savedPhase_=feedback_.nominalPhase;
         savedAnchor_=savedCenter_=output_.commandMCS;
     }
@@ -1824,6 +2196,10 @@ inline double Cycle::NextFlushHeight(bool& deep,std::uint64_t& ordinal) const no
 }
 inline void Cycle::BeginFlush(const Input& input) noexcept
 {
+    returnGapLatched_=historyReturnContact_=false;
+    if(returnGapWork_.active&&feedback_.phase==Phase::ReturnGapMachining){
+        returnGapWork_.washing=true;returnGapWork_.previousFlushHighWater=flushHighWater_;
+    }
     // Freeze the successful-completion ordinal and exact chosen height before
     // braking. HOLD/abandon retains this evidence but never advances count.
     feedback_.flushSelectedHeightMm=NextFlushHeight(feedback_.flushDeepActive,feedback_.flushOrdinal);
@@ -1836,7 +2212,19 @@ inline void Cycle::BeginFlush(const Input& input) noexcept
 }
 inline bool Cycle::FlushDistanceAvailable() const noexcept
 {
-    if(request_.retreatMode!=2U)return true;
+    // A late criterion edit can reopen an inspection after terminal center proof.
+    // Its return to the rim has no ordinary forward working-path flush station.
+    if(NCG76SphereRuntimeGeometry::HasJoinedBottomContour(request_.geometry)&&
+       feedback_.nominalPhase==Phase::CircleEntry)return false;
+    if(returnGapWork_.active&&feedback_.phase==Phase::ReturnGapMachining){
+        const double stop=leg_.position+0.5*leg_.speed*(std::fabs(leg_.speed)/leg_.deceleration);
+        const double tolerance=8.0*(std::max)(LegCoordinateError(),request_.geometry.arithmeticErrorBoundMm);
+        const bool priorLift=CenterReturnWashEnabled()&&CenterReturnWashRouteValid()&&
+            returnGapWork_.returnPhase==Phase::FlushFromCenter&&flushWaypoint_!=flushTop_;
+        return !returnGapWork_.washing&&std::isfinite(stop)&&stop<=leg_.length+tolerance&&
+            (stop>tolerance||(priorLift&&stop>=-tolerance));
+    }
+    if(EffectiveFlushRouteMode()!=2U)return true;
     if(leg_.speed<0.0||!(leg_.length>0.0))return false;
     double station=0.0;
     const auto stage=feedback_.nominalPhase==Phase::ContourNominal?NCG76SphereRetreat::Stage::ContourNominal:
@@ -1846,7 +2234,21 @@ inline bool Cycle::FlushDistanceAvailable() const noexcept
     bool deep=false;std::uint64_t ordinal=0ULL;
     const double height=NextFlushHeight(deep,ordinal);
     return NCG76SphereRetreat::Station(request_.geometry,stage,feedback_.layerIndex,
-        leg_.position/leg_.length,station)&&station>=height;
+        leg_.position/leg_.length,station,feedback_.nominalPhase==Phase::Orbit?leg_.boundaryPiece:NCG76SphereRetreat::NoPiece)&&station>=height;
+}
+inline bool Cycle::HistoryCenterFlushAvailable(const Leg& historyLeg) const noexcept
+{
+    const auto mode=EffectiveFlushRouteMode();
+    // Only an exact same-parent contour seam supplies the preceding segment's
+    // center and a preserved forward cursor for this B3/B4 route.
+    return request_.physicalZManual&&
+        request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+        (mode==3U||mode==4U)&&feedback_.gapHistoryActive&&!previousPrimitiveLegActive_&&
+        previousLegValid_&&previousPhase_==Phase::ContourNominal&&
+        feedback_.nominalPhase==Phase::ContourNominal&&previousLayer_+1U==feedback_.layerIndex&&
+        historyLeg.start==previousLeg_.start&&historyLeg.end==previousLeg_.end&&
+        historyLeg.length==previousLeg_.length&&!historyLeg.circle&&
+        historyNominalLeg_.position==0.0&&historyLeg.end==historyNominalLeg_.start;
 }
 inline double Cycle::FlushRampTime(bool acceleration,bool circle,const Native6& direction) const noexcept
 {
@@ -1916,16 +2318,13 @@ inline bool Cycle::StartFlushPathLeg(bool reverse) noexcept
     if(!reverse&&finish==feedback_.flushAnchorStationMm)end=savedAnchor_;
     flushPathLegStart_=start;flushPathLegEnd_=finish;
     const auto phase=reverse?Phase::FlushPathRetreat:Phase::FlushPathReturn;
-    const bool primitiveArc=request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Arc;
-    if(span.stage!=Stage::Orbit&&!primitiveArc)return StartFlushLine(end,phase);
-    NCG76SphereRuntimeGeometry::Layer layer{};
-    if((!primitiveArc&&!NCG76SphereRuntimeGeometry::LayerAt(request_.geometry,span.layer,layer))||!InsideTravel(end))
-    {Fail(Fault::Numeric);return false;}
-    const double arcAngle=primitiveArc?request_.geometry.arcSweepRad:NCG76SphereRuntimeGeometry::TwoPi;
-    const double arcRadius=primitiveArc?request_.geometry.radiusMm:layer.radiusMm;
-    Leg next{};next.circle=true;next.flushAxisLimits=true;next.circleLayer=span.layer;next.start=output_.commandMCS;next.end=end;
-    next.center=center;next.circleStartAngle=from*arcAngle;
-    next.circleEndAngle=to*arcAngle;
+    double angleStart=0.0,angleEnd=0.0,arcRadius=0.0;unsigned circleLayer=0U;
+    if(!ArcParameters(request_.geometry,span,angleStart,angleEnd,arcRadius,circleLayer))return StartFlushLine(end,phase);
+    if(!InsideTravel(end)){Fail(Fault::Numeric);return false;}
+    Leg next{};next.circle=true;next.flushAxisLimits=true;next.circleLayer=circleLayer;
+    next.boundaryPiece=span.pieceIndex;next.start=output_.commandMCS;next.end=end;
+    next.center=center;next.circleStartAngle=angleStart+from*(angleEnd-angleStart);
+    next.circleEndAngle=angleStart+to*(angleEnd-angleStart);
     next.length=std::fabs(to-from)*span.length;
     const double legacyBudget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
     const double radialSpeed=std::sqrt(legacyBudget)*std::sqrt(arcRadius);
@@ -1939,19 +2338,24 @@ inline bool Cycle::StartFlushPathLeg(bool reverse) noexcept
 }
 inline void Cycle::CaptureFlush(const Input& input) noexcept
 {
+    if(returnGapWork_.active&&returnGapWork_.washing){CaptureReturnGapWash(input);return;}
+    const bool history=feedback_.gapHistoryActive;
+    if(history&&!HistoryCenterFlushAvailable(leg_)){Fail(Fault::Numeric);return;}
     // Stop evidence, never the earlier observer candidate, seals this anchor.
-    savedLeg_=leg_;savedPhase_=feedback_.nominalPhase;savedAnchor_=output_.commandMCS;
+    const unsigned layer=history?previousLayer_:feedback_.layerIndex;
+    savedLeg_=leg_;savedPhase_=history?previousPhase_:feedback_.nominalPhase;savedAnchor_=output_.commandMCS;
     savedCenter_=(savedPhase_==Phase::CircleEntry||savedPhase_==Phase::Orbit||savedPhase_==Phase::ContourFinish||savedPhase_==Phase::ReturnCenter)
         ?leg_.center:savedAnchor_;
     feedback_.flushCheckpointSaved=true;flushRouteIndex_=0U;
-    if(request_.retreatMode==2U){
+    if(EffectiveFlushRouteMode()==2U){
         const auto stage=savedPhase_==Phase::ContourNominal?NCG76SphereRetreat::Stage::ContourNominal:
             savedPhase_==Phase::ContourFinish?NCG76SphereRetreat::Stage::ContourFinish:
             static_cast<NCG76SphereRetreat::Stage>(static_cast<unsigned>(savedPhase_)-
                 static_cast<unsigned>(Phase::InitialDepth));
         double station=0.0;
         if(!Detail::ResolveStoppedFlushStation(request_.geometry,stage,feedback_.layerIndex,
-            savedLeg_.position,savedLeg_.length,savedAnchor_,feedback_.flushSelectedHeightMm,station)||
+                savedLeg_.position,savedLeg_.length,savedAnchor_,feedback_.flushSelectedHeightMm,station,
+                savedPhase_==Phase::Orbit?savedLeg_.boundaryPiece:NCG76SphereRetreat::NoPiece)||
             station<feedback_.flushSelectedHeightMm)
         {Fail(Fault::Numeric);return;}
         feedback_.flushAnchorStationMm=feedback_.flushPathStationMm=station;
@@ -1962,14 +2366,44 @@ inline void Cycle::CaptureFlush(const Input& input) noexcept
         {Fail(Fault::Numeric);return;}
         (void)StartFlushPathLeg(true);return;
     }
-    flushTop_=request_.retreatMode<=1U?savedAnchor_:savedCenter_;
     Point3 liftDirection=request_.geometry.axis;
-    if(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Arc&&request_.retreatMode==0U){
+    const bool contourCenter=request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+        (EffectiveFlushRouteMode()==3U||EffectiveFlushRouteMode()==4U);
+    if(contourCenter){
+        const auto& geometry=request_.geometry;
+        if(!NCG76OrbitContour::CenterFlushAxis(geometry,liftDirection))
+        {Fail(Fault::InvalidRequest);return;}
+        if(savedPhase_==Phase::ContourNominal){
+            // Leg.center is evaluated at the segment end. Seal the actual
+            // center only after braking to the measured nominal station.
+            if(!Detail::Positive(savedLeg_.length)||!NCG76OrbitContour::NominalCenterAt(geometry,
+                layer,savedLeg_.position/savedLeg_.length,savedCenter_))
+            {Fail(Fault::Numeric);return;}
+            // A center-only entry has identically zero radial displacement.
+            if(NCG76OrbitContour::IsCenterApproachLeg(geometry,layer))savedCenter_=savedAnchor_;
+        }else if(savedPhase_==Phase::CircleEntry||savedPhase_==Phase::Orbit||savedPhase_==Phase::ContourFinish){
+            savedCenter_=geometry.endMCS;
+        }else{Fail(Fault::InvalidRequest);return;}
+        Point3 radial{};
+        for(unsigned a=0U;a<3U;++a)radial[a]=savedAnchor_[a]-savedCenter_[a];
+        const double radius=Detail::Norm(radial);
+        // The admitted native target axis may carry a measured basis
+        // roundoff. Bound its actual projection at R, plus coordinate arithmetic.
+        const double axialBudget=geometry.arithmeticErrorBoundMm+geometry.radiusMm*std::hypot(
+            NCG76SphereRuntimeGeometry::Detail::Dot(geometry.u,liftDirection),
+            NCG76SphereRuntimeGeometry::Detail::Dot(geometry.v,liftDirection));
+        if(!NCG76OrbitContour::Detail::SameFixed(savedAnchor_,savedCenter_)||!InsideTravel(savedCenter_)||
+           !std::isfinite(radius)||radius>geometry.radiusMm+geometry.arithmeticErrorBoundMm||
+           std::fabs(NCG76SphereRuntimeGeometry::Detail::Dot(radial,liftDirection))>axialBudget)
+        {Fail(Fault::Numeric);return;}
+    }
+    flushTop_=EffectiveFlushRouteMode()<=1U?savedAnchor_:savedCenter_;
+    if(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Arc&&EffectiveFlushRouteMode()==0U){
         Point8 nominal{};Point3 curvature{};
         if(!NCG76SphereRuntimeGeometry::NominalAt(request_.geometry,savedLeg_.position/savedLeg_.length,
             nominal,liftDirection,curvature)){Fail(Fault::Numeric);return;}
     }
-    if(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&request_.retreatMode==0U){
+    if(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&EffectiveFlushRouteMode()==0U){
         liftDirection=savedLeg_.direction;
         if(savedLeg_.circle){
             Point8 point{};Point3 curvature{};
@@ -1981,7 +2415,7 @@ inline void Cycle::CaptureFlush(const Input& input) noexcept
         }
     }
     if(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line&&
-       (request_.retreatMode==0U||request_.retreatMode==3U||request_.retreatMode==4U)){
+       (EffectiveFlushRouteMode()==0U||EffectiveFlushRouteMode()==3U||EffectiveFlushRouteMode()==4U)){
         // G01 B3/B4 have an exact zero center offset. Keep the canonical
         // anchor for their coalesced route and E20 outbound-distance origin.
         flushWaypoint_=savedAnchor_;
@@ -2004,7 +2438,7 @@ inline void Cycle::CaptureFlush(const Input& input) noexcept
     }
     Point3 actualLift{},error{};
     for(unsigned a=0U;a<3U;++a){
-        const double lift=request_.retreatMode==1U?(a==2U?feedback_.flushSelectedHeightMm:0.0):
+        const double lift=EffectiveFlushRouteMode()==1U?(a==2U?feedback_.flushSelectedHeightMm:0.0):
             -liftDirection[a]*feedback_.flushSelectedHeightMm;
         const double baseline=flushTop_[a];flushTop_[a]=baseline+lift;
         actualLift[a]=flushTop_[a]-baseline;error[a]=actualLift[a]-lift;
@@ -2012,16 +2446,16 @@ inline void Cycle::CaptureFlush(const Input& input) noexcept
     const double budget=(std::min)(request_.geometry.arithmeticErrorBoundMm,feedback_.flushSelectedHeightMm/64.0);
     if(!InsideTravel(flushTop_)||!Detail::Finite(error)||!Detail::Positive(Detail::Norm(actualLift))||Detail::Norm(error)>budget)
     {Fail(Fault::TravelLimit);return;}
-    if(request_.retreatMode<=1U){(void)StartFlushLine(flushTop_,Phase::FlushLift);return;}
+    if(EffectiveFlushRouteMode()<=1U){(void)StartFlushLine(flushTop_,Phase::FlushLift);return;}
     flushWaypoint_=savedCenter_;
-    if(request_.retreatMode==4U){
+    if(EffectiveFlushRouteMode()==4U){
         Point3 radial{};for(unsigned a=0U;a<3U;++a)radial[a]=savedAnchor_[a]-savedCenter_[a];
         double radius=Detail::Norm(radial);
         if(!std::isfinite(radius)||radius>feedback_.flushSelectedHeightMm+budget){Fail(Fault::Numeric);return;}
         // H==r has one apex. Coalesce only within the admitted fixed physical
         // arithmetic budget; a floating norm must not invent an extra tiny leg.
         if(std::fabs(feedback_.flushSelectedHeightMm-radius)<=budget)radius=feedback_.flushSelectedHeightMm;
-        for(unsigned a=0U;a<3U;++a)flushWaypoint_[a]-=request_.geometry.axis[a]*radius;
+        for(unsigned a=0U;a<3U;++a)flushWaypoint_[a]-=liftDirection[a]*radius;
     }
     if(!InsideTravel(flushWaypoint_)){Fail(Fault::TravelLimit);return;}
     // Coalesce exact zero legs; every nonzero corner still earns a fresh dwell.
@@ -2033,7 +2467,8 @@ inline void Cycle::CaptureFlush(const Input& input) noexcept
 }
 inline void Cycle::NextFlushLeg(const Input& input) noexcept
 {
-    if(request_.retreatMode==2U){
+    if(returnGapWork_.active&&returnGapWork_.washing){ContinueReturnGapMachining(input);return;}
+    if(EffectiveFlushRouteMode()==2U){
         feedback_.flushPathStationMm=flushPathLegEnd_;
         if(flushRouteIndex_==0U){
             if(feedback_.flushPathStationMm==flushPathTarget_)flushRouteIndex_=1U;
@@ -2042,7 +2477,7 @@ inline void Cycle::NextFlushLeg(const Input& input) noexcept
         if(feedback_.flushPathStationMm!=feedback_.flushAnchorStationMm){(void)StartFlushPathLeg(false);return;}
         settleAction_=SettleAction::RestoreAfterFlush;ContinueAfterSettle(input);return;
     }
-    if(request_.retreatMode<=1U){
+    if(EffectiveFlushRouteMode()<=1U){
         if(flushRouteIndex_==0U){flushRouteIndex_=1U;(void)StartFlushLine(savedAnchor_,Phase::FlushReturn);return;}
         settleAction_=SettleAction::RestoreAfterFlush;ContinueAfterSettle(input);return;
     }
@@ -2087,9 +2522,34 @@ inline bool Cycle::CanEnterGapHistory() const noexcept
        previousLeg_.speed!=0.0||previousLeg_.position!=previousLeg_.length||
        previousLeg_.end!=leg_.start||output_.commandMCS!=leg_.start)return false;
     if(feedback_.previousParentHistoryReady)
-        return request_.retreatMode==2U&&feedback_.nominalPhase==Phase::InitialDepth&&
+        return EffectiveFlushRouteMode()==2U&&feedback_.nominalPhase==Phase::InitialDepth&&
             request_.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere;
-    if(previousLeg_.circle)return false;
+    const auto& geometry=request_.geometry;
+    const bool firstPerimeterPiece=feedback_.layerIndex==0U&&
+        (feedback_.nominalPhase==Phase::Orbit||feedback_.nominalPhase==Phase::ContourFinish);
+    const bool directSeam=firstPerimeterPiece&&NCG76SphereRuntimeGeometry::HasJoinedBottomContour(geometry);
+    if(directSeam){
+        // NextNominal saved the actually completed predecessor. At the first
+        // rim entry this is the last outward segment, never the removed spoke.
+        if(!previousInspectionLap_&&previousPhase_==Phase::ContourNominal)
+            return previousLayer_+1U==Detail::NominalWorkEndIndex(geometry)&&!previousLeg_.circle;
+        // After the next turn begins, the preceding polygon/sector piece
+        // ends at this same seam. Complete circles get the arc proof below.
+        if(previousInspectionLap_&&feedback_.nominalPhase==Phase::ContourFinish&&previousPhase_==Phase::ContourFinish)
+            return previousLayer_+1U==NCG76OrbitContour::FinishLegCount(geometry);
+    }
+    if(previousLeg_.circle&&!NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry)){
+        // A new P11 inspection lap can directly follow one acknowledged full
+        // circle. Its only predecessor at the seam is that same rim, ending
+        // at the new lap's exact start. Other full circles keep their fence.
+        return previousInspectionLap_&&(directSeam||(orbitInspection_.active&&orbitInspection_.circleOpen))&&
+            previousPhase_==Phase::Orbit&&feedback_.nominalPhase==Phase::Orbit&&
+            previousLayer_==feedback_.layerIndex&&leg_.circle&&
+            previousLeg_.circleLayer==leg_.circleLayer&&previousLeg_.center==leg_.center&&
+            previousLeg_.start==leg_.start&&previousLeg_.end==leg_.end&&
+            previousLeg_.length==leg_.length&&previousLeg_.circleStartAngle==leg_.circleStartAngle&&
+            previousLeg_.circleEndAngle==leg_.circleEndAngle;
+    }
     if(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
        feedback_.nominalPhase==Phase::ContourNominal)
         return feedback_.layerIndex>0U&&feedback_.layerIndex<Detail::NominalWorkEndIndex(request_.geometry)&&
@@ -2103,8 +2563,13 @@ inline bool Cycle::CanEnterGapHistory() const noexcept
             feedback_.layerIndex<NCG76OrbitContour::FinishLegCount(request_.geometry)&&
             (feedback_.layerIndex==0U?(previousPhase_==Phase::CircleEntry&&previousLayer_==0U):
                 previousPhase_==Phase::ContourFinish&&previousLayer_+1U==feedback_.layerIndex);
-    if(feedback_.nominalPhase==Phase::Orbit)
+    if(feedback_.nominalPhase==Phase::Orbit){
+        if(NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry)&&previousLayer_==feedback_.layerIndex&&
+           previousPhase_==Phase::Orbit)
+            return leg_.boundaryPiece!=NCG76SphereRetreat::NoPiece&&
+                previousLeg_.boundaryPiece!=NCG76SphereRetreat::NoPiece&&previousLeg_.boundaryPiece+1U==leg_.boundaryPiece;
         return previousPhase_==Phase::CircleEntry&&previousLayer_==feedback_.layerIndex;
+    }
     if(feedback_.nominalPhase==Phase::CircleEntry)
         return feedback_.layerIndex==0U?
             previousPhase_==Phase::InitialRetreat&&previousLayer_==0U:
@@ -2114,7 +2579,7 @@ inline bool Cycle::CanEnterGapHistory() const noexcept
 inline bool Cycle::SeedPreviousPrimitive(const NCG76SphereRuntimeGeometry::Geometry& geometry) noexcept
 {
     using K=NCG76SphereRuntimeGeometry::Kind;
-    if(!gap_.enabled||!gap_.crossLegRetreatEnabled||request_.retreatMode!=2U||
+    if(!gap_.enabled||!gap_.crossLegRetreatEnabled||EffectiveFlushRouteMode()!=2U||
        (request_.geometry.kind!=K::Line&&request_.geometry.kind!=K::Arc)||
        !Detail::Positive(request_.geometry.travelMm)||
        (geometry.kind!=K::Line&&geometry.kind!=K::Arc)||!Detail::Positive(geometry.travelMm)||
@@ -2214,13 +2679,20 @@ inline void Cycle::ContinueAfterSettle(const Input& input) noexcept
     case SettleAction::CaptureFlush:CaptureFlush(input);break;
     case SettleAction::FlushReturn:(void)StartLine(savedAnchor_,Phase::FlushReturn,flush_.feedMmMin);break;
     case SettleAction::NextFlushLeg:NextFlushLeg(input);break;
+    case SettleAction::ReturnGapContinue:ContinueReturnGapMachining(input);break;
+    case SettleAction::ReturnGapPrevious:ContinueReturnGapPrevious(input);break;
     case SettleAction::RestoreAfterFlush:
         if((finish_.forcedFlush&&feedback_.finishForcedCompletedCount==(std::numeric_limits<std::uint64_t>::max)())||
            (!finish_.forcedFlush&&feedback_.flushCount==(std::numeric_limits<unsigned>::max)())) {Fail(Fault::Numeric);break;}
+        if(feedback_.gapHistoryActive&&(output_.commandMCS!=savedAnchor_||
+           savedLeg_.end!=historyNominalLeg_.start)){Fail(Fault::Numeric);break;}
         leg_=savedLeg_;leg_.speed=0.0;leg_.accelerationNow=0.0;
         if(!StartProfile(leg_)) {Fail(Fault::Numeric);break;}
-        output_.commandMCS=savedAnchor_;feedback_.nominalPhase=savedPhase_;feedback_.phase=savedPhase_;
+        output_.commandMCS=savedAnchor_;
+        if(feedback_.gapHistoryActive)feedback_.phase=Phase::GapHistory;
+        else feedback_.phase=feedback_.nominalPhase=savedPhase_;
         feedback_.flushActive=false;feedback_.flushCheckpointSaved=false;
+        returnGapLatched_=historyReturnContact_=false;
         feedback_.flushOrigin=static_cast<std::uint8_t>(FlushOrigin::None);
         if(finish_.forcedFlush){
             finish_.forcedFlush=false;finish_.returnedPending=true;++feedback_.finishForcedCompletedCount;
@@ -2276,11 +2748,13 @@ inline bool Cycle::Begin(const Request& request,const Input& input,const FlushCo
        frozenGap.completedFlushOffset>(std::numeric_limits<std::uint64_t>::max)()-
             static_cast<std::uint64_t>((std::numeric_limits<unsigned>::max)())-1ULL||
        ((frozen.additionalUs||frozen.orbitInspectionRounds)&&(!frozenGap.enabled||frozen.geometry.travelMm<=0.0))||
-       (frozen.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+       ((frozen.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||IsPhysicalOrbit(frozen))&&
            (!frozenGap.enabled||(input.gapValid&&!std::isfinite(input.signedGapSpeedMmMin))))||
        !ValidateFlushConfig(frozen,frozenFlush) ||
        !input.tick || !input.nowUs || !input.physicalSequence ||
        !Detail::Finite(input.actualMCS)) {Fail(Fault::InvalidRequest,false);return false;}
+    if(frozen.physicalZManual&&(frozen.additionalUs||frozen.orbitInspectionRounds))
+        NCG76SphereRuntimeGeometry::SelectJoinedBottomContour(request_.geometry,frozen.retreatMode);
     if(frozenGap.previousPrimitive&&!SeedPreviousPrimitive(*frozenGap.previousPrimitive))
         {Fail(Fault::InvalidRequest,false);return false;}
     if(input.cancel){Fail(Fault::Cancelled,false);return false;}
@@ -2294,6 +2768,11 @@ inline bool Cycle::Begin(const Request& request,const Input& input,const FlushCo
     if(frozen.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line&&frozen.geometry.travelMm==0.0){
         StartSettle(Phase::Settle,SettleAction::Complete,input);
         if(input.hold)BeginHold(input);
+    }else if(input.hold&&IsPhysicalOrbit(request_)){
+        // Before optional route configuration, only a proved stop is available.
+        StartSettle(Phase::Settle,SettleAction::BeginNominal,input);
+        recovery_.enabled=true;
+        if(!BeginRecoveryHold(input))return false;
     }else if(input.hold)BeginHold(input);
     else StartSettle(Phase::Settle,SettleAction::BeginNominal,input);
     return !output_.faulted;
@@ -2302,18 +2781,15 @@ inline bool Cycle::Begin(const Request& request,const Input& input,const FlushCo
 // Geometry, E5/flush ordinals and user machining timers never advance here.
 inline bool Cycle::CanQuarantinePhysicalLine() const noexcept
 {
+    // The prior active session owns the entire checkpoint, including nested
+    // return washes, HOLD detours, finish verification and H/L accounting.
+    // Quarantine just freezes this checkpoint. It never advances any phase.
     return initialized_ && output_.active && !output_.faulted && !output_.complete &&
-        request_.physicalZManual && request_.parameterFeeds && request_.retreatMode == 0U &&
-        request_.geometry.kind == NCG76SphereRuntimeGeometry::Kind::Line &&
-        request_.totalLimitUs == 0ULL && request_.additionalUs == 0ULL &&
-        feedback_.phase == Phase::InitialDepth && feedback_.nominalPhase == Phase::InitialDepth &&
-        feedback_.fault == Fault::None && gap_.enabled &&
-        !feedback_.holdActive && !feedback_.held && !feedback_.flushActive &&
-        !feedback_.flushCheckpointSaved && !feedback_.gapHistoryActive &&
-        !feedback_.previousParentHistoryActive && !feedback_.finishActive &&
-        feedback_.finishRequiredCount == 0U && !recovery_.active && !primitivePaused_ &&
-        std::isfinite(leg_.speed) && leg_.speed >= 0.0 &&
-        std::isfinite(leg_.position) && leg_.position >= 0.0 && leg_.position < leg_.length;
+        request_.physicalZManual && (request_.parameterFeeds || IsPhysicalOrbit(request_)) &&
+        gap_.enabled && feedback_.fault==Fault::None &&
+        feedback_.phase!=Phase::FaultBrake && feedback_.phase!=Phase::FaultSettle &&
+        std::isfinite(leg_.speed) && std::isfinite(leg_.position) && std::isfinite(leg_.length) &&
+        leg_.position>=0.0 && leg_.position<=leg_.length;
 }
 // Read-only watchdog check for every quarantined callback. Repeated reads do
 // not accumulate elapsed time; Requalify remains the sole baseline mutation.
@@ -2321,13 +2797,15 @@ inline bool Cycle::CanRemainTransportPaused(std::uint64_t nowUs) const noexcept
 {
     if (!CanQuarantinePhysicalLine() || !lastNowUs_ || nowUs < lastNowUs_ ||
         !std::isfinite(elapsed_) || elapsed_ < 0.0) return false;
-    const double elapsed=elapsed_+static_cast<double>(nowUs-lastNowUs_)*1e-6;
-    return std::isfinite(elapsed) && elapsed<=request_.maximumCycleSeconds;
+    const double pauseSeconds=static_cast<double>(nowUs-lastNowUs_)*1e-6;
+    const double elapsed=elapsed_+pauseSeconds;
+    return std::isfinite(elapsed) && elapsed<=request_.maximumCycleSeconds &&
+        (!Detail::IsSettling(feedback_.phase) || settleElapsed_+pauseSeconds<=request_.settleTimeoutSeconds);
 }
 inline bool Cycle::RequalifyPhysicalLine(const Input& fresh,std::uint64_t maxTransportGapUs) noexcept
 {
     if (!maxTransportGapUs || maxTransportGapUs > 5000000ULL || !CanQuarantinePhysicalLine() || !fresh.sourceValid || !fresh.pdoValid ||
-        !fresh.powerInhibited || fresh.cancel || fresh.hold ||
+        !fresh.powerInhibited || fresh.cancel || (fresh.hold && !lastHoldLevel_) ||
         fresh.holdSequence != lastHold_ || fresh.startSequence != lastStart_ ||
         !fresh.physicalSettled || !fresh.zeroFinalSend || fresh.tick <= lastTick_ ||
         fresh.zeroSendTick != fresh.tick - 1ULL || fresh.zeroSendTick <= lastTick_ ||
@@ -2335,15 +2813,48 @@ inline bool Cycle::RequalifyPhysicalLine(const Input& fresh,std::uint64_t maxTra
         fresh.nowUs - lastNowUs_ > maxTransportGapUs || fresh.physicalSequence <= lastPhysical_ ||
         !InsideTravel(fresh.actualMCS) || !AtCommand(fresh.actualMCS)) return false;
     // Preserve the absolute cycle watchdog even though no path/work progress is credited.
-    const double elapsed = elapsed_ + static_cast<double>(fresh.nowUs - lastNowUs_) * 1e-6;
-    if (!std::isfinite(elapsed) || elapsed > request_.maximumCycleSeconds) return false;
-    elapsed_ = elapsed;
+    if (!CanRemainTransportPaused(fresh.nowUs) ||
+        (returnGapAwaitingSend_ && fresh.tick==(std::numeric_limits<std::uint64_t>::max)())) return false;
+    const double pauseSeconds=static_cast<double>(fresh.nowUs-lastNowUs_)*1e-6;
+    const auto phase=feedback_.phase;
+    if (phase==Phase::FlushBrake) {
+        StartSettle(Phase::FlushSettle,SettleAction::CaptureFlush,fresh);
+    } else if (Detail::IsSettling(phase)) {
+        // The action and absolute timeout survive; adjacent standstill proof starts anew.
+        settleElapsed_+=pauseSeconds;
+        settleTick_=fresh.tick; settlePhysical_=fresh.physicalSequence;
+        settledSamples_=0U; settleProvedSeconds_=0.0;
+    } else if (phase==Phase::RecoveryBrake || phase==Phase::HoldBrake || phase==Phase::ResumeBrake ||
+               phase==Phase::FlushHoldBrake || phase==Phase::TimeLimitBrake) {
+        // The axes have already stopped at the frozen cursor. On the next
+        // normal tick the existing brake handler captures that very point.
+        leg_.stopPosition=leg_.position;
+        leg_.stopTime=leg_.stopElapsed=0.0;
+    } else if (!IsHeldPhase(phase)) {
+        // Rebuild the remaining scalar profile from rest. Its original line,
+        // arc, direction, excursion endpoint and saved parents stay intact.
+        if (!StartProfile(leg_)) return false;
+        if (Detail::IsFlushMotionPhase(phase) && !returnGapLatched_ &&
+            !ConfigureFlushProfile(phase)) return false;
+    }
+    // The distance traveled by the last proposed machining image has no
+    // adjacent voltage proof across the miss. Retain every earlier scored span.
+    orbitInspection_.lastStationValid=false;
+    // The missing exchange broke the contiguous short-at-start dwell.
+    // A new proved short at this boundary must establish its own interval.
+    ClearShortRetreatBoundary();
+    // A quarantine zero is never the final process image that accepts a handoff.
+    // The first ordinary recomputed GAP image must be serialized and accepted.
+    if (returnGapAwaitingSend_) returnGapHandoffTick_=fresh.tick+1ULL;
+    elapsed_+=pauseSeconds;
     lastTick_ = fresh.tick; lastNowUs_ = fresh.nowUs; lastPhysical_ = fresh.physicalSequence;
+    // The confirmed zero retires both directions of the frozen GAP demand.
+    // Progress and all flush/finish ledgers stay untouched.
     leg_.speed = leg_.accelerationNow = 0.0;
     output_.velocityNative.fill(0.0); output_.accelerationNative.fill(0.0);
     feedback_.tick = fresh.tick; feedback_.gapApplied = false;
     RefreshOutput();
-    // This proof callback sends zero; ordinary INITIAL_DEPTH resumes next tick.
+    // This proof callback sends zero. The next machining tick uses the fresh GAP demand.
     output_.zeroDemand = true;
     return output_.active && !output_.faulted;
 }
@@ -2357,7 +2868,12 @@ inline Output Cycle::Step(const Input& input) noexcept
     if(!input.powerInhibited){Fail(Fault::PowerNotInhibited);return output_;}
     const auto clockReasons=Detail::ClassifyClockFault(lastTick_,lastNowUs_,input,
         request_.minimumTickUs,request_.maximumTickUs);
-    if(clockReasons)
+    if(clockReasons==IntervalTooLong&&RequalifyLateHeldClock(input))return output_;
+    const bool physicalDelay=clockReasons==IntervalTooLong&&request_.physicalZManual&&
+        !feedback_.holdActive&&!feedback_.held&&
+        input.physicalSequence==input.tick&&input.physicalSequence>lastPhysical_&&
+        input.physicalSequence-lastPhysical_==1ULL;
+    if(clockReasons&&!physicalDelay)
     {
         if(!feedback_.clockFault.valid) {
             auto& evidence=feedback_.clockFault;
@@ -2378,12 +2894,18 @@ inline Output Cycle::Step(const Input& input) noexcept
     if(input.holdSequence<lastHold_ || input.startSequence<lastStart_){Fail(Fault::IntentSequence);return output_;}
     if(!InsideTravel(input.actualMCS)){Fail(Fault::TravelLimit);return output_;}
     const auto deltaUs=input.nowUs-lastNowUs_;
-    const double dt=static_cast<double>(deltaUs)*1e-6;
+    // One delayed callback is one proved sample. Do not catch up interpolation
+    // or standstill credit with a long step using a single PDO/GAP sample.
+    const auto stepUs=(std::min)(deltaUs,request_.maximumTickUs);
+    const double dt=static_cast<double>(stepUs)*1e-6;
+    const double elapsedDt=static_cast<double>(deltaUs)*1e-6;
     const bool holdEdge=(input.hold && !lastHoldLevel_) || input.holdSequence>lastHold_;
+    if(holdEdge||input.hold)ClearShortRetreatBoundary();
     lastTick_=input.tick;lastNowUs_=input.nowUs;lastPhysical_=input.physicalSequence;
     lastHold_=input.holdSequence;lastStart_=input.startSequence;lastHoldLevel_=input.hold;
-    elapsed_+=dt;
+    elapsed_+=elapsedDt;
     if(!std::isfinite(elapsed_) || elapsed_>request_.maximumCycleSeconds){Fail(Fault::CycleTimeout);return output_;}
+    if(!AcknowledgeReturnGapHandoff(input)){Fail(Fault::Numeric);return output_;}
 
     // Apply at a fresh ordinary RT boundary, after the previous wash/abandon
     // has released its saved checkpoint. This also precedes finish washes.
@@ -2395,13 +2917,18 @@ inline Output Cycle::Step(const Input& input) noexcept
     if(!machiningTime_.totalExpired)ObserveOrbitCompletion(input,holdEdge);
     if(output_.faulted||!output_.active)return output_;
 
-    // Opt-in recovery is an excursion owned by this same unfinished parent.
-    // Nominal/flush state is captured once; no old parent is re-opened here.
-    if(!machiningTime_.totalExpired&&recovery_.enabled){
+    // Physical G76 always captures its own stopped cursor. With no admitted
+    // route configuration it can still hold and resume without an excursion.
+    const bool physicalOrbit=IsPhysicalOrbit(request_);
+    if(holdEdge&&physicalOrbit)recovery_.enabled=true;
+    if((!machiningTime_.totalExpired||physicalOrbit)&&recovery_.enabled){
         if(holdEdge&&!recovery_.active&&!feedback_.holdActive){
-            if(!BeginRecoveryHold(input))return output_;
+            if(!BeginRecoveryHold(input)){
+                if(physicalOrbit&&!output_.faulted)Fail(Fault::Numeric);
+                return output_;
+            }
         }
-        if(recovery_.active){StepRecovery(input,dt,holdEdge);return output_;}
+        if(recovery_.active){StepRecovery(input,dt,elapsedDt,holdEdge);return output_;}
     }
 
     // A D-finishing return remains interruptible. Reuse the admitted
@@ -2417,7 +2944,7 @@ inline Output Cycle::Step(const Input& input) noexcept
         if(feedback_.phase==Phase::GapHistorySettle&&settleAction_==SettleAction::EnterGapHistory)
         {feedback_.gapHistoryActive=false;feedback_.phase=feedback_.nominalPhase;}
         if(feedback_.flushActive)HoldDuringFlush(input);
-        else if(!feedback_.holdActive && (Detail::IsNominal(feedback_.phase) || feedback_.phase==Phase::Settle ||
+        else if(!feedback_.holdActive && (Detail::IsNominal(feedback_.phase) || feedback_.phase==Phase::ReturnGapMachining || feedback_.phase==Phase::Settle ||
             feedback_.phase==Phase::GapHistory || feedback_.phase==Phase::GapHistorySettle))
             BeginHold(input);
         else if(feedback_.phase==Phase::HeldAtStart)
@@ -2444,16 +2971,22 @@ inline Output Cycle::Step(const Input& input) noexcept
     // Consume its pending id at the leg's ordinary endpoint settle too, before
     // advancing the nominal state; a terminal parent can never reopen here.
     const bool flushBoundary=feedback_.phase==Phase::Settle && settleAction_==SettleAction::NextNominal &&
-        Detail::IsFlushWorkPhase(feedback_.nominalPhase,feedback_.layerIndex,NCG76OrbitContour::FinishLegCount(request_.geometry),Detail::NominalWorkEndIndex(request_.geometry));
-    if(flush_.enabled && input.flushRequestSequence>flushHighWater_ && !feedback_.flushActive &&
-       !feedback_.holdActive && !feedback_.gapHistoryActive && !feedback_.finishActive && !input.hold &&
-       !machiningTime_.totalExpired && (Detail::IsFlushWorkPhase(feedback_.phase,feedback_.layerIndex,NCG76OrbitContour::FinishLegCount(request_.geometry),Detail::NominalWorkEndIndex(request_.geometry)) || flushBoundary) && FlushDistanceAvailable())
+        MachiningWorkPhase(feedback_.nominalPhase);
+    const bool returnWork=feedback_.phase==Phase::ReturnGapMachining&&returnGapWork_.active;
+    const bool historyWork=(feedback_.phase==Phase::GapHistory||
+        (feedback_.phase==Phase::GapHistorySettle&&settleAction_==SettleAction::RestoreGapHistory))&&
+        HistoryCenterFlushAvailable(leg_);
+    if(flush_.enabled && input.flushRequestSequence>flushHighWater_ && !feedback_.flushActive && !returnGapAwaitingSend_ &&
+       !feedback_.holdActive && !feedback_.finishActive && !input.hold && !machiningTime_.totalExpired &&
+       (feedback_.gapHistoryActive?(historyWork||(returnWork&&HistoryCenterFlushAvailable(savedLeg_))):
+        (MachiningWorkPhase(feedback_.phase)||returnWork||flushBoundary))&&
+       FlushDistanceAvailable())
         BeginFlush(input);
     if(output_.faulted)return output_;
     const Phase phase=feedback_.phase;
     if(Detail::IsSettling(phase))
     {
-        if(Settled(input,dt))ContinueAfterSettle(input);
+        if(Settled(input,dt,elapsedDt))ContinueAfterSettle(input);
     }
     else if(phase==Phase::HeldAtStart)
     {
@@ -2477,25 +3010,47 @@ inline Output Cycle::Step(const Input& input) noexcept
             StartSettle(Phase::HoldSettle,primitivePaused_?SettleAction::RestorePrimitivePause:SettleAction::ResumeCenter,input);
         }
     }
-    else if(Detail::IsNominal(phase) || Detail::IsExcursion(phase) || phase==Phase::GapHistory || phase==Phase::HoldBrake ||
+    else if(Detail::IsNominal(phase) || Detail::IsExcursion(phase) || phase==Phase::ReturnGapMachining || phase==Phase::GapHistory || phase==Phase::HoldBrake ||
             phase==Phase::FaultBrake || phase==Phase::ResumeBrake || phase==Phase::FlushBrake || phase==Phase::FlushHoldBrake ||
             phase==Phase::TimeLimitBrake)
     {
         bool finished=false;
-        const bool gapStep=gap_.enabled&&(Detail::IsFlushWorkPhase(phase,feedback_.layerIndex,NCG76OrbitContour::FinishLegCount(request_.geometry),Detail::NominalWorkEndIndex(request_.geometry))||phase==Phase::GapHistory)&&
-            !feedback_.holdActive&&!feedback_.flushActive;
+        const bool gapStep=gap_.enabled&&(MachiningWorkPhase(phase)||phase==Phase::GapHistory||phase==Phase::ReturnGapMachining)&&
+            !feedback_.holdActive&&(!feedback_.flushActive||returnGapAwaitingSend_);
         if(gapStep&&!input.gapValid){Fail(Fault::SourceLost);return output_;}
         const double previousPosition=leg_.position;
+        const bool returnGapStep=ReturnGapEligible()&&!feedback_.holdActive;
+        // Clearance legs have fixed direction and do not participate in GAP or E5.
+        // Use the same discrete stop-distance and acceleration law to follow
+        // a changing directional positioning limit on an already moving leg.
+        const bool orbitPositioning=IsPhysicalOrbit(request_)&&!gapStep&&
+            (Detail::IsFallbackHoldTransit(phase)||phase==Phase::TimedHistoryReturn||phase==Phase::TimedReturnCenter||
+             (Detail::IsNominal(phase)&&!feedback_.flushActive&&!feedback_.holdActive));
+        const double clearanceFeed=input.orbitPositioningFeedMmMin;
+        if(orbitPositioning&&(!input.gapValid||!Detail::Positive(clearanceFeed)||
+            clearanceFeed>NCG76Sphere::MaximumNativeFeedMmMin))
+        {Fail(Fault::SourceLost);return output_;}
         const bool advanced=gapStep?AdvanceGap(dt,input.signedGapSpeedMmMin,finished):
+            orbitPositioning?AdvanceGap(dt,clearanceFeed,finished,false,false):
+            returnGapStep?AdvanceReturnGap(input,dt,finished):
             AdvanceLeg(dt,phase==Phase::HoldBrake || phase==Phase::FaultBrake || phase==Phase::ResumeBrake ||
                 phase==Phase::FlushBrake || phase==Phase::FlushHoldBrake || phase==Phase::TimeLimitBrake,finished);
         if(!advanced){Fail(Fault::Numeric);return output_;}
+        if(phase==Phase::ReturnGapMachining&&!finished&&!TryReturnGapNominalJoin(input))
+        {Fail(Fault::Numeric);return output_;}
+        if(!finished&&input.signedGapSpeedMmMin<0.0&&CanReturnGapPrevious()){
+            ClearShortRetreatBoundary();
+            StartSettle(Phase::FlushSettle,SettleAction::ReturnGapPrevious,input);RefreshOutput();return output_;
+        }
         if(gapStep&&phase==Phase::InitialDepth&&!ObserveFinishProgress(previousPosition))return output_;
-        if(gapStep&&!finished&&phase!=Phase::GapHistory&&input.signedGapSpeedMmMin<0.0&&CanEnterGapHistory())
+        if(gapStep&&!finished&&phase!=Phase::GapHistory&&phase!=Phase::ReturnGapMachining&&input.signedGapSpeedMmMin<0.0&&CanEnterGapHistory())
             BeginGapHistory(input);
-        if(finished)
+        // A missing accepted-send receipt may delay this new wash ACK, but
+        // must never let its nominal endpoint retire the parent first.
+        if(finished&&!returnGapAwaitingSend_)
         {
-            if(phase==Phase::GapHistory)StartSettle(Phase::GapHistorySettle,SettleAction::RestoreGapHistory,input);
+            if(phase==Phase::ReturnGapMachining)StartSettle(Phase::FlushSettle,SettleAction::ReturnGapContinue,input);
+            else if(phase==Phase::GapHistory)StartSettle(Phase::GapHistorySettle,SettleAction::RestoreGapHistory,input);
             else if(phase==Phase::HoldBrake)SaveHoldAnchor(input);
             else if(phase==Phase::FlushHoldBrake&&primitivePaused_)CapturePrimitiveHold(input);
             else if(phase==Phase::ResumeBrake || phase==Phase::FlushHoldBrake)StartSettle(Phase::HoldSettle,SettleAction::HoldCenter,input);
@@ -2515,10 +3070,12 @@ inline Output Cycle::Step(const Input& input) noexcept
         }
     }
     else Fail(Fault::Numeric);
+    if(!ObserveShortRetreatBoundary(input,stepUs))return output_;
     RefreshOutput();return output_;
 }
 } // namespace NCG76SphereCycle
 
+#include "NCG76SphereReturnGap.h"
 #include "NCG76SphereHoldRecovery.h"
 #include "NCG76SphereFinishVerification.h"
 #include "NCG76SphereLiveRecipeCompletion.h"

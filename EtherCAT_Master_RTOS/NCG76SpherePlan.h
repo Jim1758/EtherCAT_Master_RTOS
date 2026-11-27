@@ -31,6 +31,7 @@ constexpr unsigned MaximumPoints = 32U;
 constexpr unsigned CircleSegments = 24U;
 constexpr unsigned LayerSegments = CircleSegments + 3U;
 constexpr unsigned MaximumLayers = 4096U;
+constexpr double MaximumNativeFeedMmMin = 100000.0;
 constexpr double Pi = 3.14159265358979323846264338327950288;
 
 enum class RadiusLaw : std::uint8_t { Linear = 0U, TrueSphere = 1U };
@@ -55,7 +56,7 @@ struct Limits
     double maximumRadiusMm = 1000.0;
     double maximumLayerStepMm = 1000.0;
     double maximumTravelMm = 10000.0;
-    double maximumFeedMmMin = 100000.0;
+    double maximumFeedMmMin = MaximumNativeFeedMmMin;
     double maximumCoordinateErrorMm = 1e-7;
     unsigned maximumLayers = MaximumLayers;
 };

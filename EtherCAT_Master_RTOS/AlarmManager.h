@@ -147,7 +147,9 @@ public:
         G80_SETTLE_TIMEOUT = EDM_BASE + 36, // 4036: commanded stop did not physically settle
         G80_FRAME_CHANGED = EDM_BASE + 37, // 4037: frozen coordinate/run identity no longer matches
         G80_RUNTIME_FAULT = EDM_BASE + 38, // 4038: invalid G80 runtime/lifecycle or travel limit
-        EDM_MACHINING_TIME_LIMIT = EDM_BASE + 40 // 4040: configured per-block machining time reached after controlled stop
+        EDM_MACHINING_TIME_LIMIT = EDM_BASE + 40, // 4040: configured per-block machining time reached after controlled stop
+        EDM_SHORT_RETREAT_BOUNDARY_TIMEOUT = EDM_BASE + 41, // 4041: short persists after all permitted retreat is exhausted
+        EDM_TAPER_DEPTH_INSUFFICIENT = EDM_BASE + 42 // 4042: insufficient axial depth for the specified G76 taper
     };
 
     // 取得單例

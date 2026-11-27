@@ -1275,9 +1275,10 @@ NCPreparedBlockQueueShadow::ClassifyLiteralBlock(
     }
 
     // H remains table-dependent except for an exact, literal-shape EDM time
-    // owner. Dispatch separately proves authored D/H and the current EDM grant.
+    // owner. This shape-only classification includes physical taper words;
+    // dispatch separately proves authored D/H and the current EDM grant.
     if (block.has('H') && !(NCMachiningTimePolicy::Requests(block) &&
-        NCMachiningTimePolicy::ResolvedOwner(block)))
+        NCMachiningTimePolicy::ResolvedOwner(block,true)))
     {
         AddBarrier(result, NCPreparedBarrierKind::MODAL_SNAPSHOT,
             NC_PREPARED_BARRIER_FLAG_MODAL);
@@ -1323,7 +1324,7 @@ NCPreparedModalSnapshot NCPreparedBlockQueueShadow::ReduceModalSnapshot(
     NCPreparedModalSnapshot after = before;
     afterValid = before.imageValid;
     if (block.has('H') && !(NCMachiningTimePolicy::Requests(block) &&
-        NCMachiningTimePolicy::ResolvedOwner(block))) afterValid = false;
+        NCMachiningTimePolicy::ResolvedOwner(block,true))) afterValid = false;
 
     const int count = SafeGCodeCount(block);
     for (int i = 0; i < count; ++i)

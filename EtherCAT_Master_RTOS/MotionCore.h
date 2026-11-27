@@ -23,6 +23,9 @@
 #include "MotionCore_RotarySpindle.h"
 #include "MotionRotarySpindleProof.h"
 #include "MotionCore_G76Sphere.h"
+#include "MotionG76OrbitSweepJournal.h"
+#include "MotionG76B2ArcTracking.h"
+#include "MotionG76B3LineTracking.h"
 // EDM386_G01_RESPONSE_TRACE_BEGIN
 #include "EDMG01ResponseTrace.h" // Internal bounded diagnostic; no SHM or motion authority.
 // EDM386_G01_RESPONSE_TRACE_END
@@ -2762,6 +2765,15 @@ public:
         std::uint64_t baseTuningGeneration,const NCG76SphereGapProcess::Config& config,
         std::uint32_t orbitThresholdScaled,std::uint8_t orbitRetryLimit) noexcept;
     bool ReadG76SphereFeedback(MotionG76SphereFeedback& out) const noexcept;
+    bool ReadG76B2HoldArc(std::uint64_t session,const MotionExecutionIdentity& identity,const MotionOwnerLease& owner,
+        std::uint64_t& publication,MotionG76B2ArcTracking::Summary& out) const noexcept
+    {return m_g76B2HoldArc.Read(session,identity,owner,publication,out);}
+    bool ReadG76B3HoldLine(unsigned slot,std::uint64_t session,const MotionExecutionIdentity& identity,const MotionOwnerLease& owner,
+        std::uint64_t& publication,MotionG76B3LineTracking::Summary& out) const noexcept
+    {return m_g76B3HoldLine.Read(slot,session,identity,owner,publication,out);}
+    bool ReadG76OrbitSweep(std::uint64_t session,const MotionExecutionIdentity& identity,
+        const MotionOwnerLease& owner,std::uint64_t after,NCG76OrbitCompletion::SweepDiagnostic& out) const noexcept
+    {return m_g76OrbitSweeps.ReadNext(session,identity,owner,after,out);}
     // EDM386_G01_RESPONSE_TRACE_BEGIN
     // P50 is the sole reader. Payload is immutable throughout this lease.
     bool BeginReadG01Response(EDMG01ResponseTrace::Header& out) noexcept
@@ -2877,6 +2889,9 @@ public:
         bool handoffPending = false;
         PbcHomeProbeCommand homeProbe{};
         bool homeProbeSerializedExact = false;
+        // Set only by the serialized EDM dropout zero check for this submission.
+        // It classifies a missing RX; it cannot qualify a zero-send receipt.
+        bool g76TransportPauseZeroSerialized = false;
         // EDM28 seals the actual serialized CSV velocities, not a drive ACK.
         std::uint64_t edmZStopTicket = 0ULL;
         std::uint64_t edmZStopSession = 0ULL;
@@ -3030,7 +3045,24 @@ public:
     bool ReadEDM128Feedback(EDM128::MotionFeedback& feedback) const noexcept;
     // PDO owner only, after its existing Motion pass. This reads the actual
     // committed coordinator, never a virtual EDM25/26 preview or NC fields.
-    bool ReadMachiningScopeEdmFromOwner(std::uint64_t tick,MachiningScope379::Record& row) const noexcept;
+    // Read-only PDO-owner observation. Counts are the consumed drive's signed
+    // 32-bit 0x6064, before coordinate offsets, direction and compensation.
+    bool ReadMachiningScopeEncoderFromOwner(std::uint32_t slot,std::uint64_t tick,
+        std::int32_t& raw) const noexcept
+    {
+        raw=0;
+        if(!tick||!m_ncSettleRuntimeObserved||!m_ncSettleRuntimeCycleValid||
+           m_ncSettleRuntimeCycleTick!=tick||m_scopeEncoderPassTick!=tick||
+           slot>=MAX_AXES||!m_pContexts||!m_pDrives||
+           m_pDrives->size()!=m_pContexts->size()||slot>=m_pContexts->size()||
+           (m_servoSourceInputMask&(1U<<slot))==0U)return false;
+        const auto& axis=(*m_pContexts)[slot];
+        if(!axis.isExist||axis.isVirtualAxis)return false;
+        raw=m_scopeEncoderRaw[slot];return true;
+    }
+    bool ReadMachiningScopeEdmFromOwner(std::uint64_t tick,MachiningScope379::Record& row,
+        MachiningScope379::B4PathObservation* path=nullptr) const noexcept;
+    void ReadMachiningScopeB4PathFromOwner(MachiningScope379::B4PathObservation& path) const noexcept;
     bool ReadMachiningScopeProcessFromOwner(std::uint32_t& phase,std::uint32_t& flags) const noexcept
     {
         using P=MachiningScope379::ProcessPhase;
@@ -5849,12 +5881,17 @@ private:
         std::array<double,6U> proposed{},validated{},sent{};
         std::array<std::int32_t,6U> serialized{};
         std::uint64_t session=0ULL,proposedTick=0ULL,validatedTick=0ULL,validatedFrame=0ULL,sentTick=0ULL,sentSequence=0ULL,faultedTick=0ULL;
+        // Only a scoped GAP return may acknowledge a wash. Stop/HOLD frames
+        // and dropout zero rebasing may update the ordinary sent history.
+        std::uint64_t returnGapSentTick=0ULL;
         std::uint32_t proposedMask=0U;
     } m_g76SphereFinalGuard{};
     bool G76DropoutOutputScopeCurrent() const noexcept;
     bool FreezeG76SphereMemberCommands() noexcept;
     bool G76SphereDropoutStandstill() noexcept;
     void ObserveG76SphereFinalVelocity(unsigned axis,double hardwareVelocity) noexcept;
+    bool G76SphereNeedsFinalImage() const noexcept;
+    bool G76SphereReturnSendCurrent(const MotionServoHandoffSample& sample) const noexcept;
     bool GuardG76SphereOutputImage(const std::array<std::int32_t,MAX_AXES>& velocity,
         std::uint32_t slotMask,std::uint64_t tick,std::uint64_t frameGeneration) noexcept;
 
@@ -5864,6 +5901,9 @@ private:
     std::atomic<std::uint64_t> m_g76SphereProcessRevokedSession{0ULL};
     std::uint64_t m_g76SphereProcessSentTick=0ULL,m_g76SphereProcessSendSequence=0ULL,m_g76SphereProcessSendFrame=0ULL;
     EDM53::Channel<MotionG76SphereFeedback,2048U> m_g76SphereFeedback{};
+    MotionG76OrbitSweepJournal m_g76OrbitSweeps{};
+    MotionG76B2ArcTracking m_g76B2HoldArc{};
+    MotionG76B3LineTracking m_g76B3HoldLine{};
     std::atomic<std::uint64_t> m_g76SphereClaim{0ULL},m_g76SphereEndpointCommitted{0ULL},m_g76SphereBarrier{0ULL};
     struct G76SphereControl
     {
@@ -5880,6 +5920,7 @@ private:
         MotionExecutionIdentity identity{};
         MotionOwnerLease owner{};
         int axis=-1,direction=0;
+        std::uint32_t transportPauseCount=0U;
     };
     FixedCapacitySpscRing<G76SphereInspectionIntent,8U> m_g76SphereInspectionControls{};
     G76SphereInspectionIntent m_g76SphereInspectionProducer{},m_g76SphereInspectionIncoming{};
@@ -5929,9 +5970,26 @@ private:
         bool gainRegionValid=false;
         double referenceV=0.0;
     } m_g76Scope{};
+    struct G76ScopeDepthEvidence {
+        std::uint64_t session=0ULL,tick=0ULL,nowUs=0ULL,roundId=0ULL,lastStartUs=0ULL;
+        double start=0.0,deepest=0.0,preFlush=0.0;
+        bool valid=false,active=false,frozen=false,preFlushValid=false,positiveFeed=false;
+    } m_g76ScopeDepth{};
+    void UpdateMachiningScopeDepthFromOwner(const NCG76SphereCycle::Feedback& previous,
+        const NCG76SphereCycle::Point8& previousCommand,bool holdReset) noexcept;
     MotionExecutionIdentity m_g76SphereInputIdentity{};
     std::uint64_t m_g76SphereInputSession=0ULL,m_g76SphereZeroSentTick=0ULL;
     std::uint64_t m_g76SphereAdmissionTick=0ULL,m_g76SphereAdmissionSession=0ULL;
+    // The queued block has no active interpolator or motion checkpoint yet.
+    // This state belongs to the single RT consumer of cmdQueue.
+    struct G76AdmissionMiss {
+        std::uint64_t session=0ULL,lastTick=0ULL;
+        std::uint8_t count=0U,peak=0U,limit=0U;
+    } m_g76AdmissionMiss{};
+    MotionCommand m_g76PendingRxFront{};
+    std::uint64_t m_g76LastEmptyRxTick=0ULL;
+    bool RejectG76SphereAdmission(const G76SphereFrozen& frozen,std::uint32_t code) noexcept;
+    void ObserveG76PendingInvalidPdo(const G76SphereFrozen& frozen,bool cleanMiss) noexcept;
     std::uint64_t m_g76SpherePhysicalTick=0ULL;
     std::array<double,8U> m_g76SpherePhysicalMinimum{},m_g76SpherePhysicalMaximum{},m_g76SpherePhysicalReference{};
     bool m_g76SpherePhysicalRange=false,m_g76SphereRunning=false,m_g76SphereZeroDemand=false;
@@ -5943,7 +6001,7 @@ private:
         bool active=false,sourceReady=false;
         std::uint64_t session=0,firstTick=0,lastTick=0,startedUs=0,lastUs=0,resumeTick=0,budgetUs=0;
         std::uint64_t lastSourceSequence=0,lastSourceUs=0,zeroPreparedTick=0,zeroSentTick=0,zeroFrame=0,zeroSequence=0;
-        std::uint64_t wireZeroSequence=0;
+        std::uint64_t wireZeroSequence=0,missingInputImageGeneration=0;
         std::uint64_t lastStandstillTick=0,standstillSinceUs=0;
         std::uint32_t standstillSamples=0;
         std::array<double,8U> lastActualMCS{};
@@ -6441,6 +6499,9 @@ private:
     std::uint32_t m_servoSourceInputMask = 0U;
     std::array<std::uint16_t, MAX_AXES> m_servoSourceStatusWord{};
     std::array<std::int8_t, MAX_AXES> m_servoSourceMode{};
+    // Same-pass telemetry only; never consumed by control or safety decisions.
+    std::uint64_t m_scopeEncoderPassTick=0ULL;
+    std::array<std::int32_t, MAX_AXES> m_scopeEncoderRaw{};
     void CaptureServoHandoffImage(ServoOutputFrameReservation& reservation) const noexcept;
 
     // NC writes only the atomic grant; the 250 us owner owns all hold state.
@@ -6577,7 +6638,8 @@ private:
         std::uint64_t frameSafetyIntentState,
         std::uint64_t alarmSafetyIntentState,
         std::uint32_t alarmUpdateCount,
-        ServoOutputImageProofMode mode) noexcept;
+        ServoOutputImageProofMode mode,
+        bool scopedG76ZeroImage = false) noexcept;
 
     void WriteServoTouchProbeFunctionCommand(
         ServoOutput* output,

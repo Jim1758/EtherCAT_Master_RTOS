@@ -5,6 +5,7 @@
 #include "NCG76SphereSimulationTestPolicy.h"
 #include "EDMCoordinatedAxes384.h"
 #include "EDMAxisMotionLimits385.h"
+#include "NCG76PhysicalGapAdmission.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -22,6 +23,18 @@ bool SphereIdentity(const MotionExecutionIdentity& a,const MotionExecutionIdenti
 { return a.IsAssigned() && b.IsAssigned() && a.epoch==b.epoch && a.segmentId==b.segmentId &&
     a.sourceBlockId==b.sourceBlockId && a.source==b.source; }
 bool SpherePositive(double v) noexcept {return std::isfinite(v)&&v>0.0;}
+bool SphereScopeZLine(const NCG76SphereRuntimeGeometry::Geometry& geometry) noexcept
+{
+    if(!geometry.valid||geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Line||
+       geometry.frame.translation.axisIdentity.exists[2]!=1U||
+       geometry.frame.translation.axisIdentity.axisType[2]!=0U||
+       geometry.frame.translation.axisIdentity.nativeUnit[2]!=1U)return false;
+    for(unsigned axis=0U;axis<8U;++axis){
+        if(!std::isfinite(geometry.startMCS[axis])||!std::isfinite(geometry.endMCS[axis]))return false;
+        if(axis!=2U&&geometry.startMCS[axis]!=geometry.endMCS[axis])return false;
+    }
+    return geometry.startMCS[2]!=geometry.endMCS[2];
+}
 bool SpherePulseCeiling385(double rawPulse,double requestedNative,double ppu,double& out) noexcept
 {
     out=0.0;if(!SpherePositive(rawPulse)||!SpherePositive(ppu)||!std::isfinite(requestedNative)||requestedNative<0.0)return false;
@@ -75,17 +88,16 @@ bool SphereMovingAuxiliary(const NCG76SphereCycle::Request& r) noexcept
  for(unsigned axis=3U;axis<6U;++axis)if(r.geometry.startMCS[axis]!=r.geometry.endMCS[axis])return true;return false;}
 bool SphereManualGeometry(const NCG76SphereCycle::Request& r) noexcept {
  if(!r.physicalZManual)return !r.geometry.frame.physicalZManual;
- if(!r.geometry.frame.physicalZManual||!r.geometry.valid||
-    (SphereAxisMask(r)&7U)!=7U||r.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Line||
-    r.retreatMode>4U||r.orbitInspectionRounds||r.geometry.travelMm<=0.0)return false;
- NCG76SphereCycle::Point8 ratio{};
- return NCG76SphereRuntimeGeometry::LineNativeRatio(r.geometry,ratio);
+ return (SphereAxisMask(r)&7U)==7U&&
+    NCG76PhysicalGapAdmission::AdmitsGeometry(r.geometry,r.retreatMode);
 }
 bool SpherePowerOff() noexcept
 { return g_PLC!=nullptr && g_PLC->ReadEDMOutputWord()==0U; }
 constexpr std::uint32_t SphereRuntimeAlarm=AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY;
 constexpr std::uint32_t SphereTimeLimitRuntimeFault=10U;
 constexpr std::uint32_t SphereTimeLimitAlarm=AlarmManager::EDM_MACHINING_TIME_LIMIT;
+constexpr std::uint32_t SphereShortRetreatRuntimeFault=11U;
+constexpr std::uint32_t SphereShortRetreatAlarm=AlarmManager::EDM_SHORT_RETREAT_BOUNDARY_TIMEOUT;
 bool SphereOrbitCompletionConfigValid(std::uint32_t rounds,std::uint32_t threshold,unsigned retryLimit=0U) noexcept
 {
     return NCG76OrbitCompletion::ValidConfig(rounds,threshold,retryLimit);
@@ -348,6 +360,7 @@ bool MotionCore::UpdateG76SphereLiveRecipe(std::uint64_t session,
        !m_g76SphereProcessRequests.Read(birth).Ready()||birth.session!=session||
        !SphereIdentity(birth.identity,identity)||!birth.owner.Matches(owner)||
        birth.config.recipeGeneration!=baseRecipeGeneration||birth.config.tuningGeneration!=baseTuningGeneration||
+       birth.config.recipeFlushHeightLimitScaled!=frozen.request.recipeFlushHeightLimitScaled||
        !NCG76SphereGapProcess::EquivalentForLiveRecipe(birth.config,config)||
        !m_g76SphereHoldRequests.Read(hold).Ready()||hold.session!=session||
        !SphereIdentity(hold.identity,identity)||!hold.owner.Matches(owner)||
@@ -385,7 +398,8 @@ bool MotionCore::ApplyG76SphereLiveRecipeUpdate() noexcept
        current.session!=update.session||!current.enabled||current.terminal||
        current.reason!=NCG76SphereGapProcess::Reason::None)return true;
     double ceiling=0.0;
-    if(!NCG76SphereGapProcess::EquivalentForLiveRecipe(birth.config,update.config)||
+    if(birth.config.recipeFlushHeightLimitScaled!=m_g76SphereFrozen.request.recipeFlushHeightLimitScaled||
+       !NCG76SphereGapProcess::EquivalentForLiveRecipe(birth.config,update.config)||
        !NCG76OrbitCompletion::ValidConfig(m_g76SphereFrozen.request.orbitInspectionRounds,
             update.orbitThresholdScaled,update.orbitRetryLimit)||
        (update.config.parameterFeeds&&
@@ -473,6 +487,11 @@ bool MotionCore::TryG76SphereMove(const NCG76SphereCycle::Request& requested,
     frozen.holdDeclaredPreviousParents=static_cast<std::uint8_t>(declaredPreviousParents);
     frozen.finishRequiredCount=static_cast<std::uint8_t>(finishRequiredCount);
     auto& request=frozen.request;auto& command=frozen.command;
+    // Keep non-NC callers, the RT observer and retained history on one frozen route.
+    if(request.physicalZManual&&NCG76SphereRuntimeGeometry::SupportsJoinedBottomContour(request.retreatMode)&&
+       (request.additionalUs||request.orbitInspectionRounds)&&
+       !NCG76SphereRuntimeGeometry::HasJoinedBottomContour(request.geometry))
+        NCG76SphereRuntimeGeometry::SelectJoinedBottomContour(request.geometry,request.retreatMode);
     // Capture the optional SIM-only process snapshot before checking its whole
     // flush travel envelope. An explicitly enabled, unsafe excursion rejects
     // this parent before publication rather than becoming an AIR fallback.
@@ -483,12 +502,14 @@ bool MotionCore::TryG76SphereMove(const NCG76SphereCycle::Request& requested,
         processShadow->initialSlowEnabled||processShadow->initialSlowPercent!=0.0||
         processShadow->initialSlowDistanceMm!=0.0||processShadow->deepFlushEnabled||
         processShadow->deepFlushCycleInterval!=0U||processShadow->deepFlushHeightMultiplier!=0.0||
-        processShadow->deepFlushHeightMm!=0.0||processShadow->orbitFeedsEnabled||
+        processShadow->deepFlushHeightMm!=0.0||processShadow->recipeFlushHeightLimitScaled!=-1LL||
+        processShadow->orbitFeedsEnabled||
         processShadow->orbitScaleMmPerVoltMin!=0.0||processShadow->orbitOverridePercent!=0.0||processShadow->flushAxisLimitsEnabled||
         !EDM385::Empty(processShadow->flushProfile.axisModeLimits)||
         processShadow->e5WorkTimer.mode!=0U||!EDM386E5::Valid(processShadow->e5WorkTimer)))
         return reject(MotionG76SphereAdmissionGate::FlushEnvelope);
-    if(!MotionG76SphereParameterFeeds::Matches(request,process.config))
+    if(request.recipeFlushHeightLimitScaled!=process.config.recipeFlushHeightLimitScaled||
+       !MotionG76SphereParameterFeeds::Matches(request,process.config))
         return reject(MotionG76SphereAdmissionGate::FlushEnvelope);
     if(request.physicalZManual&&(!process.config.physicalZManual||!SphereManualGeometry(request)||
        !process.config.flushAxisLimitsEnabled||process.config.flushAxisMask!=SphereAxisMask(request)||
@@ -509,7 +530,7 @@ bool MotionCore::TryG76SphereMove(const NCG76SphereCycle::Request& requested,
     const bool commonProcess=request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere;
     if(request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
        (!process.config.enabled||!process.config.signedMotionEnabled||!process.config.orbitFeedsEnabled||
-        request.parameterFeeds||(request.retreatMode!=0U&&request.retreatMode!=2U)))
+        request.parameterFeeds||!NCG76SphereRetreat::ValidMode(request.geometry,request.retreatMode)))
         return reject(MotionG76SphereAdmissionGate::FlushEnvelope);
     if(NCMachiningTime::Enabled(hold.machiningTime)&&
        (!process.config.enabled||!process.config.signedMotionEnabled||
@@ -768,8 +789,7 @@ bool MotionCore::IsG76SphereCommandAuthorized(const MotionCommand& command) cons
        (kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour)))return false;
     if(kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
        (!NCG76OrbitContour::ModeP(frozen.request.geometry)||
-        !frozen.orbitFeedsEnabled||!frozen.signedMotionEnabled||frozen.request.parameterFeeds||
-        (frozen.request.retreatMode!=0U&&frozen.request.retreatMode!=2U)))return false;
+        !frozen.orbitFeedsEnabled||!frozen.signedMotionEnabled||frozen.request.parameterFeeds))return false;
     if((kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&
         kind!=NCG76SphereRuntimeGeometry::Kind::Line&&
         kind!=NCG76SphereRuntimeGeometry::Kind::Arc&&kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour)||
@@ -782,12 +802,7 @@ bool MotionCore::IsG76SphereCommandAuthorized(const MotionCommand& command) cons
        kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||
        !std::isfinite(request.geometry.travelMm)||request.geometry.travelMm<=0.0||
        !frozen.signedMotionEnabled))return false;
-    if(request.parameterFeeds){
-        if(kind==NCG76SphereRuntimeGeometry::Kind::Sphere||
-           (kind==NCG76SphereRuntimeGeometry::Kind::Arc&&request.retreatMode!=2U)||
-           !std::isfinite(request.nominalFeedCapMmMin)||request.nominalFeedCapMmMin<0.0||
-           request.nominalFeedCapMmMin>100.0)return false;
-    }else if(request.nominalFeedCapMmMin!=0.0)return false;
+    if(!NCG76SphereCycle::ValidNominalFeedCap(request)||!NCG76SphereCycle::ValidRecipeFlushHeightLimit(request))return false;
     if(m_g76SphereRunning&&m_g76SphereFrozen.request.session==request.session){
         const auto& active=m_g76SphereFrozen.request;
         if(active.physicalZManual!=request.physicalZManual||active.parameterFeeds!=request.parameterFeeds||active.geometry.kind!=kind||
@@ -798,6 +813,7 @@ bool MotionCore::IsG76SphereCommandAuthorized(const MotionCommand& command) cons
             active.geometry.orbit.source.polygonSides!=request.geometry.orbit.source.polygonSides)||
            frozen.orbitFeedsEnabled!=m_g76SphereFrozen.orbitFeedsEnabled||
            active.totalLimitUs!=request.totalLimitUs||active.additionalUs!=request.additionalUs||
+           active.recipeFlushHeightLimitScaled!=request.recipeFlushHeightLimitScaled||
            active.orbitInspectionRounds!=request.orbitInspectionRounds||
            active.orbitThresholdScaled!=request.orbitThresholdScaled||
            active.orbitRetryLimit!=request.orbitRetryLimit||
@@ -858,13 +874,15 @@ bool MotionCore::RequestG76SphereResume(std::uint64_t session,const MotionExecut
 {
     MotionG76SphereFeedback report{};
     if(!session||!holdSequence||!startSequence||!ReadG76SphereFeedback(report)||report.session!=session||
-        !report.started||report.terminal||report.cycle.phase!=NCG76SphereCycle::Phase::HeldAtStart||
+        !report.started||report.terminal||!report.cycle.held||!report.cycle.holdActive||
+        !NCG76SphereCycle::IsHeldPhase(report.cycle.phase)||report.cycle.holdSequence!=holdSequence||
         report.holdSequence!=holdSequence||!SphereIdentity(report.identity,identity)||!report.owner.Matches(owner)||
         m_g76SphereClaim.load(std::memory_order_acquire)!=session||!IsMotionOwnerLeaseCurrent(owner)||
         GetCurrentExecutionEpoch()!=identity.epoch||HasPendingSafetyOrRecoveryRequests()||
         m_g76SphereProducerControl.session!=session||m_g76SphereProducerControl.holdSequence!=holdSequence||
         startSequence<=m_g76SphereProducerControl.startSequence||
-        (report.cycle.holdRecoveryEnabled&&!report.holdRecoveryResumeReady)||
+        (report.cycle.phase==NCG76SphereCycle::Phase::HeldAtCapturedPoint&&!report.cycle.holdRecoveryEnabled)||
+        (report.cycle.holdRecoveryEnabled&&(!report.cycle.inspectionTraceValid||!report.holdRecoveryResumeReady))||
         (m_g76SphereInspectionProducer.session==session&&
          m_g76SphereInspectionProducer.holdSequence==holdSequence&&m_g76SphereInspectionProducer.direction!=0))return false;
     if(report.cycle.holdRecoveryEnabled&&report.cycle.inspectionTraceCount!=0U){
@@ -898,6 +916,9 @@ bool MotionCore::RequestG76SphereInspectionJog(std::uint64_t session,const Motio
        !m_g76SphereHoldRequests.Read(hold).Ready()||!hold.enabled||hold.session!=session||
        !SphereIdentity(hold.identity,identity)||!hold.owner.Matches(owner)||!NCHoldRecovery::Valid(hold.config))return false;
     if(!stop){
+        // Capture-only HOLD has no admitted inspection excursion. Reject
+        // even a repeated button heartbeat before touching the scoped lease.
+        if(report.transportPaused||report.cycle.phase==NCG76SphereCycle::Phase::HeldAtCapturedPoint)return false;
         EDMShortCircuitProtection::Snapshot collision{};
         if(!ReadCollisionProtection(collision)||!collision.valid||
            (collision.shortActive&&!m_collisionManualBypass.load(std::memory_order_acquire))){
@@ -908,10 +929,13 @@ bool MotionCore::RequestG76SphereInspectionJog(std::uint64_t session,const Motio
     auto& previous=m_g76SphereInspectionProducer;
     const bool sameScope=previous.session==session&&previous.holdSequence==holdSequence&&
         SphereIdentity(previous.identity,identity)&&previous.owner.Matches(owner);
+    // A held button from before a transport stop needs a release and a fresh press.
+    if(!stop&&sameScope&&previous.direction!=0&&previous.transportPauseCount!=report.transportPauseCount)return false;
     if(sameScope&&inspectionSequence<=previous.sequence)
         return inspectionSequence==previous.sequence&&previous.axis==axis&&previous.direction==direction;
     G76SphereInspectionIntent intent{};intent.session=session;intent.identity=identity;intent.owner=owner;
     intent.holdSequence=holdSequence;intent.sequence=inspectionSequence;intent.axis=axis;intent.direction=direction;
+    intent.transportPauseCount=report.transportPauseCount;
     if(sameScope&&previous.axis==axis&&previous.direction==direction){
         if(!m_g76SphereInspectionLease.Publish(intent))return false;
         previous=intent;
@@ -988,6 +1012,10 @@ void MotionCore::CaptureG76SphereInputFault() noexcept
 {
     if(m_g76SphereCurrent.firstInputFault.valid)return;
     m_g76SphereCurrent.firstInputFault=m_g76SphereInputObservation;
+    if(m_g76SphereCurrent.started && m_g76SphereCycle.Current().session==m_g76SphereCurrent.session){
+        m_g76SphereCurrent.firstInputFault.phaseBeforeFault=m_g76SphereCycle.Current().phase;
+        m_g76SphereCurrent.firstInputFault.returnGapWorkBeforeFault=m_g76SphereCycle.ReturnGapMachiningActive();
+    }
     // EDM386_GAP_FAULT_TRACE_BEGIN
     // This executes once on the first existing input fault. No fresh read,
     // clock acquisition, conversion, formatting or control decision here.
@@ -1019,15 +1047,20 @@ bool MotionCore::G76LineTransportScopeCurrent() const noexcept
     const auto& frozen = m_g76SphereFrozen;
     const auto& request = frozen.request;
     const auto& command = frozen.command;
+    if(command.axisCount<3 || command.axisCount>6 || m_Group.axisCount!=command.axisCount ||
+       m_Group.currentCmd.axisCount!=command.axisCount)return false;
+    for(int slot=0;slot<command.axisCount;++slot)
+        if(m_Group.axisIndices[slot]!=command.axisIndices[slot] ||
+           m_Group.currentCmd.axisIndices[slot]!=command.axisIndices[slot])return false;
     return m_g76SphereRunning && request.session && request.physicalZManual &&
-        request.geometry.kind == NCG76SphereRuntimeGeometry::Kind::Line && frozen.axisMask == 7U &&
-        request.geometry.startMCS[0] == request.geometry.endMCS[0] &&
-        request.geometry.startMCS[1] == request.geometry.endMCS[1] &&
-        request.geometry.startMCS[2] != request.geometry.endMCS[2] &&
-        request.retreatMode == 0U && !request.totalLimitUs && !request.additionalUs &&
-        request.geometry.travelMm > 0.0 && m_Group.isActive && m_Group.currentCmd.g76SphereAir &&
+        (frozen.axisMask & 7U) == 7U && frozen.axisMask == SphereAxisMask(request) &&
+        SphereCommandMask(command) == frozen.axisMask &&
+        m_pContexts && m_pContexts->size() >= SphereAxisCount(request) &&
+        m_Group.isActive && m_Group.currentCmd.g76SphereAir &&
         !m_Group.enableTransform && !m_Group.enableHistory && m_Group.jumpManager.state == JumpState::IDLE &&
-        !m_pathHold.sourceSeen && m_Group.axisCount == 3 && m_Group.pathMode == PathMode::EXACT_STOP &&
+        !m_pathHold.sourceSeen &&
+        command.axisCount == static_cast<int>(SpherePresentAxisCount(request)) &&
+        m_Group.pathMode == PathMode::EXACT_STOP &&
         m_Group.feedrateOverride == 1.0 && SphereIdentity(m_Group.currentCmd.execution, command.execution) &&
         m_Group.currentCmd.ownerLease.Matches(command.ownerLease) && IsMotionOwnerLeaseCurrent(command.ownerLease) &&
         GetCurrentExecutionEpoch() == command.execution.epoch &&
@@ -1035,8 +1068,6 @@ bool MotionCore::G76LineTransportScopeCurrent() const noexcept
         m_g76SpherePhysicalClaim.load(std::memory_order_acquire) == request.session &&
         m_g76SphereParentBound.load(std::memory_order_acquire) == request.session &&
         m_g76SphereProcessRevokedSession.load(std::memory_order_acquire) != request.session &&
-        !m_g76SphereInspectionDeadlineUs && !m_g76SphereInspectionBlocked &&
-        m_g76SphereControls.empty() && m_g76SphereInspectionControls.empty() &&
         !HasPendingSafetyOrRecoveryRequests() && !HasPendingExecutionEpochChange() &&
         !HasUnacknowledgedSafetyMotionRequest() && !m_safetyControlledStopInProgress &&
         !IsG76SphereResetOutputHeld() && !IsRotarySpindleSessionClaimed() &&
@@ -1047,20 +1078,27 @@ bool MotionCore::BeginG76LineTransportGap(std::uint64_t previousTick, std::uint6
 {
     const auto& input = m_g76SphereInput;
     const auto& request = m_g76SphereFrozen.request;
+    const auto& observer=m_g76SphereProcess.Current();
+    // Immediately after Load the physical adapter has sealed the admission
+    // baseline, but the process observer has not consumed its first fresh sample.
+    const bool beforeFirstSample=!observer.tick && observer.enabled && !observer.valid &&
+        observer.reason==NCG76SphereGapProcess::Reason::None && observer.session==request.session &&
+        m_g76SphereCycle.Command().stopped && m_g76SphereCycle.Command().zeroDemand &&
+        m_g76SphereCycle.Command().commandMCS==request.geometry.startMCS;
     // This diagnostic retry policy reuses the existing settle timeout, with a
     // hard five-second ceiling for the entire pause (never renewed by retries).
     if (!SpherePositive(request.settleTimeoutSeconds)) return false;
     const auto budgetUs = static_cast<std::uint64_t>((std::min)(5.0, request.settleTimeoutSeconds) * 1000000.0);
     if (!budgetUs || !m_ncSettleRuntimeCycleContiguous || !m_edmZClockValid || !previousTick || !previousUs ||
         NCG76SphereCycle::Detail::ClassifyClockFault(previousTick, previousUs, input,
-            request.minimumTickUs, request.maximumTickUs) || !G76LineTransportScopeCurrent() ||
+            request.minimumTickUs, 0ULL) || !G76LineTransportScopeCurrent() ||
         GetCommandAuthorizationFailure(m_Group.currentCmd) != MotionRejectReason::NONE ||
-        previousTick != m_g76SphereCycle.Current().tick || previousTick != m_g76SphereProcess.Current().tick ||
+        previousTick != m_g76SphereCycle.Current().tick || (!beforeFirstSample && previousTick!=observer.tick) ||
         !m_g76SphereCycle.CanQuarantinePhysicalLine() || !m_g76SphereCycle.CanRemainTransportPaused(input.nowUs) ||
         !m_g76SphereProcess.CanQuarantinePhysicalLine() ||
         m_g76SphereCurrent.transportPauseCount == (std::numeric_limits<std::uint32_t>::max)() ||
-        !m_g76SpherePhysicalSource.BeginTransportGap(input.nowUs, m_edmZClockFrequency) ||
-        !m_g76SphereProcess.SuspendPhysicalLine()) return false;
+        !m_g76SpherePhysicalSource.BeginTransportGap(input.nowUs, m_edmZClockFrequency, beforeFirstSample?previousUs:0ULL) ||
+        !m_g76SphereProcess.SuspendPhysicalLine(previousTick, previousUs)) return false;
     m_g76Dropout = G76LineTransportGap{};
     m_g76Dropout.active = true;
     m_g76Dropout.session = request.session;
@@ -1098,7 +1136,7 @@ bool MotionCore::RetryG76LineTransportGap() noexcept
         gap.budgetUs > 5000000ULL || input.nowUs < gap.startedUs ||
         !m_g76SphereCycle.CanRemainTransportPaused(input.nowUs) ||
         NCG76SphereCycle::Detail::ClassifyClockFault(gap.lastTick, gap.lastUs, input,
-            request.minimumTickUs, request.maximumTickUs) ||
+            request.minimumTickUs, 0ULL) ||
         m_g76SphereCurrent.transportRetryCount == (std::numeric_limits<std::uint32_t>::max)()) return false;
     if (input.nowUs - gap.startedUs > gap.budgetUs) {
         m_g76SphereCurrent.transportBudgetExpired = true;
@@ -1143,7 +1181,7 @@ bool MotionCore::QualifyG76LineTransportGap() noexcept
         input.nowUs < gap.startedUs || !gap.budgetUs || gap.budgetUs > 5000000ULL ||
         !m_g76SphereCycle.CanRemainTransportPaused(input.nowUs) ||
         NCG76SphereCycle::Detail::ClassifyClockFault(gap.lastTick, gap.lastUs, input,
-            request.minimumTickUs, request.maximumTickUs)) return false;
+            request.minimumTickUs, 0ULL)) return false;
     if (input.nowUs - gap.startedUs > gap.budgetUs) {
         m_g76SphereCurrent.transportBudgetExpired = true;
         return false;
@@ -1177,12 +1215,19 @@ bool MotionCore::QualifyG76LineTransportGap() noexcept
     const bool safeLevel = revision && m_collisionRuntimeConfiguration == revision && m_collisionConfigurationValid &&
         m_collisionCurrent.valid && !m_collisionCurrent.shortActive;
     if (gap.resumeTick) {
-        if (!safeLevel || !input.pdoValid || gap.zeroSentTick != gap.resumeTick ||
-            gap.resumeTick + 1ULL != input.tick || !G76SphereDropoutStandstill()) return false;
+        if (gap.zeroSentTick != gap.resumeTick || gap.resumeTick + 1ULL != input.tick) return false;
+        if (!safeLevel || !input.pdoValid || !G76SphereDropoutStandstill()) {
+            // A fresh short or renewed movement withdraws the pending release.
+            // Keep the same zero fence and absolute deadline until proof returns.
+            if (!m_g76SphereProcess.ResuspendRequalifiedPhysicalLine()) return false;
+            gap.resumeTick = 0ULL;
+            return true;
+        }
         gap.active = false;
         m_g76SphereCurrent.transportPaused = false;
         m_g76SphereCurrent.transportShortBlocked = false;
         m_g76SphereCurrent.transportResumeTick = input.tick;
+        m_g76SphereCurrent.transportMissDisposition = MotionG76TransportMissDisposition::Resumed;
         return true;
     }
     // The first recovered exchange follows a bad one. Its ADC/servo status may
@@ -1190,6 +1235,18 @@ bool MotionCore::QualifyG76LineTransportGap() noexcept
     if (firstGood || !safeLevel || !input.pdoValid || !G76SphereDropoutStandstill()) return true;
     NCG76SphereGapProcess::Input process{};
     process.nominal = m_g76SphereCycle.Current();
+    // These describe the frozen checkpoint only; no completion or send is minted.
+    process.holdResetActive = process.nominal.held || process.nominal.holdActive;
+    process.stationaryNominal = request.geometry.kind == NCG76SphereRuntimeGeometry::Kind::Line &&
+        request.geometry.travelMm == 0.0;
+    process.timingStopActive = process.nominal.finishActive || process.nominal.timeLimitReached ||
+        process.nominal.timePhase == static_cast<std::uint8_t>(NCMachiningTime::TimePhase::TimedOut);
+    process.suspended = process.nominal.flushActive || process.holdResetActive ||
+        NCG76SphereCycle::SuspendsForGapHistory(process.nominal) || process.timingStopActive;
+    process.currentFlushActive = process.nominal.flushActive;
+    process.currentFlushSequence = process.nominal.flushRequestSequence;
+    process.completedFlushSequence = process.nominal.flushCompletedSequence;
+    process.abortedFlushSequence = process.nominal.flushAbandonedSequence;
     process.gapFeedPhase = m_g76SphereCycle.ResolveGapFeedPhase();
     process.candidateMCS = m_g76SphereCycle.Command().commandMCS;
     process.session = request.session;
@@ -1203,6 +1260,14 @@ bool MotionCore::QualifyG76LineTransportGap() noexcept
     input.zeroSendTick = gap.zeroSentTick;
     if (!m_g76SphereProcess.RequalifyPhysicalLine(process, gap.budgetUs) ||
         !m_g76SphereCycle.RequalifyPhysicalLine(input, gap.budgetUs)) return false;
+    if (m_g76SphereCycle.Current().phase==NCG76SphereCycle::Phase::InspectionJog ||
+        m_g76SphereInspectionDeadlineUs!=0ULL) {
+        // The transport stop retires the live inspection button even if its
+        // heartbeat continued. Preserve the detour so START can retrace it.
+        if (m_g76SphereCycle.Current().inspectionJogActive && !m_g76SphereCycle.EndInspectionJog()) return false;
+        m_g76SphereInspectionDeadlineUs=0ULL;m_g76SphereInspectionLeaseAxis=-1;
+        m_g76SphereInspectionLeaseDirection=0;m_g76SphereInspectionBlocked=true;
+    }
     // Keep serializing the qualified zero on this baseline tick. The next
     // exchange must acknowledge it before Step can consume a new GAP demand.
     gap.resumeTick = input.tick;
@@ -1230,6 +1295,8 @@ void MotionCore::ObserveG76SphereRuntimeInput(bool cleanReceiveDeadline, bool co
         m_g01ResponseTrace.AllowDump();
     }
     // EDM386_G01_RESPONSE_TRACE_END
+    if(cleanReceiveDeadline&&!m_ncSettleRuntimeCycleValid)
+        m_g76LastEmptyRxTick=m_ncSettleRuntimeCycleTick;
     const auto previousTick = m_g76SphereInput.tick;
     const auto previousUs = m_g76SphereInput.nowUs;
     m_g76SphereInput=NCG76SphereCycle::Input{};
@@ -1255,7 +1322,13 @@ void MotionCore::ObserveG76SphereRuntimeInput(bool cleanReceiveDeadline, bool co
     const bool mapping=(expectedMask&7U)==7U&&frozen.axisMask==expectedMask&&
         SphereCommandMask(frozen.command)==expectedMask&&
         frozen.command.axisCount==static_cast<int>(SpherePresentAxisCount(frozen.request));
-    const bool inspectRecovery = m_g76Dropout.active && m_ncSettleRuntimeCycleValid;
+    // The first confirmed return following a missing frame restores continuity
+    // evidence. Check its actual drive/status data but do not start a queued
+    // physical parent until a second, contiguous valid sample arrives.
+    const bool pendingBaseline=!m_g76SphereRunning&&read&&frozen.request.physicalZManual&&
+        m_ncSettleRuntimeCycleValid&&!m_ncSettleRuntimeCycleContiguous&&confirmedCombinedReturn&&
+        input.tick>1ULL&&m_g76LastEmptyRxTick==input.tick-1ULL;
+    const bool inspectRecovery = (m_g76Dropout.active && m_ncSettleRuntimeCycleValid)||pendingBaseline;
     bool source=read&&mapping&&frozen.request.session&&(input.pdoValid||inspectRecovery)&&input.powerInhibited&&
         m_edmZClockValid&&m_edmZClockFrequency!=0ULL&&input.nowUs&&m_pContexts!=nullptr&&m_pContexts->size()>=SphereAxisCount(frozen.request);
     MotionG76SphereInputGate gate=MotionG76SphereInputGate::None;int failedAxis=-1;
@@ -1333,6 +1406,12 @@ void MotionCore::ObserveG76SphereRuntimeInput(bool cleanReceiveDeadline, bool co
     }
     input.sourceValid=source;
     SetG76SphereInputDiagnostic(MotionG76SphereInputStage::Observe,gate,failedAxis);
+    if(gate==MotionG76SphereInputGate::PdoCycleInvalid)
+        m_g76SphereInputObservation.emptyRxProved=cleanReceiveDeadline;
+    if(!m_g76SphereRunning&&read&&frozen.request.physicalZManual&&!m_ncSettleRuntimeCycleValid){
+        ObserveG76PendingInvalidPdo(frozen,cleanReceiveDeadline&&gate==MotionG76SphereInputGate::PdoCycleInvalid);
+        return;
+    }
     // A completed parent may retain its HOLD/START high-water marks while NC
     // publishes the next one. Only the exact sampled parent owns those marks.
     if(m_g76SphereCurrent.session==frozen.request.session&&
@@ -1340,21 +1419,40 @@ void MotionCore::ObserveG76SphereRuntimeInput(bool cleanReceiveDeadline, bool co
        m_g76SphereCurrent.owner.Matches(frozen.command.ownerLease)){
         input.holdSequence=m_g76SphereCurrent.holdSequence;input.startSequence=m_g76SphereCurrent.startSequence;
     }
+    // This counter belongs to one physical block. A matching fresh combined
+    // exchange ends a burst even while the independent stop/ADC proof is pending.
+    const bool cleanMiss = m_g76SphereRunning && m_g76SphereFrozen.request.physicalZManual &&
+        cleanReceiveDeadline && !m_ncSettleRuntimeCycleValid && gate == MotionG76SphereInputGate::PdoCycleInvalid;
+    auto& transport=m_g76SphereCurrent;
+    if (cleanMiss) {
+        ++transport.transportMissCount; // The validated maximum is below the master watchdog.
+        transport.transportMissPeak=(std::max)(transport.transportMissPeak,transport.transportMissCount);
+        if (transport.transportMissCount > transport.transportMissLimit) {
+            transport.transportMissDisposition=MotionG76TransportMissDisposition::LimitExceeded;
+            FailG76SphereRuntime(1U,true);
+            return;
+        }
+        transport.transportMissDisposition=MotionG76TransportMissDisposition::Paused;
+        if (m_g76Dropout.active) {
+            if (RetryG76LineTransportGap()) return;
+            transport.transportMissDisposition=MotionG76TransportMissDisposition::RequalificationFailed;
+        } else {
+            if (BeginG76LineTransportGap(previousTick, previousUs)) return;
+            transport.transportMissDisposition=MotionG76TransportMissDisposition::StateNotEligible;
+        }
+        FailG76SphereRuntime(1U,true);
+        return;
+    }
     if (m_g76Dropout.active) {
-        // Only the current call's proven all-NoData deadline may retry. TX
-        // failures, malformed/foreign data and all other invalid causes stop.
-        if (cleanReceiveDeadline && !m_ncSettleRuntimeCycleValid &&
-            gate == MotionG76SphereInputGate::PdoCycleInvalid && RetryG76LineTransportGap()) return;
+        if (m_ncSettleRuntimeCycleValid && confirmedCombinedReturn) transport.transportMissCount=0U;
         if (!source || !confirmedCombinedReturn || !QualifyG76LineTransportGap()) {
+            transport.transportMissDisposition=MotionG76TransportMissDisposition::RequalificationFailed;
             SetG76SphereInputDiagnostic(MotionG76SphereInputStage::Observe,
                 gate == MotionG76SphereInputGate::None ? MotionG76SphereInputGate::InputSourceInvalid : gate, failedAxis);
             FailG76SphereRuntime(1U,true);
             return;
         }
         if (m_g76Dropout.active) return;
-    } else if (m_g76SphereRunning && cleanReceiveDeadline && !m_ncSettleRuntimeCycleValid &&
-        gate == MotionG76SphereInputGate::PdoCycleInvalid && BeginG76LineTransportGap(previousTick, previousUs)) {
-        return;
     }
     if(m_g76SphereRunning){
         const auto& output=m_g76SphereCycle.Command();
@@ -1376,6 +1474,9 @@ void MotionCore::ObserveG76SphereRuntimeInput(bool cleanReceiveDeadline, bool co
             m_g76SpherePhysicalMinimum[i]=low;m_g76SpherePhysicalMaximum[i]=high;
         }
         input.physicalSettled=settled;m_g76SpherePhysicalRange=settled;
+        input.heldClockRequalificationAllowed=confirmedCombinedReturn&&input.pdoValid&&settled&&same&&
+            output.zeroDemand&&m_g76SphereCycle.Current().held&&input.nowUs>previousUs&&
+            NCG76SphereCycle::Detail::IsBoundedHeldClockDelay(input.nowUs-previousUs,frozen.request.maximumTickUs);
         m_g76SpherePhysicalTick=input.tick;
         if(settled)m_g76SpherePhysicalReference=output.commandMCS;
         // Invalid PDO callbacks may skip interpolation. Contain here, before
@@ -1393,17 +1494,15 @@ bool MotionCore::LoadG76SphereCommand(const MotionCommand& front) noexcept
         m_g76SphereAdmissionSession=m_g76SphereFrozen.request.session;m_g76SphereAdmissionTick=m_ncSettleRuntimeCycleTick;
     }
     const auto reject=[&](std::uint32_t code) noexcept {
-        MotionCommand popped{};
-        if(HasPendingExecutionEpochChange()||!m_Group.cmdQueue.ConsumerTryPop(popped))return false;
-        m_g76SphereCurrent=MotionG76SphereFeedback{};m_g76SphereCurrent.session=m_g76SphereFrozen.request.session;
-        m_g76SphereCurrent.identity=popped.execution;m_g76SphereCurrent.owner=popped.ownerLease;
-        m_g76SphereCurrent.accepted=true;m_g76SphereCurrent.terminal=true;m_g76SphereCurrent.runtimeFault=code;
-        if(code==1U)CaptureG76SphereInputFault();
-        m_g76SphereCycle.Reset();RejectMotionCommand(popped,MotionRejectReason::NOT_READY,SphereRuntimeAlarm);
-        PublishG76SphereRuntime();AlarmManager::GetInstance().Trigger(SphereRuntimeAlarm,popped.sourceLinePC);
-        RequestEmergencyStopAllAxes();return false;
+        return RejectG76SphereAdmission(m_g76SphereFrozen,code);
     };
     if(GetCommandAuthorizationFailure(front)!=MotionRejectReason::NONE)return reject(2U);
+    if(m_g76AdmissionMiss.session==m_g76SphereFrozen.request.session&&
+       m_g76AdmissionMiss.count>m_g76AdmissionMiss.limit)return reject(1U);
+    if(m_g76SphereFrozen.request.physicalZManual&&m_ncSettleRuntimeCycleValid&&!m_ncSettleRuntimeCycleContiguous&&
+       m_g76SphereInput.sourceValid&&m_g76SphereInput.powerInhibited&&!m_g76SphereInput.cancel&&
+       m_g76SphereInput.tick==m_ncSettleRuntimeCycleTick&&m_g76SphereInput.physicalSequence==m_g76SphereInput.tick&&
+       m_g76SphereInput.tick>1ULL&&m_g76LastEmptyRxTick==m_g76SphereInput.tick-1ULL)return false;
     if(!m_g76SphereInput.sourceValid||!m_g76SphereInput.pdoValid||!m_g76SphereInput.powerInhibited||
         !m_g76SphereInput.tick||!m_g76SphereInput.nowUs||m_g76SphereInput.cancel||
         m_g76SphereInput.tick!=m_ncSettleRuntimeCycleTick||
@@ -1636,6 +1735,9 @@ bool MotionCore::LoadG76SphereCommand(const MotionCommand& front) noexcept
     m_g76SphereCurrent.previousParentPC=previousParentPC;
     TrackMotionCommandAccepted(command);m_g76SphereCycle.Reset();
     m_g76SphereProcessFrozen=processRead?incoming:G76SphereProcessFrozen{};
+    m_g76SphereCurrent.transportMissLimit=static_cast<std::uint8_t>(m_g76SphereProcessFrozen.config.maxMissedPdoCycles);
+    if(m_g76AdmissionMiss.session==m_g76SphereCurrent.session)
+        m_g76SphereCurrent.transportMissPeak=m_g76AdmissionMiss.peak;
     m_g76SphereWorkTimeSequence=0ULL;
     m_g76SphereWorkTimeRecipeGeneration=m_g76SphereProcessFrozen.config.recipeGeneration;
     m_g76SphereRequestedWorkTimeUs=m_g76SphereProcessFrozen.config.workTimeUs;
@@ -1671,19 +1773,17 @@ bool MotionCore::LoadG76SphereCommand(const MotionCommand& front) noexcept
         m_g76SphereGainBanks.ConfiguredMask()==SphereAxisMask(request)&&m_edmZClockValid&&
         m_g76SpherePhysicalSource.Begin(m_g76SpherePhysicalProfile,m_g76SphereAnalogInput,
             m_g76SphereAnalogRead,request.session,m_edmZMonotonicUs,m_edmZClockFrequency));
+    const auto& geometry=request.geometry;
+    const unsigned contourP=NCG76OrbitContour::ModeP(geometry);
+    const bool variableContour=geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+        (geometry.quadrantMask!=NCG76QuadrantPolicy::FullMask||
+         NCG76OrbitContour::IsFixedRadiusContour(geometry)||NCG76OrbitContour::IsAngleTaperContour(geometry)||
+         contourP==16U||contourP==17U||(contourP>=21U&&contourP<=27U));
     const bool processReady=manualPhysicalReady&&m_g76SphereProcess.Begin(processScope?process.config:NCG76SphereGapProcess::Config{},
-        m_g76SphereFrozen.request.session,continueProcess?&continuation:nullptr,simulationMode,
-        (NCG76OrbitContour::IsFixedRadiusContour(m_g76SphereFrozen.request.geometry)||
-         NCG76OrbitContour::ModeP(m_g76SphereFrozen.request.geometry)==16U||
-         NCG76OrbitContour::ModeP(m_g76SphereFrozen.request.geometry)==17U||
-         NCG76OrbitContour::ModeP(m_g76SphereFrozen.request.geometry)==21U||
-         NCG76OrbitContour::ModeP(m_g76SphereFrozen.request.geometry)==22U||
-         NCG76OrbitContour::ModeP(m_g76SphereFrozen.request.geometry)==23U||
-         NCG76OrbitContour::ModeP(m_g76SphereFrozen.request.geometry)==24U||
-         NCG76OrbitContour::ModeP(m_g76SphereFrozen.request.geometry)==25U||
-         NCG76OrbitContour::ModeP(m_g76SphereFrozen.request.geometry)==26U||
-         NCG76OrbitContour::ModeP(m_g76SphereFrozen.request.geometry)==27U)?&m_g76SphereFrozen.request.geometry:nullptr,
-        request.physicalZManual?&m_g76SpherePhysicalSource.Config():nullptr);
+        request.session,continueProcess?&continuation:nullptr,simulationMode,variableContour?&geometry:nullptr,
+        request.physicalZManual?&m_g76SpherePhysicalSource.Config():nullptr)&&
+        (variableContour||!NCG76SphereRuntimeGeometry::HasJoinedBottomContour(geometry)||
+            m_g76SphereProcess.BindFrozenLegacyContourApproach(request.session,geometry));
     NCG76SphereCycle::FlushConfig flush{};
     if(!holdRead||m_g76SphereHoldFrozen.session!=m_g76SphereFrozen.request.session||
        !SphereIdentity(m_g76SphereHoldFrozen.identity,command.execution)||
@@ -1703,6 +1803,7 @@ bool MotionCore::LoadG76SphereCommand(const MotionCommand& front) noexcept
        !MotionG76SphereMachiningTime::Matches(m_g76SphereHoldFrozen.machiningTime,m_g76SphereFrozen.request)||
        (m_g76SphereHoldFrozen.enabled&&!NCHoldRecovery::Valid(m_g76SphereHoldFrozen.config))||
        process.config.orbitFeedsEnabled!=m_g76SphereFrozen.orbitFeedsEnabled||
+       process.config.recipeFlushHeightLimitScaled!=m_g76SphereFrozen.request.recipeFlushHeightLimitScaled||
        !MotionG76SphereParameterFeeds::Matches(m_g76SphereFrozen.request,process.config)||
        (m_g76SphereFrozen.signedMotionEnabled&&
         (!processScope||!processReady||!process.config.signedMotionEnabled))||
@@ -1729,6 +1830,8 @@ bool MotionCore::LoadG76SphereCommand(const MotionCommand& front) noexcept
     // disturb the next measured cycle interval. NC admission still records
     // memory observations. The clock and fresh-source guards remain strict.
     NCG76SphereCycle::GapConfig gap{};gap.enabled=m_g76SphereFrozen.signedMotionEnabled;
+    gap.shortRetreatBoundaryTimeoutUs=request.physicalZManual?
+        static_cast<std::uint64_t>(process.config.shortRetreatBoundaryTimeoutMs)*1000ULL:0ULL;
     // P50 keeps its existing internal-leg history. EDM309 adds one released
     // primitive predecessor for signed B2 GAP only; E5 flush remains local.
     gap.crossLegRetreatEnabled=gap.enabled&&
@@ -1747,6 +1850,30 @@ bool MotionCore::LoadG76SphereCommand(const MotionCommand& front) noexcept
     }
     m_g76Scope=G76ScopeEvidence{};
     m_g76Scope.session=m_g76SphereFrozen.request.session;
+    // Only the separately proved adjacent-parent accounting continuation
+    // may carry a complete depth round. Never start a partial maximum in
+    // the middle of an inherited E5 clock or after a missing PDO interval.
+    const auto& depthGeometry=m_g76SphereFrozen.request.geometry;
+    const bool continueDepth=continueProcess&&m_g76ScopeDepth.valid&&
+        m_g76ScopeDepth.session==previous.session&&
+        m_g76ScopeDepth.roundId==continuation.e5StartUs&&continuation.e5StartUs!=0ULL&&
+        m_g76ScopeDepth.tick!=0ULL&&m_g76SphereInput.tick>=m_g76ScopeDepth.tick&&
+        m_g76SphereInput.tick-m_g76ScopeDepth.tick<=1ULL&&
+        m_g76SphereInput.nowUs>=m_g76ScopeDepth.nowUs&&SphereScopeZLine(depthGeometry)&&
+        m_g76ScopeDepth.positiveFeed==(depthGeometry.endMCS[2]>depthGeometry.startMCS[2]);
+    if(!continueDepth)m_g76ScopeDepth=G76ScopeDepthEvidence{};
+    m_g76ScopeDepth.session=m_g76SphereFrozen.request.session;
+    m_g76ScopeDepth.tick=m_g76SphereInput.tick;m_g76ScopeDepth.nowUs=m_g76SphereInput.nowUs;
+    m_g76ScopeDepth.lastStartUs=m_g76SphereProcess.E5StartUs();
+    if(continueDepth){
+        m_g76ScopeDepth.active=!m_g76ScopeDepth.preFlushValid;
+        m_g76ScopeDepth.frozen=m_g76ScopeDepth.preFlushValid;
+        const double actual=m_g76SphereInput.actualMCS[2];
+        if(!std::isfinite(actual))m_g76ScopeDepth.valid=m_g76ScopeDepth.active=false;
+        else if(m_g76ScopeDepth.active&&
+            (m_g76ScopeDepth.positiveFeed?actual>m_g76ScopeDepth.deepest:actual<m_g76ScopeDepth.deepest))
+            m_g76ScopeDepth.deepest=actual;
+    }
     // Inspection has a stricter installed XYZ box independent of G22/G23.
     // Do not tighten the machining or nominal-history envelope under G23.
     m_g76SphereInspectionTravelMask=0U;
@@ -1812,6 +1939,74 @@ bool MotionCore::LoadG76SphereCommand(const MotionCommand& front) noexcept
     // EDM386_G01_RESPONSE_TRACE_END
     CommitCommandPathModeConsumerAuthority(command,MotionCommandPathModeAuthorityDecision::APPLY_EXACT_STOP);
     TrackMotionCommandStarted(command);loadReservation.Release();PublishG76SphereRuntime();return true;
+}
+
+bool MotionCore::RejectG76SphereAdmission(const G76SphereFrozen& frozen,std::uint32_t code) noexcept
+{
+    if(HasPendingExecutionEpochChange()||!m_Group.cmdQueue.ConsumerTryPop(m_g76PendingRxFront))return false;
+    // Invalid callbacks never enter the loader, so bind its regular fault
+    // reporting context only when this queued request has actually been popped.
+    if(&frozen!=&m_g76SphereFrozen)m_g76SphereFrozen=frozen;
+    const auto& popped=m_g76PendingRxFront;
+    m_g76SphereCurrent=MotionG76SphereFeedback{};
+    m_g76SphereCurrent.session=frozen.request.session;
+    m_g76SphereCurrent.identity=popped.execution;m_g76SphereCurrent.owner=popped.ownerLease;
+    m_g76SphereCurrent.accepted=true;m_g76SphereCurrent.terminal=true;m_g76SphereCurrent.runtimeFault=code;
+    const auto& miss=m_g76AdmissionMiss;
+    if(miss.session==frozen.request.session){
+        m_g76SphereCurrent.transportMissLimit=miss.limit;
+        m_g76SphereCurrent.transportMissPeak=miss.peak;
+        if(miss.count>miss.limit){
+            m_g76SphereCurrent.transportMissCount=miss.count;
+            m_g76SphereCurrent.transportMissDisposition=MotionG76TransportMissDisposition::LimitExceeded;
+        }
+    }
+    if(code==1U)CaptureG76SphereInputFault();
+    m_g76SphereCycle.Reset();RejectMotionCommand(popped,MotionRejectReason::NOT_READY,SphereRuntimeAlarm);
+    PublishG76SphereRuntime();AlarmManager::GetInstance().Trigger(SphereRuntimeAlarm,popped.sourceLinePC);
+    RequestEmergencyStopAllAxes();return false;
+}
+
+// Invalid cycles skip interpolation, including the queue loader. Observe a
+// submitted, still unstarted block here so miss N+1 can reject it on that tick.
+// A successful enqueue is proved by the actual front, not by the producer's
+// earlier claim store. A previous terminal block has no matching queue front.
+void MotionCore::ObserveG76PendingInvalidPdo(const G76SphereFrozen& frozen,bool cleanMiss) noexcept
+{
+    const auto session=frozen.request.session;
+    if(m_Group.isActive||m_g76SphereRunning||!session||!frozen.request.physicalZManual||
+       m_g76SpherePhysicalClaim.load(std::memory_order_acquire)!=session||
+       !TryPeekNextMotionCommand(m_g76PendingRxFront)||
+       std::memcmp(&m_g76PendingRxFront,&frozen.command,sizeof(MotionCommand))!=0)return;
+    auto& miss=m_g76AdmissionMiss;
+    if(miss.session!=session){
+        miss=G76AdmissionMiss{};
+        miss.session=session;
+    }
+    if(miss.count>miss.limit){
+        (void)RejectG76SphereAdmission(frozen,1U);
+        return;
+    }
+    const auto tick=m_ncSettleRuntimeCycleTick;
+    const bool adjacent=miss.lastTick&&tick>miss.lastTick&&tick-miss.lastTick==1ULL;
+    if(!adjacent)miss.count=0U;
+    // The sidecar was published before this command. A failed identity or
+    // config check follows ordinary rejection, with no borrowed limit.
+    if(m_g76SphereProcessRequests.Read(m_g76SphereIncomingProcessFrozen).Ready()){
+        const auto& process=m_g76SphereIncomingProcessFrozen;
+        if(process.session==session&&SphereIdentity(process.identity,frozen.command.execution)&&
+           process.owner.Matches(frozen.command.ownerLease)&&process.config.physicalZManual&&
+           process.config.maxMissedPdoCycles<=EDM20::MaximumMissedPdoCycles){
+            miss.limit=static_cast<std::uint8_t>(process.config.maxMissedPdoCycles);
+            if(cleanMiss){
+                miss.lastTick=tick;
+                ++miss.count; // The limit is bounded below the eight-cycle master watchdog.
+                miss.peak=(std::max)(miss.peak,miss.count);
+                if(miss.count<=miss.limit)return;
+            }
+        }
+    }
+    (void)RejectG76SphereAdmission(frozen,1U);
 }
 
 bool MotionCore::RequestG76SphereResetCancellation(std::uint64_t session,const MotionExecutionIdentity& identity,
@@ -1993,10 +2188,13 @@ void MotionCore::FailG76SphereRuntime(std::uint32_t fault,bool emergency) noexce
     if(fault==2U&&IsG76SphereResetOutputHeld())return;
     // A member PID fault can retire the parent before later members run.
     // Keep a one-pass image fence so the final publisher scrubs every slot.
-    if(!EDM385::Empty(m_g76SphereProcessFrozen.config.flushProfile.axisModeLimits))
+    if(m_g76SphereCycle.ReturnGapHandoffPending() ||
+       !EDM385::Empty(m_g76SphereProcessFrozen.config.flushProfile.axisModeLimits))
         m_g76SphereFinalGuard.faultedTick=m_ncSettleRuntimeCycleTick;
     const bool cancelled=GetCurrentExecutionEpoch()!=m_g76SphereFrozen.command.execution.epoch||
         !IsMotionOwnerLeaseCurrent(m_g76SphereFrozen.command.ownerLease)||HasPendingSafetyOrRecoveryRequests();
+    m_g76B2HoldArc.Flush();
+    m_g76B3HoldLine.Flush();
     if(fault==1U)CaptureG76SphereInputFault();
     m_g76Dropout.active=false;m_g76SphereCurrent.transportPaused=false;
     m_g76SphereCurrent.runtimeFault=fault;m_g76SphereCurrent.terminal=true;m_g76SphereCurrent.completed=false;
@@ -2005,7 +2203,8 @@ void MotionCore::FailG76SphereRuntime(std::uint32_t fault,bool emergency) noexce
     m_g76SphereProcess.Revoke();m_g76SphereProcessSentTick=0ULL;
     if(cancelled)AbortTrackedMotionCommand();
     else{
-        const auto alarm=fault==SphereTimeLimitRuntimeFault?SphereTimeLimitAlarm:SphereRuntimeAlarm;
+        const auto alarm=fault==SphereTimeLimitRuntimeFault?SphereTimeLimitAlarm:
+            fault==SphereShortRetreatRuntimeFault?SphereShortRetreatAlarm:SphereRuntimeAlarm;
         FaultTrackedMotionCommand(alarm,MotionRejectReason::NOT_READY);
         AlarmManager::GetInstance().Trigger(alarm,m_g76SphereFrozen.command.sourceLinePC);
     }
@@ -2111,6 +2310,7 @@ bool MotionCore::StepG76SphereRuntime() noexcept
         if(!stop&&(intent.axis<0||intent.axis>2||(intent.direction!=1&&intent.direction!=-1))){
             guardedFail(6U,true);return true;
         }
+        if(!stop&&intent.transportPauseCount!=m_g76SphereCurrent.transportPauseCount)continue;
         if(stop){
             (void)m_g76SphereCycle.EndInspectionJog();m_g76SphereInspectionDeadlineUs=0ULL;
             m_g76SphereInspectionLeaseAxis=-1;m_g76SphereInspectionLeaseDirection=0;
@@ -2148,6 +2348,7 @@ bool MotionCore::StepG76SphereRuntime() noexcept
             m_g76SphereInspectionLeaseAxis=-1;m_g76SphereInspectionLeaseDirection=0;
             m_g76SphereInspectionBlocked=false;
         }else if(m_g76SphereInspectionDeadlineUs!=0ULL&&!m_g76SphereInspectionBlocked&&
+                 lease.transportPauseCount==m_g76SphereCurrent.transportPauseCount&&
                  lease.holdSequence==m_g76SphereInspectionLeaseHold&&lease.axis==m_g76SphereInspectionLeaseAxis&&
                  lease.direction==m_g76SphereInspectionLeaseDirection&&m_g76SphereCycle.Current().inspectionJogActive){
             m_g76SphereInspectionDeadlineUs=input.nowUs>(std::numeric_limits<std::uint64_t>::max)()-750000ULL?
@@ -2187,6 +2388,7 @@ bool MotionCore::StepG76SphereRuntime() noexcept
         guardedFail(9U,true);return true;
     }
     if(processFrozen.config.orbitFeedsEnabled!=m_g76SphereFrozen.orbitFeedsEnabled||
+       processFrozen.config.recipeFlushHeightLimitScaled!=m_g76SphereFrozen.request.recipeFlushHeightLimitScaled||
        !MotionG76SphereParameterFeeds::Matches(m_g76SphereFrozen.request,processFrozen.config)){
         guardedFail(9U,true);return true;
     }
@@ -2243,8 +2445,30 @@ bool MotionCore::StepG76SphereRuntime() noexcept
         !processBefore.tick&&previousNominal.phase==NCG76SphereCycle::Phase::Settle&&
         previousNominal.nominalProgressMm==0.0;
     if(signedMotion&&!gapCurrent&&!processSeed){guardedFail(9U,true);return true;}
+    input.orbitPositioningFeedMmMin=m_g76SphereProcess.OrbitPositioningFeedMmMin(previousNominal.phase);
     input.gapValid=signedMotion&&gapCurrent;
     input.signedGapSpeedMmMin=input.gapValid?processBefore.signedGapSpeedMmMin:0.0;
+    input.qualifiedShort=input.gapValid&&m_g76SphereFrozen.request.physicalZManual&&
+        processBefore.qualifiedShortValid&&processBefore.qualifiedShortActive;
+    m_g76SphereCurrent.shortRetreatBoundaryShortValid=input.gapValid&&processBefore.qualifiedShortValid;
+    m_g76SphereCurrent.shortRetreatBoundaryShortActive=input.qualifiedShort;
+    m_g76SphereCurrent.shortRetreatBoundaryVoltageV=input.gapValid?processBefore.voltageV:0.0;
+    m_g76SphereCurrent.shortRetreatBoundaryDemandMmMin=input.signedGapSpeedMmMin;
+    // EDM386: the same qualified, previously evaluated physical sample owns
+    // both return capture and its P/N demand. No second AD read or UI value.
+    // Every admitted physical line, arc and G76 shape shares this source;
+    // the Cycle proves each return route and its actual geometric rejoin.
+    input.gapReturnMonitoring=signedMotion&&m_g76SphereFrozen.request.physicalZManual&&
+        NCG76PhysicalGapAdmission::AdmitsGeometry(m_g76SphereFrozen.request.geometry,
+            m_g76SphereFrozen.request.retreatMode);
+    input.gapVoltageV=input.gapValid?processBefore.voltageV:0.0;
+    input.gapReferenceV=input.gapValid?processBefore.referenceV:0.0;
+    input.gapReturnCaptureV=input.gapValid?m_g76SphereProcess.ReturnGapCaptureVoltageV():0.0;
+    // A real handoff can hold 70 V at zero speed. The final image guard
+    // proves both zero and moving serialized images; forward-work credit
+    // remains on the separate nonzero process-send receipt below.
+    input.acceptedSendTick=m_g76SphereFinalGuard.session==m_g76SphereFrozen.request.session?
+        m_g76SphereFinalGuard.returnGapSentTick:0ULL;
     const auto consumedCurveTick=processBefore.tick;
     const auto consumedGainRegion=processBefore.gainRegion;
     const bool consumedGainValid=input.gapValid&&processBefore.gainRegionValid;
@@ -2268,7 +2492,54 @@ bool MotionCore::StepG76SphereRuntime() noexcept
     input.flushRequestSequence=processCurrent&&processFrozen.config.enabled&&
         m_g76SphereProcess.LiveFlushEnabled()&&processBefore.pending?processBefore.requestSequence:0ULL;
     if(previousNominal.flushActive&&!processCurrent){guardedFail(9U,true);return true;}
+    // Compare this received encoder sample to the prior interpolation target:
+    // the next Step has not produced any position or velocity for this tick.
+    const auto& recovery=m_g76SphereCycle.recovery_;
+    const auto& recoveryLeg=m_g76SphereCycle.leg_;
+    using RecoveryStage=NCG76SphereCycle::Cycle::RecoveryStage;
+    auto traceStage=recovery.stage;
+    if(traceStage==RecoveryStage::PauseBraking||traceStage==RecoveryStage::PauseSettle)traceStage=recovery.pausedStage;
+    const auto& traceRequest=m_g76SphereFrozen.request;
+    if(traceRequest.physicalZManual&&traceRequest.retreatMode==2U&&previousNominal.holdActive&&
+       previousNominal.holdRoute==NCG76SphereCycle::HoldRoute::RetainedProcessPath&&
+       (traceStage==RecoveryStage::Retreat||traceStage==RecoveryStage::Forward)&&recovery.evaluationGeometry&&recoveryLeg.circle&&
+       (previousNominal.phase==NCG76SphereCycle::Phase::RecoveryMove||previousNominal.phase==NCG76SphereCycle::Phase::RecoveryBrake||
+        previousNominal.phase==NCG76SphereCycle::Phase::RecoverySettle)){
+        const auto& g=*recovery.evaluationGeometry;
+        const bool primitive=g.kind==NCG76SphereRuntimeGeometry::Kind::Arc;
+        MotionG76B2ArcTracking::XYZ center{{recoveryLeg.center[0],recoveryLeg.center[1],recoveryLeg.center[2]}};
+        if(primitive)center=g.arcCenterMCS;
+        double radius=g.radiusMm;
+        if(g.kind==NCG76SphereRuntimeGeometry::Kind::Sphere){
+            NCG76SphereRuntimeGeometry::Layer layer{};
+            radius=NCG76SphereRuntimeGeometry::LayerAt(g,recoveryLeg.circleLayer,layer)?layer.radiusMm:0.0;
+        }
+        m_g76B2HoldArc.Observe(traceRequest.session,m_g76SphereFrozen.command.execution,m_g76SphereFrozen.command.ownerLease,
+            previousNominal.holdSequence,traceStage==RecoveryStage::Forward,recovery.ordinal,input.tick,previousNominal.tick,
+            g.u,g.v,center,radius,input.actualMCS,previousCommand);
+    }else m_g76B2HoldArc.Flush();
+    const bool bridgeOut=traceStage==RecoveryStage::BridgeOutLines;
+    const bool bridgeIn=traceStage==RecoveryStage::BridgeInLines;
+    if(traceRequest.physicalZManual&&(traceRequest.retreatMode==3U||traceRequest.retreatMode==4U)&&previousNominal.holdActive&&
+       previousNominal.holdRoute==NCG76SphereCycle::HoldRoute::TaperCenterline&&(bridgeOut||bridgeIn)&&
+       recovery.bridgeIndex>0U&&recovery.bridgeIndex<recovery.bridgeCount&&
+       (previousNominal.phase==NCG76SphereCycle::Phase::RecoveryMove||previousNominal.phase==NCG76SphereCycle::Phase::RecoveryBrake||
+        previousNominal.phase==NCG76SphereCycle::Phase::RecoverySettle)){
+        const auto& fromHold=recovery.bridgePoints[recovery.bridgeIndex-1U];
+        const auto& toHold=recovery.bridgePoints[recovery.bridgeIndex];
+        m_g76B3HoldLine.Observe(traceRequest.session,m_g76SphereFrozen.command.execution,m_g76SphereFrozen.command.ownerLease,
+            previousNominal.holdSequence,bridgeIn,previousNominal.phase==NCG76SphereCycle::Phase::RecoverySettle,
+            input.tick,previousNominal.tick,bridgeOut?fromHold:toHold,bridgeOut?toHold:fromHold,input.actualMCS,previousCommand);
+    }else m_g76B3HoldLine.Flush();
+    const auto beforeSweep=m_g76SphereCycle.LastOrbitSweepDiagnostic().sequence;
     const auto output=m_g76SphereCycle.Step(input);
+    const auto& completedSweep=m_g76SphereCycle.LastOrbitSweepDiagnostic();
+    if(completedSweep.sequence!=beforeSweep&&completedSweep.session==m_g76SphereFrozen.request.session)
+        m_g76OrbitSweeps.Publish(completedSweep,m_g76SphereFrozen.command.execution,
+            m_g76SphereFrozen.command.ownerLease);
+    if(m_g76SphereCycle.ShortRetreatBoundaryWaiting()||
+       m_g76SphereCycle.Current().fault==NCG76SphereCycle::Fault::ShortRetreatBoundaryTimeout)
+        m_g76SphereCurrent.shortRetreatBoundaryPhase=static_cast<std::uint8_t>(previousNominal.phase);
     RefreshG76SphereLiveRecipeReceipts();
     // EDM386_G01_RESPONSE_TRACE_BEGIN
     // START may leave Held during this Step; close the dump gate immediately.
@@ -2278,16 +2549,21 @@ bool MotionCore::StepG76SphereRuntime() noexcept
     if(output.emergencyStopRequired||output.faulted){
         const bool timeLimit=!output.emergencyStopRequired&&output.faulted&&output.stopped&&output.zeroDemand&&
             m_g76SphereCycle.Current().fault==NCG76SphereCycle::Fault::TimeLimit;
-        if(timeLimit){
+        const bool shortBoundary=!output.emergencyStopRequired&&output.faulted&&output.stopped&&output.zeroDemand&&
+            m_g76SphereCycle.Current().fault==NCG76SphereCycle::Fault::ShortRetreatBoundaryTimeout;
+        if(timeLimit||shortBoundary){
             // The deadline is not a successful endpoint. Retire the already
             // physically settled axes before withdrawing this runtime; otherwise
             // the next callback could enter the ordinary virtual-axis planner.
             if(!input.physicalSettled||!input.zeroFinalSend||!m_g76SphereZeroDemand||!RetireG80Axes()){
                 guardedFail(3U,true);return true;
             }
-            m_Group.isActive=false;m_g76SphereCurrent.timeLimitStopped=true;
+            m_Group.isActive=false;m_g76SphereCurrent.timeLimitStopped=timeLimit;
+            m_g76SphereCurrent.shortRetreatBoundaryStopped=shortBoundary;
+            if(shortBoundary)m_g76SphereCurrent.processShadow=processBefore;
         }
-        guardedFail(timeLimit?SphereTimeLimitRuntimeFault:3U,!timeLimit);return true;
+        guardedFail(timeLimit?SphereTimeLimitRuntimeFault:shortBoundary?SphereShortRetreatRuntimeFault:3U,
+            !timeLimit&&!shortBoundary);return true;
     }
     NCG76SphereGapProcess::Input processInput{};processInput.nominal=previousNominal;
     // Select the live leg AFTER Step: this evaluated demand is consumed on
@@ -2309,12 +2585,15 @@ bool MotionCore::StepG76SphereRuntime() noexcept
     processInput.powerInhibited=input.powerInhibited;
     if(m_g76SphereFrozen.request.physicalZManual)processInput.physicalFrame=m_g76SpherePhysicalSource.CurrentFrame();
     const auto& currentNominal=m_g76SphereCycle.Current();
+    processInput.heldClockRequalified=input.heldClockRequalificationAllowed&&previousNominal.held&&
+        currentNominal.phase==NCG76SphereCycle::Phase::RecoverySettle&&
+        currentNominal.heldRequalificationSequence>previousNominal.heldRequalificationSequence;
     if(!m_g76SphereLiveRecipeSequence&&!m_g76SphereCycle.HasPendingFlushFeeds()&&
        m_g76SphereCurrent.liveCurveTuningGeneration==m_g76SphereLiveTuningGeneration)
         m_g76SphereCurrent.liveFlushTuningGeneration=m_g76SphereLiveTuningGeneration;
     processInput.suspended=input.hold||previousNominal.holdActive||currentNominal.holdActive||
         previousNominal.flushActive||currentNominal.flushActive||
-        previousNominal.gapHistoryActive||currentNominal.gapHistoryActive||
+        NCG76SphereCycle::SuspendsForGapHistory(previousNominal)||NCG76SphereCycle::SuspendsForGapHistory(currentNominal)||
         previousNominal.finishActive||currentNominal.finishActive||
         currentNominal.timeLimitReached||
         currentNominal.timePhase==static_cast<std::uint8_t>(NCMachiningTime::TimePhase::TimedOut);
@@ -2338,7 +2617,8 @@ bool MotionCore::StepG76SphereRuntime() noexcept
     m_g76Scope.tick=input.tick;m_g76Scope.curveTick=0ULL;
     m_g76Scope.gainRegion=0;m_g76Scope.gainRegionValid=false;
     m_g76Scope.referenceV=m_g76SphereProcess.Current().referenceV;
-    if(input.gapValid&&currentNominal.gapApplied&&!currentNominal.holdActive&&!currentNominal.flushActive){
+    if(input.gapValid&&currentNominal.gapApplied&&!currentNominal.holdActive&&
+       (!currentNominal.flushActive||m_g76SphereCycle.ReturnGapControlActive())){
         m_g76Scope.curveTick=consumedCurveTick;
         m_g76Scope.referenceV=consumedReferenceV;
         m_g76Scope.gainRegionValid=consumedGainValid;
@@ -2366,6 +2646,7 @@ bool MotionCore::StepG76SphereRuntime() noexcept
                 m_g76Scope.flushMotionUs=input.nowUs;
         }
     }
+    UpdateMachiningScopeDepthFromOwner(previousNominal,previousCommand,processInput.holdResetActive);
     if(!ApplyDeferredG76SphereRecipeFlush()){guardedFail(9U,true);return true;}
     RefreshG76SphereLiveRecipeReceipts();
     if((previousNominal.flushActive||currentNominal.flushActive||(signedMotion&&!output.complete))&&
@@ -2497,7 +2778,129 @@ bool MotionCore::StepG76SphereRuntime() noexcept
     stepReservation.Release();PublishG76SphereRuntime();return true;
 }
 
-bool MotionCore::ReadMachiningScopeEdmFromOwner(std::uint64_t tick,MachiningScope379::Record& row) const noexcept
+void MotionCore::UpdateMachiningScopeDepthFromOwner(const NCG76SphereCycle::Feedback& previous,
+    const NCG76SphereCycle::Point8& previousCommand,bool holdReset) noexcept
+{
+    using C=NCG76SphereCycle::Phase;
+    const auto& input=m_g76SphereInput;const auto& n=m_g76SphereCycle.Current();
+    const auto& p=m_g76SphereProcess.Current();const auto& geometry=m_g76SphereFrozen.request.geometry;
+    const auto parent=m_g76SphereFrozen.request.session,start=m_g76SphereProcess.E5StartUs();
+    auto& depth=m_g76ScopeDepth;
+    const bool sameAdmissionTick=input.tick==depth.tick&&input.nowUs==depth.nowUs;
+    const bool contiguous=depth.session==parent&&depth.tick&&
+        (sameAdmissionTick||(input.tick>depth.tick&&input.tick-depth.tick==1ULL&&input.nowUs>depth.nowUs));
+    const bool terminal=p.reason==NCG76SphereGapProcess::Reason::Terminal&&
+        n.phase==C::Complete&&n.fault==NCG76SphereCycle::Fault::None&&!input.cancel;
+    const bool observed=p.enabled&&p.session==parent&&p.tick==input.tick&&
+        ((p.valid&&p.reason==NCG76SphereGapProcess::Reason::None)||terminal)&&
+        m_g76SphereProcessRevokedSession.load(std::memory_order_acquire)!=parent;
+    if(!contiguous||!observed||!input.pdoValid||!input.sourceValid||!input.nowUs||
+       !SphereScopeZLine(geometry)||!std::isfinite(input.actualMCS[2])||n.previousParentHistoryActive){
+        depth=G76ScopeDepthEvidence{};depth.lastStartUs=start;
+        depth.session=parent;depth.tick=input.tick;depth.nowUs=input.nowUs;return;
+    }
+    depth.tick=input.tick;depth.nowUs=input.nowUs;
+    // Auxiliary GAP work follows a return stroke, not necessarily the
+    // authored Z cutting direction. Retain only the marked historical round
+    // until a new ordinary cutting round supplies its own depth evidence.
+    if(m_g76SphereCycle.ReturnGapMachiningActive()){
+        depth.lastStartUs=start;depth.active=false;depth.frozen=depth.valid;return;
+    }
+    const bool positive=geometry.endMCS[2]>geometry.startMCS[2];
+    const bool outbound=n.phase==C::FlushLift||n.phase==C::FlushToCenter||n.phase==C::FlushPathRetreat;
+    const bool machining=n.phase==C::InitialDepth||n.phase==C::InitialRetreat||
+        n.phase==C::GapHistory||n.phase==C::GapHistorySettle||n.phase==C::Settle||
+        n.phase==C::ContourNominal;
+    if(start!=depth.lastStartUs){
+        depth.lastStartUs=start;
+        if(start&&start==input.nowUs&&!holdReset&&!input.cancel&&!n.flushActive&&machining&&!terminal){
+            depth.roundId=start;depth.start=depth.deepest=input.actualMCS[2];
+            depth.preFlush=0.0;depth.valid=depth.active=true;depth.frozen=depth.preFlushValid=false;
+            depth.positiveFeed=positive;
+        }else if(start){
+            // We did not observe this latch from its first callback.
+            depth.valid=depth.active=depth.preFlushValid=false;depth.frozen=false;
+        }else if(depth.valid){depth.active=false;depth.frozen=true;}
+    }
+    if(holdReset||input.cancel||n.fault!=NCG76SphereCycle::Fault::None){
+        depth.active=false;depth.frozen=depth.valid;return;
+    }
+    if(depth.active&&depth.valid&&!depth.frozen){
+        const bool anchorDwell=n.phase==C::FlushSettle&&
+            m_g76SphereCycle.settleAction_==NCG76SphereCycle::Cycle::SettleAction::CaptureFlush;
+        const bool terminalSample=terminal&&(previous.phase==C::InitialDepth||previous.phase==C::ContourNominal||
+            previous.phase==C::GapHistory||previous.phase==C::GapHistorySettle||previous.phase==C::Settle);
+        // This input is feedback received BEFORE this callback's command.
+        // Include braking/anchor dwell and the first outbound command's input,
+        // then seal the maximum before any flush excursion feedback arrives.
+        if(machining||n.phase==C::FlushBrake||anchorDwell||outbound||terminalSample){
+            const double actual=input.actualMCS[2];
+            if(positive?actual>depth.deepest:actual<depth.deepest)depth.deepest=actual;
+        }
+        if(n.flushActive&&outbound&&m_g76SphereCycle.Command().commandMCS!=previousCommand){
+            depth.preFlush=depth.deepest;depth.preFlushValid=true;depth.active=false;depth.frozen=true;
+        }
+        if(terminal){depth.active=false;depth.frozen=true;}
+    }
+}
+
+void MotionCore::ReadMachiningScopeB4PathFromOwner(MachiningScope379::B4PathObservation& path) const noexcept
+{
+    using S=MachiningScope379::B4PathStage;
+    using C=NCG76SphereCycle::Phase;
+    using A=NCG76SphereCycle::Cycle::SettleAction;
+    using K=NCG76SphereRuntimeGeometry::Kind;
+    const auto& cycle=m_g76SphereCycle;
+    const auto& n=cycle.Current();
+    const auto& request=m_g76SphereFrozen.request;
+    if(request.retreatMode!=4U||(request.geometry.kind!=K::OrbitContour&&request.geometry.kind!=K::Sphere)||
+       n.holdActive||n.fault!=NCG76SphereCycle::Fault::None||m_g76SphereInput.cancel)return;
+
+    const auto& returnWork=cycle.returnGapWork_;
+    const auto route=cycle.flushRouteIndex_;
+    S stage=S::Unknown;
+    if(returnWork.washing)stage=S::LocalWash;
+    else switch(n.phase){
+    case C::FlushToCenter:stage=S::DiagonalRetreat;break;
+    case C::FlushLift:stage=S::Lift;break;
+    case C::FlushReturn:stage=S::AxialReturn;break;
+    case C::FlushFromCenter:stage=S::DiagonalReturn;break;
+    case C::ReturnGapMachining:
+        stage=returnWork.returnPhase==C::FlushFromCenter?S::DiagonalReturn:S::AxialReturn;
+        break;
+    case C::FlushSettle:
+        switch(cycle.settleAction_){
+        case A::CaptureFlush:stage=S::AnchorDwell;break;
+        case A::NextFlushLeg:
+            if(route==0U)stage=S::CenterDwell;
+            else if(route==1U)stage=S::TopDwell;
+            else if(route==2U)stage=S::ReturnCenterDwell;
+            else if(route==3U)stage=S::ReturnAnchorDwell;
+            break;
+        case A::RestoreAfterFlush:stage=S::ReturnAnchorDwell;break;
+        case A::ReturnGapContinue:
+            stage=returnWork.returnPhase==C::FlushFromCenter?S::ReturnAnchorDwell:S::ReturnCenterDwell;
+            break;
+        default:break;
+        }
+        break;
+    case C::InitialDepth:case C::InitialRetreat:case C::CircleEntry:case C::Orbit:
+    case C::ReturnCenter:case C::AdvanceCenter:case C::ContourNominal:case C::ContourFinish:
+    case C::GapHistory:case C::GapHistorySettle:case C::Settle:
+        // A continuous join can select the nominal leg one tick before the
+        // output handoff is acknowledged. Keep the return label until then.
+        stage=cycle.returnGapAwaitingSend_?(route==3U?S::DiagonalReturn:S::AxialReturn):S::Nominal;
+        break;
+    default:break;
+    }
+    if(stage==S::Unknown)return;
+    path.parent=n.session;path.flush=n.flushRequestSequence;path.tick=n.tick;
+    path.stage=stage;path.gapCaptureCount=cycle.ReturnGapCaptureCount();
+    path.checkpointSaved=n.flushCheckpointSaved;
+}
+
+bool MotionCore::ReadMachiningScopeEdmFromOwner(std::uint64_t tick,MachiningScope379::Record& row,
+    MachiningScope379::B4PathObservation* path) const noexcept
 {
     using P=MachiningScope379::ProcessPhase;
     using C=NCG76SphereCycle::Phase;
@@ -2514,14 +2917,14 @@ bool MotionCore::ReadMachiningScopeEdmFromOwner(std::uint64_t tick,MachiningScop
     switch(n.phase){
     case C::Idle:phase=P::Idle;break;
     case C::InitialDepth:case C::CircleEntry:case C::Orbit:case C::AdvanceCenter:
-    case C::ContourNominal:case C::ContourFinish:phase=P::Machining;break;
+    case C::ContourNominal:case C::ContourFinish:case C::ReturnGapMachining:phase=P::Machining;break;
     case C::InitialRetreat:case C::GapHistory:case C::TimedHistoryReturn:phase=P::ReturningToWork;break;
     case C::ReturnCenter:case C::TimedReturnCenter:phase=P::ToCenter;break;
     case C::Settle:case C::GapHistorySettle:phase=P::Waiting;break;
     case C::HoldBrake:case C::HoldSettle:case C::ResumeBrake:
     case C::RecoveryBrake:case C::RecoverySettle:phase=P::Stopping;break;
     case C::HoldToCenter:case C::HoldToStart:case C::RecoveryMove:phase=P::HoldRetreat;break;
-    case C::HeldAtStart:phase=P::Held;break;
+    case C::HeldAtStart:case C::HeldAtCapturedPoint:phase=P::Held;break;
     case C::ResumeToCenter:case C::ResumeToAnchor:case C::InspectionJogReturn:phase=P::ReturningToWork;break;
     case C::InspectionJog:phase=P::RapidOrJog;break;
     case C::InspectionJogBrake:case C::FaultBrake:case C::FaultSettle:
@@ -2548,7 +2951,53 @@ bool MotionCore::ReadMachiningScopeEdmFromOwner(std::uint64_t tick,MachiningScop
     row.processPhase=static_cast<std::uint32_t>(phase);
     row.processFlags=MachiningScope379::ProcessValid|MachiningScope379::ProcessSourceRt;
     row.processAgeUs=0U;
+    if(path)ReadMachiningScopeB4PathFromOwner(*path);
     const auto& p=m_g76SphereProcess.Current();
+    const bool normalTerminal=p.reason==NCG76SphereGapProcess::Reason::Terminal&&
+        n.phase==C::Complete&&n.fault==NCG76SphereCycle::Fault::None&&!input.cancel;
+    const bool detailSource=p.enabled&&p.session==parent&&p.tick==tick&&
+        ((p.valid&&p.reason==NCG76SphereGapProcess::Reason::None)||normalTerminal)&&
+        m_g76SphereProcessRevokedSession.load(std::memory_order_acquire)!=parent;
+    if(detailSource&&m_g76ScopeDepth.session==parent&&m_g76ScopeDepth.tick==tick&&m_g76ScopeDepth.nowUs==input.nowUs){
+        row.parentSession=parent;row.edmNowUs=input.nowUs;row.depthTick=tick;row.depthUs=input.nowUs;
+        const auto& geometry=m_g76SphereFrozen.request.geometry;
+        const auto& depth=m_g76ScopeDepth;
+        if(SphereScopeZLine(geometry)&&std::isfinite(input.actualMCS[2])){
+            row.depthAxis=2U;row.machiningPosition=input.actualMCS[2];row.programmedEndPosition=geometry.endMCS[2];
+            row.detailFlags|=MachiningScope379::ProgrammedEndValid;
+            if(geometry.endMCS[2]>geometry.startMCS[2])row.detailFlags|=MachiningScope379::PositiveFeed;
+            if(depth.valid&&depth.roundId&&depth.roundId<=input.nowUs&&
+               std::isfinite(depth.start)&&std::isfinite(depth.deepest)){
+                row.roundId=depth.roundId;row.roundStartPosition=depth.start;row.roundDeepestPosition=depth.deepest;
+                row.roundDepthMm=(std::max)(0.0,depth.positiveFeed?depth.deepest-depth.start:depth.start-depth.deepest);
+                row.detailFlags|=MachiningScope379::DepthValid;
+                if(depth.active)row.detailFlags|=MachiningScope379::RoundActive;
+                if(depth.frozen)row.detailFlags|=MachiningScope379::DepthFrozen;
+                if(depth.preFlushValid&&std::isfinite(depth.preFlush)){
+                    row.preFlushDeepestPosition=depth.preFlush;row.detailFlags|=MachiningScope379::PreFlushDepthValid;
+                }
+            }
+            const auto& flushAnchor=m_g76SphereCycle.returnGapWork_.active&&m_g76SphereCycle.returnGapWork_.washing?
+                m_g76SphereCycle.returnGapWork_.workAnchor:m_g76SphereCycle.savedAnchor_;
+            if(n.flushActive&&n.flushCheckpointSaved&&std::isfinite(flushAnchor[2])){
+                row.flushAnchorPosition=flushAnchor[2];row.detailFlags|=MachiningScope379::FlushAnchorValid;
+            }
+        }
+        if(n.flushActive&&n.flushCheckpointSaved&&NCG76SphereCycle::Detail::IsFlushMotionPhase(n.phase)&&
+           std::isfinite(n.flushRemainingMm)&&n.flushRemainingMm>=0.0&&
+           std::isfinite(n.flushSelectedFeedMmMin)&&n.flushSelectedFeedMmMin>=0.0&&
+           std::isfinite(n.flushTargetFeedMmMin)&&n.flushTargetFeedMmMin>=0.0&&
+           n.flushTargetFeedMmMin<=n.flushSelectedFeedMmMin){
+            const auto& flush=m_g76SphereCycle.flush_;
+            const double distance=flush.finalApproachEnabled?flush.finalApproachDistanceMm:0.0;
+            if(std::isfinite(distance)&&distance>=0.0){
+                row.approachRemainingMm=n.flushRemainingMm;row.approachDistanceMm=distance;
+                row.flushSelectedFeedMmMin=n.flushSelectedFeedMmMin;row.flushTargetFeedMmMin=n.flushTargetFeedMmMin;
+                row.detailFlags|=MachiningScope379::FlushDetailsValid;
+                if(n.flushApproachActive)row.detailFlags|=MachiningScope379::ApproachActive;
+            }
+        }
+    }
     if(!p.enabled||!p.valid||p.reason!=NCG76SphereGapProcess::Reason::None||p.session!=parent||p.tick!=tick||
        m_g76SphereProcessRevokedSession.load(std::memory_order_acquire)==parent)return true;
     row.parentSession=parent;row.edmNowUs=input.nowUs;row.edmFlags=MachiningScope379::EdmValid;
@@ -2606,11 +3055,12 @@ bool MotionCore::FreezeG76SphereMemberCommands() noexcept
     // The frame already submitted before the miss is outside software's control.
     // Fence the next image immediately, even when the invalid cycle skips Motion.
     const bool zeroed=ZeroAllServoTargetVelocityForFrame();
-    if(!zeroed||!G76DropoutOutputScopeCurrent()||!m_pContexts||m_pContexts->size()<3U||
-       m_Group.axisCount!=3||m_g76SphereFrozen.axisMask!=7U)return false;
-    for(unsigned i=0U;i<3U;++i){
+    if(!zeroed||!G76DropoutOutputScopeCurrent())return false;
+    for(int slot=0;slot<m_Group.axisCount;++slot){
+        const int i=m_g76SphereFrozen.command.axisIndices[slot];
+        if(i!=m_Group.axisIndices[slot]||i<0||static_cast<std::size_t>(i)>=m_pContexts->size())return false;
         const auto& axis=(*m_pContexts)[i];
-        if(m_Group.axisIndices[i]!=static_cast<int>(i)||axis.axisIndex!=static_cast<int>(i)||
+        if(axis.axisIndex!=i||
            !axis.isExist||axis.isVirtualAxis||!axis.isServoOn||axis.isFault||axis.isLagAlarm||
            axis.homeRuntime.active||axis.state!=MotionState::MotionState_INTERPOLATING||
            !std::isfinite(axis.currentCmdPos)||!std::isfinite(axis.logicalCmdPos)||
@@ -2618,8 +3068,8 @@ bool MotionCore::FreezeG76SphereMemberCommands() noexcept
            !std::isfinite(axis.targetVelocity)||!std::isfinite(axis.targetEndVel)||
            !std::isfinite(axis.pid.integralAcc)||!std::isfinite(axis.pid.prevError))return false;
     }
-    for(unsigned i=0U;i<3U;++i){
-        auto& axis=(*m_pContexts)[i];
+    for(int slot=0;slot<m_Group.axisCount;++slot){
+        auto& axis=(*m_pContexts)[m_Group.axisIndices[slot]];
         axis.logicalCmdVel=axis.currentCmdVel=axis.targetVelocity=axis.targetEndVel=0.0;
         axis.pid.integralAcc=axis.pid.prevError=0.0;
     }
@@ -2639,17 +3089,19 @@ bool MotionCore::G76SphereDropoutStandstill() noexcept
        !input.pdoValid||!input.sourceValid||input.tick!=tick||input.physicalSequence!=tick||!input.nowUs||
        !MotionG80RuntimeProof::SameInputScope(m_g76SphereInputSession,m_g76SphereInputIdentity,
            frozen.request.session,frozen.command.execution)||
-       (m_g76SphereInputObservation.validAxisMask&7U)!=7U||!tick||!pause.zeroSentTick||
+       m_g76SphereInputObservation.validAxisMask!=frozen.axisMask||!tick||!pause.zeroSentTick||
        pause.zeroSentTick!=tick-1ULL||!ArePhysicalGroupAxesReadyForTerminal()){
         resetDwell();return false;
     }
     bool withinRange=pause.lastStandstillTick!=0ULL&&pause.lastStandstillTick==tick-1ULL;
     const auto& command=m_g76SphereCycle.Command().commandMCS;
-    for(unsigned i=0U;i<3U;++i){
+    for(unsigned i=0U;i<SphereAxisCount(frozen.request);++i){
+        if(!SphereAxisPresent(frozen.request,i))continue;
         const auto& axis=(*m_pContexts)[i];
         const double ppu=frozen.pulsePerNative[i];
         if(!SpherePositive(ppu)){resetDwell();return false;}
-        const double window=(std::min)(axis.inPositionWindow_Pulse/ppu,frozen.request.positionToleranceMm);
+        const double tolerance=SphereRotary(frozen.request,i)?frozen.request.rotaryToleranceDeg:frozen.request.positionToleranceMm;
+        const double window=(std::min)(axis.inPositionWindow_Pulse/ppu,tolerance);
         const double actual=input.actualMCS[i];
         if(!SpherePositive(window)||!std::isfinite(command[i])||!std::isfinite(actual)||
            std::fabs(actual-command[i])>window||!std::isfinite(axis.currentActVel)||
@@ -2675,12 +3127,20 @@ bool MotionCore::G76SphereDropoutStandstill() noexcept
 
 void MotionCore::ObserveG76SphereFinalVelocity(unsigned axis,double hardwareVelocity) noexcept
 {
-    if(!m_g76SphereRunning||axis>=6U||!(m_g76SphereFrozen.axisMask&(1U<<axis))||
-       !SphereHasModeCaps385(m_g76SphereProcessFrozen.config.flushProfile.axisModeLimits,m_g76SphereFrozen.axisMask))return;
+    if(!m_g76SphereRunning||axis>=6U||!(m_g76SphereFrozen.axisMask&(1U<<axis)))return;
+    if(!G76SphereNeedsFinalImage())return;
     auto& guard=m_g76SphereFinalGuard;
     if(guard.session!=m_g76SphereFrozen.request.session)return;
     if(guard.proposedTick!=m_ncSettleRuntimeCycleTick){guard.proposedTick=m_ncSettleRuntimeCycleTick;guard.proposedMask=0U;}
     guard.proposed[axis]=hardwareVelocity;guard.proposedMask|=1U<<axis;
+}
+bool MotionCore::G76SphereNeedsFinalImage() const noexcept
+{
+    // A returning GAP-controlled leg needs all installed PID proposals even
+    // when each optional EDM385 acceleration/deceleration limit is inherited.
+    return m_g76SphereRunning &&
+        ((m_g76SphereCycle.ReturnGapHandoffPending() && m_g76SphereCycle.ReturnGapControlActive()) ||
+         SphereHasModeCaps385(m_g76SphereProcessFrozen.config.flushProfile.axisModeLimits,m_g76SphereFrozen.axisMask));
 }
 bool MotionCore::GuardG76SphereOutputImage(const std::array<std::int32_t,MAX_AXES>& velocity,
     std::uint32_t slotMask,std::uint64_t tick,std::uint64_t frameGeneration) noexcept
@@ -2692,7 +3152,7 @@ bool MotionCore::GuardG76SphereOutputImage(const std::array<std::int32_t,MAX_AXE
         if(m_safetyControlledStopInProgress||HasPendingSafetyOrRecoveryRequests()||IsG76SphereResetOutputHeld())return true;
         FailG76SphereRuntime(3U,true);return false;
     }
-    if(!SphereHasModeCaps385(limits,frozen.axisMask))return true;
+    if(!G76SphereNeedsFinalImage())return true;
     // Existing safety owner and exact RESET hold control their own stop law.
     // A normal machining/flush ceiling never weakens or obstructs that law.
     if(m_safetyControlledStopInProgress||HasPendingSafetyOrRecoveryRequests()||IsG76SphereResetOutputHeld())return true;
@@ -2742,6 +3202,33 @@ bool MotionCore::GuardG76SphereOutputImage(const std::array<std::int32_t,MAX_AXE
     for(unsigned axis=0U;axis<6U;++axis)guard.serialized[axis]=velocity[axis];
     guard.validated=guard.proposed;guard.validatedTick=tick;guard.validatedFrame=frameGeneration;
     return true;
+}
+
+// Called only for a current, validated final image accepted by the NIC.
+// ZERO_ONLY has no normal nonzero send reservation. Recheck the publication
+// and its original authority at the point where the return earns its receipt.
+bool MotionCore::G76SphereReturnSendCurrent(const MotionServoHandoffSample& sample) const noexcept
+{
+    if(!m_g76SphereCycle.ReturnGapHandoffPending() || !m_g76SphereCycle.ReturnGapControlActive() ||
+       !m_g76SphereCycle.Current().gapApplied || m_g76Dropout.active ||
+       m_safetyControlledStopInProgress || IsG76SphereResetOutputHeld())return false;
+    const auto& proof=m_servoOutputImageProof;
+    if((proof.mode!=ServoOutputImageProofMode::NORMAL && proof.mode!=ServoOutputImageProofMode::ZERO_ONLY) ||
+       proof.generation!=sample.frameGeneration || proof.sourceRuntimeTick!=sample.sourceTick ||
+       proof.slotMask!=sample.slotMask || sample.observedMask!=proof.slotMask ||
+       sample.proposedVelocity!=proof.targetVelocity || sample.copiedVelocity!=proof.targetVelocity ||
+       sample.sourceInputMask!=proof.sourceInputMask || sample.sourceMode!=proof.sourceMode ||
+       sample.sourceStatusWord!=proof.sourceStatusWord)return false;
+    for(unsigned i=0U;i<proof.targetVelocity.size();++i){
+        if(proof.targetVelocity[i]!=0 && (proof.mode==ServoOutputImageProofMode::ZERO_ONLY ||
+           !(m_g76SphereFrozen.axisMask&(1U<<i))))return false;
+    }
+    auto& alarms=AlarmManager::GetInstance();
+    return !alarms.HasAlarm() && proof.alarmUpdateCount==alarms.GetUpdateCount() &&
+        proof.alarmSafetyIntentState==alarms.GetMotionSafetyIntentState() &&
+        proof.ownerState==m_motionOwnerState.load(std::memory_order_acquire) &&
+        proof.executionPublication==m_executionEpochPublication.load(std::memory_order_acquire) &&
+        proof.frameSafetyIntentState==m_frameSafetyIntentState.load(std::memory_order_acquire);
 }
 
 void MotionCore::ObserveG76SphereSend(const MotionServoHandoffSample& sample) noexcept
@@ -2818,7 +3305,12 @@ void MotionCore::ObserveG76SphereSend(const MotionServoHandoffSample& sample) no
         bool exact=true;
         for(unsigned axis=0U;axis<6U;++axis)if(m_g76SphereFrozen.axisMask&(1U<<axis))
             exact=exact&&sample.copiedVelocity[axis]==finalGuard.serialized[axis];
-        if(exact){finalGuard.sent=finalGuard.validated;finalGuard.sentTick=sample.sourceTick;finalGuard.sentSequence=sample.sequence;}
+        if(exact){
+            finalGuard.sent=finalGuard.validated;
+            finalGuard.sentTick=sample.sourceTick;
+            finalGuard.sentSequence=sample.sequence;
+            if(G76SphereReturnSendCurrent(sample))finalGuard.returnGapSentTick=sample.sourceTick;
+        }
     }
     if(scoped&&sample.sequence>m_g76SphereProcessSendSequence&&sample.frameGeneration>m_g76SphereProcessSendFrame&&
        MotionG76SphereProcessSend::ExactNonzeroSend(sample,command.execution.epoch,command.ownerLease,
@@ -2861,6 +3353,20 @@ void MotionCore::ObserveG01ResponseControl(unsigned axis,double servoCommandPuls
 void MotionCore::PublishG76SphereRuntime() noexcept
 {
     m_g76SphereCurrent.cycle=m_g76SphereCycle.Current();
+    m_g76SphereCurrent.shortRetreatBoundaryWaiting=m_g76SphereCycle.ShortRetreatBoundaryWaiting();
+    m_g76SphereCurrent.shortRetreatBoundaryElapsedUs=static_cast<std::uint32_t>((std::min)(
+        m_g76SphereCycle.ShortRetreatBoundaryElapsedUs(),static_cast<std::uint64_t>(0xFFFFFFFFU)));
+    m_g76SphereCurrent.shortRetreatBoundaryTimeoutUs=static_cast<std::uint32_t>(m_g76SphereCycle.ShortRetreatBoundaryTimeoutUs());
+    m_g76SphereCurrent.returnGapCaptureCount=m_g76SphereCycle.ReturnGapCaptureCount();
+    m_g76SphereCurrent.returnGapHandoffCount=m_g76SphereCycle.ReturnGapHandoffCount();
+    m_g76SphereCurrent.returnGapControlActive=m_g76SphereCycle.ReturnGapControlActive();
+    m_g76SphereCurrent.returnGapHandoffPending=m_g76SphereCycle.ReturnGapHandoffPending();
+    m_g76SphereCurrent.returnGapMachiningActive=m_g76SphereCycle.ReturnGapMachiningActive();
+    m_g76SphereCurrent.returnGapMachiningTopZ=m_g76SphereCycle.ReturnGapMachiningTopZ();
+    m_g76SphereCurrent.returnGapMachiningLengthMm=m_g76SphereCycle.ReturnGapMachiningLengthMm();
+    m_g76SphereCurrent.returnGapMachiningReturnPhase=static_cast<std::uint8_t>(m_g76SphereCycle.ReturnGapMachiningReturnPhase());
+    m_g76SphereCurrent.returnGapMachiningStartStationMm=m_g76SphereCycle.ReturnGapMachiningStartStationMm();
+    m_g76SphereCurrent.returnGapMachiningEndStationMm=m_g76SphereCycle.ReturnGapMachiningEndStationMm();
     m_g76SphereCurrent.timedCompletionEndpoint=m_g76SphereCycle.TimedCompletionEndpoint();
     if(m_g76SphereCurrent.terminal&&!m_g76SphereCurrent.completed)
         SphereWithdrawOrbitCompletion(m_g76SphereCurrent.cycle);
@@ -2871,15 +3377,21 @@ void MotionCore::PublishG76SphereRuntime() noexcept
     const bool collisionReady=collisionRequested!=0ULL&&m_collisionRuntimeConfiguration==collisionRequested&&
         m_collisionConfigurationValid&&m_collisionCurrent.valid&&
         (!m_collisionCurrent.shortActive||m_collisionManualBypass.load(std::memory_order_acquire));
-    m_g76SphereCurrent.holdInspectionJogReady=m_g76SphereCycle.Current().holdRecoveryEnabled&&
+    m_g76SphereCurrent.holdInspectionJogReady=!m_g76Dropout.active&&m_g76SphereCycle.Current().holdRecoveryEnabled&&
         m_g76SphereCycle.CanInspectionJog()&&m_g76SphereInspectionTravelMask==7U&&
         collisionReady&&!m_g76SphereInspectionBlocked;
-    m_g76SphereCurrent.holdRecoveryResumeReady=m_g76SphereCycle.Current().holdRecoveryEnabled&&
-        m_g76SphereCycle.Current().held&&m_g76SphereCycle.Current().inspectionTraceValid&&
-        m_g76SphereCycle.Current().phase==NCG76SphereCycle::Phase::HeldAtStart&&
-        !m_g76SphereInspectionBlocked&&
-        (m_g76SphereCycle.Current().inspectionTraceCount==0U||collisionReady);
-    m_g76SphereCurrent.processShadow=m_g76SphereProcess.Current();
+    const auto& heldCycle=m_g76SphereCycle.Current();
+    m_g76SphereCurrent.holdRecoveryResumeReady=heldCycle.holdRecoveryEnabled&&heldCycle.holdActive&&
+        heldCycle.held&&NCG76SphereCycle::IsHeldPhase(heldCycle.phase)&&heldCycle.inspectionTraceValid&&
+        !heldCycle.inspectionJogActive&&!m_g76SphereInspectionBlocked&&
+        (heldCycle.holdRoute!=NCG76SphereCycle::HoldRoute::CapturedPoint||
+         (heldCycle.phase==NCG76SphereCycle::Phase::HeldAtCapturedPoint&&heldCycle.inspectionTraceCount==0U))&&
+        (heldCycle.phase!=NCG76SphereCycle::Phase::HeldAtCapturedPoint||
+         heldCycle.holdRoute!=NCG76SphereCycle::HoldRoute::RetainedProcessPath||
+         NCG76SphereCycle::HasCapturedHoldRoute(heldCycle,NCG76SphereCycle::IsPhysicalOrbit(m_g76SphereFrozen.request)))&&
+        (heldCycle.inspectionTraceCount==0U||collisionReady);
+    if(m_g76SphereCurrent.runtimeFault!=SphereShortRetreatRuntimeFault)
+        m_g76SphereCurrent.processShadow=m_g76SphereProcess.Current();
     if(m_g76SphereCurrent.processShadow.session!=m_g76SphereCurrent.session||
        m_g76SphereProcessRevokedSession.load(std::memory_order_acquire)==m_g76SphereCurrent.session)
         m_g76SphereCurrent.processShadow=NCG76SphereGapProcess::Feedback{};
@@ -2978,7 +3490,7 @@ bool MotionCore::ReleaseG76SphereBarrier(std::uint64_t session,const MotionExecu
     auto expected=session;
     if(!m_g76SphereBarrier.compare_exchange_strong(expected,0ULL,
         std::memory_order_acq_rel,std::memory_order_acquire))return false;
-    if(report.cycle.holdRecoveryEnabled){
+    if(hold.enabled&&report.cycle.holdRecoveryEnabled){
         m_g76SphereHoldReleaseFeedbackSequence.store(
             m_lastPublishedMotionFeedbackSequence.load(std::memory_order_acquire),std::memory_order_relaxed);
         m_g76SphereHoldContinuationReleased.store(session,std::memory_order_release);

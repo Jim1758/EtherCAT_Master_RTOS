@@ -277,7 +277,7 @@ bool NCManager::CommitEDMRecipeSelectionSameThread(const NCBlock& block)
     if(physicalCarry){
         auto& semantic=m_g76Sphere->liveRecipePreparedBinding;
         semantic=NCG76SphereGapBinding::Capture(m_recipe,m_edmProcessProfile,m_edmProcessTuningGeneration,
-            m_edmProcessReady&&!m_recipeRecoveryDisplayOnly,true,false);
+            m_edmProcessReady&&!m_recipeRecoveryDisplayOnly,true,false,EDM382::Current().enabled);
         if(semantic.ready)RememberPhysicalLiveRecipeSameThread();
     }
     RtPrintf("[EDM16] event=SELECT result=PASS kind=%s table=%u E=%u catalog=%u revision=%u fields=%u configured=%u generation=%llu mode=SHADOW_ONLY motion=0 physicalPermit=0 discharge=0\n",
@@ -456,7 +456,7 @@ bool NCManager::ApplyEDMRecipeEditSameThread(const EDMRecipeEditContext& context
     if(physicalCarry){
         auto& semantic=m_g76Sphere->liveRecipePreparedBinding;
         semantic=NCG76SphereGapBinding::Capture(m_recipe,m_edmProcessProfile,m_edmProcessTuningGeneration,
-            m_edmProcessReady&&!m_recipeRecoveryDisplayOnly,true,false);
+            m_edmProcessReady&&!m_recipeRecoveryDisplayOnly,true,false,EDM382::Current().enabled);
         if(semantic.ready)RememberPhysicalLiveRecipeSameThread();
     }
     return true;
@@ -579,7 +579,7 @@ bool NCManager::ApplyEDMRecipeHmiCommandSameThread(const EDMRecipeControl::HmiCo
             // Between drained parents there is no old path envelope to lend.
             // Prove semantic validity now; next admission proves its own travel.
             parent.liveRecipePreparedBinding=NCG76SphereGapBinding::Capture(parent.liveRecipePreview,m_edmProcessProfile,
-                m_edmProcessTuningGeneration,m_edmProcessReady&&!m_recipeRecoveryDisplayOnly,true,false);
+                m_edmProcessTuningGeneration,m_edmProcessReady&&!m_recipeRecoveryDisplayOnly,true,false,EDM382::Current().enabled);
             parent.liveOrbitPreparedBinding=NCOrbitCompletionBinding::Capture(parent.liveRecipePreview,0U);
             parent.liveRecipePreparedConfig=parent.liveRecipePreparedBinding.config;
             prepared=parent.liveRecipePreparedBinding.ready&&parent.liveOrbitPreparedBinding.ready&&

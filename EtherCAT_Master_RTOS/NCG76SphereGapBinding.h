@@ -7,7 +7,7 @@
 #include <cmath>
 #include <cstring>
 
-// NC-owner recipe capture for SIMULATED P50 processing. Catalog pointers never
+// NC-owner recipe capture for explicitly scoped physical or simulated processing. Catalog pointers never
 // cross to RT. EDM298 also proposes the bounded current-leg SIM feed mode;
 // the motion owner independently admits its frozen scope and physical limits.
 // No legacy G76 profile, 25-child recipe or discharge permit is fabricated.
@@ -111,6 +111,9 @@ struct Binding
     bool parameterFeeds=false;
     // EDM339: source-scoped P50 role selection, separate from Line/Arc feeds.
     bool orbitFeeds=false;
+    // NC-only source provenance. A later RT-config flag assignment cannot
+    // change a simulated capture into an authenticated physical binding.
+    bool physicalInput=false;
     EDMRecipe::Value orbitValue=0LL;
     std::uint16_t orbitField=0U;
 };
@@ -336,17 +339,16 @@ inline bool CaptureDeepFlush(const EDMRecipe::Controller& controller,const EDMRe
     }
     if(!out.config.flushMotionEnabled){out.deepFlushReason=DeepFlushReason::Disabled;return true;}
     if(out.deepFlushValues[0]==0LL){out.deepFlushReason=DeepFlushReason::ZeroInterval;return true;}
-    const auto heightProduct=static_cast<std::uint64_t>(out.values[1])*static_cast<std::uint64_t>(out.deepFlushValues[1]);
-    const double multiplier=static_cast<double>(out.deepFlushValues[1])/EDMRecipe::Scale;
-    const double height=static_cast<double>(heightProduct)/1000000000000.0;double resolved=0.0;
-    const auto maximumProduct=out.config.parameterFeeds?10000000000000ULL:2000000000000ULL;
-    if(heightProduct==0ULL||heightProduct>maximumProduct||
-        !NCG76SphereDeepFlush::ResolveHeight(out.config.jumpHeightMm,multiplier,resolved,out.config.parameterFeeds?10.0:2.0)||height!=resolved){
+    double height=0.0;
+    if(!NCG76SphereDeepFlush::ResolveScaledHeight(static_cast<std::uint64_t>(out.values[1]),
+        static_cast<std::uint64_t>(out.deepFlushValues[1]),
+        NCG76SphereGapProcess::MaximumResolvedFlushHeightScaled(out.config),height)){
         out.deepFlushReason=DeepFlushReason::InvalidField;out.deepFlushError=EDM58::BindingError::EngineeringRange;
         out.deepFlushFailedFieldId=out.deepFlushFields[1];return false;
     }
     out.config.deepFlushCycleInterval=static_cast<std::uint32_t>(out.deepFlushValues[0]/EDMRecipe::Scale);
-    out.config.deepFlushHeightMultiplier=multiplier;out.config.deepFlushHeightMm=height;out.config.deepFlushEnabled=true;
+    out.config.deepFlushHeightMultiplier=static_cast<double>(out.deepFlushValues[1])/EDMRecipe::Scale;
+    out.config.deepFlushHeightMm=height;out.config.deepFlushEnabled=true;
     out.deepFlushReason=DeepFlushReason::Enabled;return true;
 }
 // Profile padding is deliberately excluded from identity comparisons.
@@ -374,7 +376,8 @@ inline bool SameProcessProfile(const EDM20::ProcessProfile& a,const EDM20::Proce
     if(a.schemaVersion!=b.schemaVersion||a.revision!=b.revision||a.machineProfileId!=b.machineProfileId||
        a.mode!=b.mode||!SameServoProfile(a.servo,b.servo)||!SameFlushProfile(a.flush,b.flush)||
        !SameDouble(a.orbitScaleMmPerVoltMin,b.orbitScaleMmPerVoltMin)||
-       !EDM386E5::Same(a.e5WorkTimer,b.e5WorkTimer))return false;
+       !EDM386E5::Same(a.e5WorkTimer,b.e5WorkTimer)||
+       a.shortRetreatBoundaryTimeoutMs!=b.shortRetreatBoundaryTimeoutMs||a.maxMissedPdoCycles!=b.maxMissedPdoCycles)return false;
     for(unsigned axis=0U;axis<8U;++axis){
         const EDM20::AxisGainProfile* left[]={&a.axisGains.discharge[axis],&a.axisGains.flush[axis]};
         const EDM20::AxisGainProfile* right[]={&b.axisGains.discharge[axis],&b.axisGains.flush[axis]};
@@ -413,16 +416,20 @@ inline bool OnlyLiveProcessChanges(const EDM20::ProcessProfile& before,
 }
 
 inline Binding Capture(const EDMRecipe::Controller& controller,const EDM20::ProcessProfile& process,
-    std::uint64_t tuningGeneration,bool processReady,bool parameterFeeds=false,bool orbitFeeds=false) noexcept
+    std::uint64_t tuningGeneration,bool processReady,bool parameterFeeds=false,bool orbitFeeds=false,
+    bool physicalInput=false) noexcept
 {
-    Binding out{};out.parameterFeeds=parameterFeeds;out.orbitFeeds=orbitFeeds;
+    Binding out{};out.parameterFeeds=parameterFeeds;out.orbitFeeds=orbitFeeds;out.physicalInput=physicalInput;
     if(!processReady)return out;
-    if(!tuningGeneration||!EDM20::ValidateProcessProfile(process)||(parameterFeeds&&orbitFeeds)){
+    if(!tuningGeneration||!EDM20::ValidateProcessProfile(process)||(parameterFeeds&&orbitFeeds)||
+       (physicalInput&&parameterFeeds==orbitFeeds)){
         out.reason=Reason::ProcessInvalid;out.error=EDM58::BindingError::InvalidRecipe;return out;
     }
     const auto before=controller.Current();const auto* catalog=controller.GetCatalog();
     const auto servo=process.servo;const auto flushProfile=process.flush;
     const auto e5WorkTimer=process.e5WorkTimer;
+    const auto shortRetreatBoundaryTimeoutMs=process.shortRetreatBoundaryTimeoutMs;
+    const auto maxMissedPdoCycles=process.maxMissedPdoCycles;
     const double orbitScale=process.orbitScaleMmPerVoltMin;
     const auto revision=process.revision,profile=process.machineProfileId;
     const auto timed=EDM130::BindWorkTime(controller,profile);
@@ -433,15 +440,27 @@ inline Binding Capture(const EDMRecipe::Controller& controller,const EDM20::Proc
     const char* units[]={"mm","%","%","V"};
     // These are architecture metadata bounds, not a released flush envelope.
     // E9 is the confirmed reference voltage and admits the actual 15 V recipe.
-    const EDMRecipe::Value low[]={0LL,50000000LL,1000000LL,15000000LL};
+    // Normal parameter-fed EDM uses the catalog's 10..100 percent E7 range.
+    // The older commissioning lane retains its separately released 50% floor.
+    const EDMRecipe::Value low[]={0LL,(parameterFeeds||physicalInput)?10000000LL:50000000LL,1000000LL,15000000LL};
     const EDMRecipe::Value high[]={parameterFeeds?10000000LL:2000000LL,100000000LL,100000000LL,200000000LL};
+    const bool useRecipeHeightLimit=physicalInput&&orbitFeeds;
+    static_assert(EDMRecipe::Scale==NCG76SphereDeepFlush::Scale,"Flush height limits use recipe millionths.");
     for(unsigned i=0U;i<4U;++i){
         EDM58::Binding semantic{};
         if(!catalog||!EDM58::BindingDetail::Read(controller,*catalog,semantics[i],units[i],
             out.values[i+1U],out.fields[i+1U],semantic)){
             out.reason=Reason::FieldRejected;out.error=semantic.error;out.failedFieldId=semantic.failedFieldId;return out;
         }
-        if(out.values[i+1U]<low[i]||out.values[i+1U]>high[i]){
+        if(i==0U&&useRecipeHeightLimit){
+            for(const auto& field:catalog->fields)
+                if(field.id==out.fields[1]){
+                    out.config.recipeFlushHeightLimitScaled=field.maximum;
+                    break;
+                }
+        }
+        const auto maximum=i==0U&&useRecipeHeightLimit?out.config.recipeFlushHeightLimitScaled:high[i];
+        if(out.values[i+1U]<low[i]||out.values[i+1U]>maximum){
             out.reason=Reason::EngineeringRange;out.error=EDM58::BindingError::EngineeringRange;
             out.failedFieldId=out.fields[i+1U];return out;
         }
@@ -466,6 +485,7 @@ inline Binding Capture(const EDMRecipe::Controller& controller,const EDM20::Proc
        !EDM20::ValidateProcessProfile(process)||process.revision!=revision||process.machineProfileId!=profile||
        !SameServoProfile(servo,process.servo)||!SameFlushProfile(flushProfile,process.flush)||
        !EDM386E5::Same(e5WorkTimer,process.e5WorkTimer)||
+       shortRetreatBoundaryTimeoutMs!=process.shortRetreatBoundaryTimeoutMs||maxMissedPdoCycles!=process.maxMissedPdoCycles||
        (orbitFeeds&&!SameDouble(orbitScale,process.orbitScaleMmPerVoltMin))){
         out.reason=Reason::CaptureChanged;out.error=EDM58::BindingError::CaptureChanged;return out;
     }
@@ -480,15 +500,19 @@ inline Binding Capture(const EDMRecipe::Controller& controller,const EDM20::Proc
     out.config.referenceV=static_cast<double>(out.values[4])/EDMRecipe::Scale;
     out.config.enabled=true;out.config.flushMotionEnabled=out.config.jumpHeightMm>0.0;
     out.config.parameterFeeds=parameterFeeds;
+    out.config.physicalZManual=physicalInput;
     if(orbitFeeds){
         out.config.orbitScaleMmPerVoltMin=orbitScale;
         out.config.orbitOverridePercent=static_cast<double>(out.orbitValue)/EDMRecipe::Scale;
         out.config.orbitFeedsEnabled=true;
     }
-    // EDM298: this P50 binding releases only the bounded software-simulation
-    // feed lane. Actual GAP input and physical discharge remain unreleased.
+    // This binds numerical feeds and source provenance only. Physical source
+    // freshness, geometry, ownership and external power remain independently
+    // qualified by the actual NC/Motion admission and callback owners.
     out.config.signedMotionEnabled=true;
     out.config.flushProfile=flushProfile;out.config.e5WorkTimer=e5WorkTimer;
+    out.config.shortRetreatBoundaryTimeoutMs=shortRetreatBoundaryTimeoutMs;
+    out.config.maxMissedPdoCycles=maxMissedPdoCycles;
     out.config.independentFeedsEnabled=out.config.flushMotionEnabled;
     if(!catalog||!CaptureApproach(controller,*catalog,out)){
         out.config=NCG76SphereGapProcess::Config{};
@@ -506,6 +530,7 @@ inline Binding Capture(const EDMRecipe::Controller& controller,const EDM20::Proc
        !EDM20::ValidateProcessProfile(process)||process.revision!=revision||process.machineProfileId!=profile||
        !SameServoProfile(servo,process.servo)||!SameFlushProfile(flushProfile,process.flush)||
        !EDM386E5::Same(e5WorkTimer,process.e5WorkTimer)||
+       shortRetreatBoundaryTimeoutMs!=process.shortRetreatBoundaryTimeoutMs||maxMissedPdoCycles!=process.maxMissedPdoCycles||
        !EDMSpecialGapGainBinding::IsCurrent(out.specialGain,controller,profile)||
        (orbitFeeds&&!SameDouble(orbitScale,process.orbitScaleMmPerVoltMin))){
         out.config=NCG76SphereGapProcess::Config{};
@@ -525,15 +550,18 @@ inline bool IsCurrent(const Binding& b,const EDMRecipe::Controller& controller,
     const EDM20::ProcessProfile& process,std::uint64_t tuningGeneration,bool processReady) noexcept
 {
     if(!b.ready||!b.config.enabled||!processReady||b.parameterFeeds!=b.config.parameterFeeds||
-       b.orbitFeeds!=b.config.orbitFeedsEnabled||controller.GetCatalog()!=b.catalog||
+       b.orbitFeeds!=b.config.orbitFeedsEnabled||b.physicalInput!=b.config.physicalZManual||controller.GetCatalog()!=b.catalog||
        tuningGeneration!=b.config.tuningGeneration||process.revision!=b.processRevision||
        process.machineProfileId!=b.machineProfileId||!SameServoProfile(process.servo,b.sourceServo)||
        !SameFlushProfile(process.flush,b.config.flushProfile)||
        !EDM386E5::Same(process.e5WorkTimer,b.config.e5WorkTimer)||
+       process.shortRetreatBoundaryTimeoutMs!=b.config.shortRetreatBoundaryTimeoutMs||
+       process.maxMissedPdoCycles!=b.config.maxMissedPdoCycles||
        (b.orbitFeeds&&!SameDouble(process.orbitScaleMmPerVoltMin,b.config.orbitScaleMmPerVoltMin))||
        !EDM58::BindingDetail::SameSelection(b.selection,controller.Current()))return false;
-    const auto current=Capture(controller,process,tuningGeneration,processReady,b.parameterFeeds,b.orbitFeeds);
+    const auto current=Capture(controller,process,tuningGeneration,processReady,b.parameterFeeds,b.orbitFeeds,b.physicalInput);
     return current.ready&&current.parameterFeeds==b.parameterFeeds&&current.config.parameterFeeds==b.config.parameterFeeds&&
+        current.physicalInput==b.physicalInput&&current.config.physicalZManual==b.config.physicalZManual&&
         EDMSpecialGapGainBinding::Same(current.specialGain,b.specialGain)&&SameServoProfile(current.sourceServo,b.sourceServo)&&
         current.orbitFeeds==b.orbitFeeds&&current.config.orbitFeedsEnabled==b.config.orbitFeedsEnabled&&
         current.orbitValue==b.orbitValue&&current.orbitField==b.orbitField&&
@@ -569,6 +597,9 @@ inline bool IsCurrent(const Binding& b,const EDMRecipe::Controller& controller,
         SameDouble(current.config.deepFlushHeightMm,b.config.deepFlushHeightMm)&&
         SameFlushProfile(current.config.flushProfile,b.config.flushProfile)&&
         EDM386E5::Same(current.config.e5WorkTimer,b.config.e5WorkTimer)&&
+        current.config.shortRetreatBoundaryTimeoutMs==b.config.shortRetreatBoundaryTimeoutMs&&
+        current.config.maxMissedPdoCycles==b.config.maxMissedPdoCycles&&
+        current.config.recipeFlushHeightLimitScaled==b.config.recipeFlushHeightLimitScaled&&
         SameDouble(current.config.jumpHeightMm,b.config.jumpHeightMm)&&
         SameDouble(current.config.jumpSpeedPercent,b.config.jumpSpeedPercent)&&
         SameDouble(current.config.machiningOverridePercent,b.config.machiningOverridePercent)&&

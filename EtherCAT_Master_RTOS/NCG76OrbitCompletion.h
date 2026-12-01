@@ -80,6 +80,8 @@ struct SweepDiagnostic
     double voltageThresholdV=0.0;
     bool physicalVoltageRule=false,voltageThresholdValid=false;
     std::uint16_t lossSectors=0U;
+    std::uint16_t radialVisited=0U,radialFailed=0U;
+    std::array<std::uint16_t,12> radialHundredthPercent{};
     bool accepted=false,invalidatedByHistory=false,fullCircle=false,atPerimeter=false;
 };
 static_assert(std::is_trivially_copyable<SweepDiagnostic>::value&&sizeof(SweepDiagnostic)<=352U,

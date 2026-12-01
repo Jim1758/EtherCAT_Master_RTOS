@@ -12,12 +12,12 @@ namespace GCodeHandlers
     {
         using Timer = NCManager::G04TimerState;
 
-        bool RejectG04(NCManager* nc, const char* reason)
+        bool RejectG04(NCManager* nc, const char* reason, int alarm)
         {
             if (nc == nullptr) return false;
             Reset_G04(nc);
-            RtPrintf("[G04][BASE50] REJECT reason=%s alarm=2009\n", reason);
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            RtPrintf("[G04][BASE50] REJECT reason=%s alarm=%d\n", reason, alarm);
+            AlarmManager::GetInstance().Trigger(alarm);
             nc->GetMotion().RequestEmergencyStopAllAxes();
             nc->ChangeState(NCState::ALARM);
             return false;
@@ -38,13 +38,15 @@ namespace GCodeHandlers
             const bool seconds = block.has('X');
             const double value = seconds ? block.val('X') :
                 (block.has('P') ? block.val('P') : 0.0);
-            if (!std::isfinite(value) || value < 0.0)
-                return RejectG04(nc, "DURATION");
+            if (!std::isfinite(value))
+                return RejectG04(nc, "NONFINITE", AlarmManager::G04_NONFINITE);
+            if (value < 0.0)
+                return RejectG04(nc, "DURATION", AlarmManager::G04_DURATION);
             if (value == 0.0) return true;
 
             LARGE_INTEGER frequency{};
             if (!RtQueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0)
-                return RejectG04(nc, "FREQUENCY");
+                return RejectG04(nc, "FREQUENCY", AlarmManager::G04_FREQUENCY);
             const double infinity = (std::numeric_limits<double>::infinity)();
             const double secondsUpper = seconds ? value :
                 std::nextafter(value / 1000.0, infinity);
@@ -56,7 +58,7 @@ namespace GCodeHandlers
             const double rounded = std::ceil(std::nextafter(ticks,
                 (std::numeric_limits<double>::infinity)()));
             if (!std::isfinite(rounded) || rounded >= 9223372036854775808.0)
-                return RejectG04(nc, "TICK_RANGE");
+                return RejectG04(nc, "TICK_RANGE", AlarmManager::G04_TICK_RANGE);
             decoded.frequency = static_cast<std::uint64_t>(frequency.QuadPart);
             decoded.targetTicks = static_cast<std::uint64_t>(rounded);
             if (decoded.targetTicks == 0ULL) decoded.targetTicks = 1ULL;
@@ -75,8 +77,10 @@ namespace GCodeHandlers
         {
             Timer& timer = nc->GetG04TimerSameThread();
             std::uint64_t now = 0ULL;
-            if (!ReadCounter(now) || now < timer.lastTick)
-                return RejectG04(nc, "COUNTER");
+            if (!ReadCounter(now))
+                return RejectG04(nc, "COUNTER", AlarmManager::G04_COUNTER);
+            if (now < timer.lastTick)
+                return RejectG04(nc, "COUNTER_BACKWARD", AlarmManager::G04_COUNTER_BACKWARD);
             const std::uint64_t delta = now - timer.lastTick;
             const std::uint64_t remaining = timer.targetTicks - timer.elapsedTicks;
             // Saturating accumulation cannot overflow even after a long
@@ -140,8 +144,10 @@ namespace GCodeHandlers
         if (!timer.active || !timer.paused) return true;
         if (nc->GetState() != NCState::RUN || AlarmManager::GetInstance().HasAlarm()) return false;
         std::uint64_t now = 0ULL;
-        if (!ReadCounter(now) || now < timer.lastTick)
-            return RejectG04(nc, "RESUME_COUNTER");
+        if (!ReadCounter(now))
+            return RejectG04(nc, "RESUME_COUNTER", AlarmManager::G04_RESUME_COUNTER);
+        if (now < timer.lastTick)
+            return RejectG04(nc, "RESUME_COUNTER_BACKWARD", AlarmManager::G04_RESUME_COUNTER_BACKWARD);
         timer.lastTick = now; // Explicitly exclude the complete HOLD interval.
         timer.paused = false;
         RtPrintf("[G04][BASE50] RESUME remainingTicks=%llu freq=%llu counter=%llu\n",
@@ -170,7 +176,7 @@ namespace GCodeHandlers
         }
         if (!ReadCounter(decoded.lastTick))
         {
-            RejectG04(nc, "START_COUNTER");
+            RejectG04(nc, "START_COUNTER", AlarmManager::G04_START_COUNTER);
             return CheckG04Done;
         }
         decoded.active = true;

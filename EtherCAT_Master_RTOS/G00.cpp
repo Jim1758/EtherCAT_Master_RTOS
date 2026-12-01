@@ -33,10 +33,15 @@ namespace GCodeHandlers
     {
         // Never let an unsupported legacy/MDI route consume radius/angle words.
         // A modal-only rapid is still a no-motion setting before first freeze.
-        if (nc->CoordSys.isPolarCoordinateActive &&
-            (nc->GetMode() != NCOperationMode::MEMORY || !nc->CoordSys.IsTranslationRunBound()))
+        int polarAlarm = 0;
+        if (nc->CoordSys.isPolarCoordinateActive)
         {
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            if (nc->GetMode() != NCOperationMode::MEMORY) polarAlarm = AlarmManager::NC_RAPID_POLAR_CONTEXT;
+            else if (!nc->CoordSys.IsTranslationRunBound()) polarAlarm = AlarmManager::NC_RAPID_POLAR_UNBOUND;
+        }
+        if (polarAlarm)
+        {
+            AlarmManager::GetInstance().Trigger(polarAlarm);
             nc->ChangeState(NCState::ALARM);
             return [](NCManager*) { return true; };
         }
@@ -65,7 +70,7 @@ namespace GCodeHandlers
             {
                 if (!nc->m_motion.GetAxisContext(i).isExist)
                 {
-                    AlarmManager::GetInstance().Trigger(AlarmManager::axis_is_not_enabledr);
+                    AlarmManager::GetInstance().Trigger(AlarmManager::axis_is_not_enabledr, 0, i);
                     return [](NCManager*) { return true; };
                 }
 
@@ -95,7 +100,7 @@ namespace GCodeHandlers
         }
         if (nc->CoordSys.isPolarCoordinateActive && !nc->CoordSys.IsTranslationRunFrozen())
         {
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(AlarmManager::NC_RAPID_POLAR_FRAME);
             nc->ChangeState(NCState::ALARM);
             return [](NCManager*) { return true; };
         }
@@ -141,7 +146,7 @@ namespace GCodeHandlers
 
         if (!nc->CoordSys.CompleteFixedPlanarEndpoint(axisTarget, axisProgrammed))
         {
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(AlarmManager::NC_RAPID_ENDPOINT);
             nc->ChangeState(NCState::ALARM);
             return [](NCManager*) { return true; };
         }
@@ -269,6 +274,8 @@ namespace GCodeHandlers
         const bool readAheadExactStop =
             !continuousPath &&
             nc->ConsumeOrdinaryG00ReadAheadMotionAuthorization();
+        const auto entryEpoch = nc->GetMotion().GetCurrentExecutionEpoch();
+        const auto entryMappingSequence = nc->GetMotion().MappingAlarmSequenceAtDispatch();
         bool motionAccepted = false;
 
         if (continuousPath)
@@ -321,8 +328,10 @@ namespace GCodeHandlers
         {
             if (!AlarmManager::GetInstance().HasAlarm())
             {
-                AlarmManager::GetInstance().Trigger(
-                    AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY);
+                int axis = -1;
+                int alarm = nc->GetMotion().ResolveNewNCMappingAlarm(entryEpoch, entryMappingSequence, axis);
+                if (alarm == AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY) alarm = AlarmManager::GROUP_RAPID_COMMIT;
+                AlarmManager::GetInstance().Trigger(alarm, 0, axis);
             }
 
             nc->ChangeState(NCState::ALARM);

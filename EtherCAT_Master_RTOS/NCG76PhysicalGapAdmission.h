@@ -61,7 +61,7 @@ inline bool AdmitsGeometry(const Geometry& g,unsigned retreat) noexcept
         std::isfinite(g.travelMm)&&g.travelMm>0.0&&std::isfinite(g.radiusMm)&&g.radiusMm>0.0&&
         g.circleLayerCount!=0U&&g.circleLayerCount<=NCG76Sphere::MaximumLayers;
     if(g.kind!=K::OrbitContour||!NCG76Mode::ContourRetreatAllowed(retreat,true)||!ContourP(NCG76OrbitContour::ModeP(g))||
-       (NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g)&&!NCG76SphereRuntimeGeometry::SupportsJoinedBottomContour(retreat)))return false;
+       (NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g)&&!NCG76SphereRuntimeGeometry::SupportsJoinedBottomContour(g,retreat)))return false;
     const double nominalLength=NCG76OrbitContour::NominalLength(g);
     return std::isfinite(nominalLength)&&nominalLength>0.0;
 }

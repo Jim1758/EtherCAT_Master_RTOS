@@ -1,4 +1,5 @@
-﻿#include "MotionCore.h"
+﻿#include "G76BatchReceiptAlarm.h"
+#include "MotionCore.h"
 #include "NCG76StartDiagnostic.h"
 
 #include <algorithm>
@@ -281,6 +282,19 @@ bool MotionCore::TryReferencePositionPairTransactionalTail(
             (displaced[leg] && velocity[leg] < 1.0))
             return reject(true, true, MotionRejectReason::INVALID_GEOMETRY);
     }
+    // Prove the complete pair while neither leg has been published.
+    if (m_CompEngine.IsXStagedProfileAdmitted())
+    {
+        double middleX = startPulse[0];
+        for (std::size_t slot = 0; slot < axes.size(); ++slot)
+            if (axes[slot] == 0) middleX = firstPulse[slot];
+        if (!IsCalibratedPositioningXTravelAllowed(m_pendingTranslation, startPulse[0], middleX) ||
+            !IsCalibratedPositioningXTravelAllowed(m_pendingTranslation, middleX, stagedPulse[0]))
+        {
+            AlarmManager::GetInstance().Trigger(AlarmManager::PROGRAMMED_OVER_TRAVEL, m_pendingSourcePC, 0);
+            return reject(true, true, MotionRejectReason::INVALID_GEOMETRY);
+        }
+    }
     const std::uint64_t stagedFingerprint = ReferencePairTailFingerprint(
         stagedPulse, stagedMCS.data(), rapidOverride);
 
@@ -346,7 +360,7 @@ bool MotionCore::TryReferencePositionPairTransactionalTail(
             UnpackMotionOwnerSafetyRequestTicket(ownerState2) ==
                 m_safetyRequestAcknowledgedTicket.load(std::memory_order_acquire);
     };
-    const auto failAcceptedCommit = [&](bool assigned) -> bool
+    const auto failAcceptedCommit = [&](bool assigned, int alarmCode) -> bool
     {
         // Admission is atomic, not completion: later HOLD/RESET may stop either
         // leg. Any post-admission drift invalidates the future-tail seal.
@@ -362,11 +376,11 @@ bool MotionCore::TryReferencePositionPairTransactionalTail(
         receipt.accountingValid = false;
         receipt.committedFingerprint = assigned ? stagedFingerprint : receipt.beforeFingerprint;
         PublishQueueTailTransactionReceipt(receipt, false);
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch());
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(), alarmCode);
         RequestEmergencyStopAllAxes();
         return false;
     };
-    if (!tupleStable()) return failAcceptedCommit(false);
+    if (!tupleStable()) return failAcceptedCommit(false, AlarmManager::GROUP_POST_ACCEPT_STALE);
     bool captureMatches = m_programBlockMotionCaptureActive &&
         !m_programBlockMotionCapture.overflow && m_programBlockMotionCapture.count == 2U;
     if (captureMatches)
@@ -386,7 +400,7 @@ bool MotionCore::TryReferencePositionPairTransactionalTail(
     }
     if (!captureMatches || !IsPendingFixedTranslationSourceAllowed() ||
         (!IsNCTranslationSnapshotEmpty(m_pendingTranslation) && !MatchesNCTranslation(m_pendingTranslation)))
-        return failAcceptedCommit(false);
+        return failAcceptedCommit(false, AlarmManager::GROUP_POST_ACCEPT_CAPTURE);
 
     // The pair's single release-store is its admission point. Commit only the
     // final endpoint; the intermediate endpoint never becomes a producer tail.
@@ -400,10 +414,10 @@ bool MotionCore::TryReferencePositionPairTransactionalTail(
     }
     m_g00ProducerQueueTailValidMask = enabledMask;
     G00_overrideRatio = rapidOverride;
-    if (!tupleStable()) return failAcceptedCommit(true);
+    if (!tupleStable()) return failAcceptedCommit(true, AlarmManager::GROUP_POST_COMMIT_STALE);
     m_g00ProducerQueueTailEpoch = publishedEpoch;
     m_g00ProducerQueueTailOwnerLease = plannedOwner;
-    if (!tupleStable()) return failAcceptedCommit(true);
+    if (!tupleStable()) return failAcceptedCommit(true, AlarmManager::GROUP_POST_COMMIT_STALE);
 
     receipt.commandAccepted = true;
     receipt.commandedMCSCommitted = true;
@@ -446,7 +460,8 @@ bool MotionCore::TryG76MoveTransactionalTail(const NCG76::NativePlan& plan,
             MotionCommand command{}; command.mode=InterpolationMode::LINEAR;
             command.sourceLinePC=m_pendingSourcePC; command.commandPathMode=MotionCommandPathMode::EXACT_STOP;
             if (invalid) RejectInvalidProducerMotionCommand(command,GetCurrentExecutionEpoch(),source,
-                GetMotionOwnerLease(),&receipt.identity,&receipt.ownerLease);
+                GetMotionOwnerLease(),&receipt.identity,&receipt.ownerLease,
+                G76GeometryGateAlarm(gate, AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY), axis);
             else RejectNonGeometryProducerMotionCommand(command,GetCurrentExecutionEpoch(),source,
                 GetMotionOwnerLease(),reason,&receipt.identity,&receipt.ownerLease);
         }
@@ -666,7 +681,8 @@ bool MotionCore::TryG76MoveTransactionalTail(const NCG76::NativePlan& plan,
         receipt.endpointExact=receipt.accountingValid=false;
         receipt.committedFingerprint=committed?stagedFingerprint:receipt.beforeFingerprint;
         PublishQueueTailTransactionReceipt(receipt,false);
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch()); RequestEmergencyStopAllAxes();
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(),
+            gate == MotionG76AdmissionGate::CAPTURE_BIND ? AlarmManager::GROUP_POST_ACCEPT_CAPTURE : AlarmManager::GROUP_POST_COMMIT_STALE); RequestEmergencyStopAllAxes();
         return false;
     };
     bool captureMatches=tupleStable() && m_programBlockMotionCaptureActive && !m_programBlockMotionCapture.overflow &&

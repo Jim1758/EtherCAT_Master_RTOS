@@ -7,6 +7,7 @@
 #include "EtherCatDcAutoCalibration.h"
 #include "PositionPidService.h"
 #include "EtherCatPdoRuntimeInvalidCorrelation.h"
+#include "EtherCatPdoExchangeTrace.h"
 #include "EtherCatPdoSafetyStopDebounce.h"
 #include "EtherCatRxForensics.h"
 #include "EtherCatP64DeferredDiagnostics.h"
@@ -36,6 +37,8 @@
 
 namespace
 {
+    EtherCatPdoExchangeHistory g_pdoExchangeHistory{};
+
     // EDM144: one PDO writer; the P50 reader only sees atomic snapshots.
     // These diagnostic values never grant motion authority or set control timing.
     EDM144::Collector g_edm144TimingCollector{};
@@ -68,6 +71,11 @@ namespace
         if (g_edm144TimingCollector.Record(g_edm144TimingSample, g_edm144TimingCompleted))
             (void)g_edm144TimingChannel.Publish(g_edm144TimingCompleted);
     }
+}
+
+bool TryReadEtherCatPdoExchangeTrace(std::uint64_t tick, EtherCatPdoExchangeTrace& trace) noexcept
+{
+    return g_pdoExchangeHistory.Read(tick, trace);
 }
 
 bool EDM144::ReadRuntimeTiming(Snapshot& snapshot, std::uint64_t& publication) noexcept
@@ -12811,6 +12819,8 @@ void RTAPI GlobalTimerHandler_PDO(void* nContext)
     // correlated LRW+FRMW response is accepted by ecx_LRW_FRMW().
     EtherCatDcCycleTiming dcCycleTiming = {};
     bool cleanReceiveDeadline = false;
+    bool transientPdoMiss = false;
+    EtherCatPdoExchangeTrace exchangeTrace{};
 
     // =============================================================
 // EtherCAT combined call 前的 QPC 時間戳
@@ -12890,7 +12900,9 @@ void RTAPI GlobalTimerHandler_PDO(void* nContext)
                         &dcWkc,
                         50,
                         &dcCycleTiming,
-                        &cleanReceiveDeadline);
+                        &cleanReceiveDeadline,
+                        &exchangeTrace,
+                        &transientPdoMiss);
     }
     else
     {
@@ -19322,6 +19334,11 @@ void RTAPI GlobalTimerHandler_PDO(void* nContext)
                             // =========================================================
 
                             pMaster->tickCount_PDO++;
+                            if (!processDataValid) {
+                                g_pdoExchangeHistory.RecordInvalid(pMaster->tickCount_PDO, exchangeTrace,
+                                    wkc, pMaster->EXPECTED_WKC_PDO, dcWkc, dcReferencePresent,
+                                    dcRx3fInjectionAppliedThisCycle);
+                            }
 
                             // NC-0.2J.5 / K.6.2: publish every PDO-cycle
                             // validity edge to the Motion settle producer
@@ -19340,6 +19357,8 @@ void RTAPI GlobalTimerHandler_PDO(void* nContext)
                                     cleanReceiveDeadline && !dcRx3fInjectionAppliedThisCycle,
                                     dcReferencePresent && dcRx3fActualCombinedValid &&
                                     dcRx3fActualExactTimingValid && !dcRx3fInjectionRequestedThisCycle &&
+                                    !dcRx3fInjectionAppliedThisCycle,
+                                    transientPdoMiss && !dcRx3fInjectionRequestedThisCycle &&
                                     !dcRx3fInjectionAppliedThisCycle);
 
 

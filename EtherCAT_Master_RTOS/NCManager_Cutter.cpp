@@ -447,10 +447,12 @@ bool NCManager::BuildCutterContourSameThread(const NCBlock& block, int sourcePC,
     // future variable, macro, conditional, block skip or side-effecting word.
     NCBlock following{};
     int nextPC = -1;
+    int previousPC = sourcePC;
     for (int look = 1; look <= 32; ++look)
     {
-        if (sourcePC > (std::numeric_limits<int>::max)() - look) break;
-        const int pc = sourcePC + look;
+        if (previousPC == (std::numeric_limits<int>::max)()) break;
+        const int pc = GetBaseProgramCache().FirstNonMarkerPC(previousPC + 1);
+        previousPC = pc;
         const NCProgramCacheLine* row = GetBaseProgramCache().TryGetLine(pc);
         if (!row || row->parsedBlock.isBlockSkip) break;
         if (row->parsedBlock.isEmpty) continue;

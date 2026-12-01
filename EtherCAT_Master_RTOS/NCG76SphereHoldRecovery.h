@@ -3,12 +3,6 @@
 // the immutable history belongs to the current RT parent, never old authority.
 namespace NCG76SphereCycle
 {
-inline NCG76SphereRetreat::Stage RecoveryNominalStage(Phase phase) noexcept
-{
-    return phase==Phase::ContourFinish?NCG76SphereRetreat::Stage::ContourFinish:
-        phase==Phase::ContourNominal?NCG76SphereRetreat::Stage::ContourNominal:
-        static_cast<NCG76SphereRetreat::Stage>(static_cast<unsigned>(phase)-static_cast<unsigned>(Phase::InitialDepth));
-}
 inline bool Cycle::RecoveryTotal(const NCG76SphereCycle::Geometry& g,double& total) const noexcept
 {
     NCG76SphereRetreat::Span span{};
@@ -316,10 +310,22 @@ inline bool Cycle::PhysicalStoppedStation(double& station,bool contourApproachOn
     const auto action=recovery_.sourceAction;
     const bool washCapture=feedback_.flushActive&&!feedback_.flushCheckpointSaved&&
         (phase==Phase::FlushBrake||(phase==Phase::FlushSettle&&action==SettleAction::CaptureFlush));
-    if(machiningTime_.totalExpired||returnGapAwaitingSend_||previousPrimitiveLegActive_)return false;
+    // A pending send is not a wash completion. HOLD can still use a proved
+    // B2 return span. RestoreRecoveryCheckpoint rearms its fresh-send floor.
+    const bool b2Return=returnGapWork_.b2RootAnchor>0.0&&returnGapWork_.active&&
+        returnGapWork_.returnPhase==Phase::FlushPathReturn;
+    if(machiningTime_.totalExpired||(returnGapAwaitingSend_&&!b2Return)||previousPrimitiveLegActive_)return false;
     if(contourApproachOnly&&(g.kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour||
         returnGapWork_.active||feedback_.flushActive||feedback_.flushCheckpointSaved))return false;
-    if(returnGapWork_.active){
+    const bool pathSettle=phase==Phase::FlushSettle&&(action==SettleAction::NextFlushLeg||
+        action==SettleAction::RestoreAfterFlush||action==SettleAction::ReturnGapPrevious);
+    const bool pathStroke=phase==Phase::FlushPathRetreat||phase==Phase::FlushPathReturn||pathSettle;
+    if(feedback_.flushCheckpointSaved&&b2Return&&returnGapWork_.b2WashActive){
+        // This rewash may already have crossed the preceding return span.
+        // Its current path leg owns the live station after braking.
+        if(!feedback_.flushActive||!returnGapWork_.washing||!pathStroke)return false;
+        station=feedback_.flushPathStationMm;
+    }else if(returnGapWork_.active){
         // A local GAP wash can reverse the current leg. Project the stopped
         // point onto its original B2 return span, rather than rewinding from
         // the saved machining anchor (which can be ahead of the electrode).
@@ -335,9 +341,7 @@ inline bool Cycle::PhysicalStoppedStation(double& station,bool contourApproachOn
         station=progress==path.length?flushPathLegEnd_:
             flushPathLegStart_+(flushPathLegEnd_-flushPathLegStart_)*(progress/path.length);
     }else if(feedback_.flushCheckpointSaved){
-        const bool pathSettle=phase==Phase::FlushSettle&&(action==SettleAction::NextFlushLeg||
-            action==SettleAction::RestoreAfterFlush||action==SettleAction::ReturnGapPrevious);
-        if(!feedback_.flushActive||!(phase==Phase::FlushPathRetreat||phase==Phase::FlushPathReturn||pathSettle))return false;
+        if(!feedback_.flushActive||!pathStroke)return false;
         station=feedback_.flushPathStationMm;
     }else{
         // EnterGapHistory still owns the current nominal leg until its stopped
@@ -346,7 +350,8 @@ inline bool Cycle::PhysicalStoppedStation(double& station,bool contourApproachOn
         const bool enteringHistory=phase==Phase::GapHistorySettle&&action==SettleAction::EnterGapHistory;
         const bool history=feedback_.gapHistoryActive&&!enteringHistory;
         if(feedback_.gapHistoryActive){
-            if(!previousLegValid_||!(phase==Phase::GapHistory||enteringHistory||
+            const bool knownWash=washCapture&&EffectiveFlushRouteMode()==2U&&SameParentHistoryFlushAvailable(leg_);
+            if(!previousLegValid_||!(phase==Phase::GapHistory||enteringHistory||knownWash||
                (phase==Phase::GapHistorySettle&&action==SettleAction::RestoreGapHistory)))return false;
         }else{
             const bool nominalSettle=phase==Phase::Settle&&(action==SettleAction::BeginNominal||
@@ -356,7 +361,11 @@ inline bool Cycle::PhysicalStoppedStation(double& station,bool contourApproachOn
         const auto nominal=history?previousPhase_:feedback_.nominalPhase;
         const auto layer=history?previousLayer_:feedback_.layerIndex;
         if(contourApproachOnly&&(nominal!=Phase::ContourNominal||layer>=Detail::NominalWorkEndIndex(g)))return false;
-        if(!RecoveryStation(nominal,layer,leg_,station))return false;
+        if(!RecoveryStation(nominal,layer,leg_,station)){
+            if(!history||EffectiveFlushRouteMode()!=2U||!SameParentHistoryFlushAvailable(leg_)||
+               !ResolveStoppedRecoveryStation(g,RecoveryNominalStage(nominal),layer,leg_.position,leg_.length,
+                   leg_.speed,recovery_.processPoint,station,nominal==Phase::Orbit?leg_.boundaryPiece:NoPiece))return false;
+        }
     }
     // The reverse walker must start on the very branch that the stopped
     // command occupies. An XYZ crossing alone never selects a path station.
@@ -402,6 +411,87 @@ inline bool Cycle::PrepareHoldOnCenterReturn() noexcept
     recovery_.retreatAnchor=flushTop_;
     return true;
 }
+// Verify the stopped native point against a specific admitted straight leg.
+// Its endpoints retain the identity supplied by the caller.
+inline bool OnStoppedLineSegment(const Point8& a,const Point8& b,const Point8& p,double budget) noexcept
+{
+    if(!NCG76OrbitContour::Detail::SameFixed(a,p)||!NCG76OrbitContour::Detail::SameFixed(b,p)||
+       !Detail::Finite(p)||!Detail::Positive(budget))return false;
+    if(p==a||p==b)return true;
+    Point3 displacement{},direction{};
+    for(unsigned i=0U;i<3U;++i){direction[i]=b[i]-a[i];displacement[i]=p[i]-a[i];}
+    const double length=Detail::Norm(direction);
+    if(!Detail::Positive(length))return false;
+    for(double& v:direction)v/=length;
+    const double along=NCG76SphereRuntimeGeometry::Detail::Dot(displacement,direction);
+    if(!std::isfinite(along)||along< -budget||along>length+budget)return false;
+    for(unsigned i=0U;i<3U;++i)displacement[i]-=direction[i]*along;
+    return Detail::Norm(displacement)<=budget;
+}
+// A live completion edit may reopen a joined outline after its final return.
+// Match the actual reversed terminal line, without adding a fictitious entry
+// station to the normal bottom loop.
+inline bool Cycle::IsStoppedJoinedReentry() const noexcept
+{
+    const auto& g=request_.geometry;
+    if(!NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g)||machiningTime_.totalExpired||
+       feedback_.flushActive||feedback_.flushCheckpointSaved||returnGapWork_.active||returnGapAwaitingSend_||
+       feedback_.gapHistoryActive||previousPrimitiveLegActive_||feedback_.nominalPhase!=Phase::CircleEntry||
+       !(recovery_.sourcePhase==Phase::CircleEntry||(recovery_.sourcePhase==Phase::Settle&&
+           recovery_.sourceAction==SettleAction::NextNominal))||
+       leg_.circle||leg_.speed!=0.0||!Detail::Positive(leg_.length)||
+       !std::isfinite(leg_.position)||leg_.position<0.0||leg_.position>leg_.length)return false;
+    Point8 rim{},center{},unused{};
+    double length=0.0,prefix=0.0;
+    const unsigned last=Detail::NominalWorkEndIndex(g);
+    return NCG76OrbitContour::NominalLegAt(g,last,rim,center,unused,length,prefix)&&
+        center==g.endMCS&&leg_.start==center&&leg_.end==rim&&
+        OnStoppedLineSegment(center,rim,recovery_.processPoint,g.arithmeticErrorBoundMm);
+}
+inline bool Cycle::PrepareRadialHoldRoute() noexcept
+{
+    using namespace NCG76SphereRetreat;
+    const auto& g=request_.geometry;
+    const auto& point=recovery_.processPoint;
+    Point8 hub{};
+    double station=0.0;
+    if(PhysicalStoppedStation(station,false)){
+        if(station==0.0)hub=g.startMCS;
+        else{
+            Span span{};
+            if(!Locate(g,station,true,span)||
+               !RadialClearanceHub(g,span.stage,span.layer,Fraction(span,station),point,hub))return false;
+        }
+    }else if(IsStoppedJoinedReentry()){
+        if(!RadialClearanceHub(g,Stage::CircleEntry,0U,leg_.position/leg_.length,point,hub))return false;
+    }else if(EffectiveFlushRouteMode()>=3U&&(feedback_.flushCheckpointSaved||returnGapWork_.active)&&
+       !leg_.circle&&savedCenter_==flushWaypoint_&&leg_.speed==0.0){
+        // Nested E5 washes remain inside one already issued branch or one axis leg.
+        const double budget=g.arithmeticErrorBoundMm;
+        const auto sameLeg=[&](const Point8& a,const Point8& b) noexcept {
+            return OnStoppedLineSegment(a,b,leg_.start,budget)&&OnStoppedLineSegment(a,b,leg_.end,budget)&&
+                OnStoppedLineSegment(leg_.start,leg_.end,point,budget);
+        };
+        if(sameLeg(savedCenter_,flushTop_)){
+            // A high E6 can carry the electrode beyond the block entry. Keep
+            // that clearance on HOLD instead of feeding back toward the entry.
+            if(!OnStoppedLineSegment(g.startMCS,savedCenter_,point,budget))return false;
+            hub=point;
+        }
+        else if(sameLeg(savedCenter_,savedAnchor_))hub=savedCenter_;
+        else return false;
+    }else return false;
+    if(!InsideTravel(point)||!InsideTravel(hub)||!InsideTravel(g.startMCS))return false;
+    // Each admitted radial hub is reached on the centerline before any of its
+    // rays are issued. At an axial cut the point itself lies on that prefix.
+    if(point!=hub)recovery_.bridgePoints[recovery_.bridgeCount++]=hub;
+    if(recovery_.bridgePoints[recovery_.bridgeCount-1U]!=g.startMCS)
+        recovery_.bridgePoints[recovery_.bridgeCount++]=g.startMCS;
+    recovery_.nominalStation=0.0;
+    recovery_.retreatAnchor=RecoveryGeometry(recovery_.targetOrdinal).startMCS;
+    feedback_.holdRoute=HoldRoute::RetainedProcessPath;
+    return true;
+}
 inline void Cycle::PreparePhysicalOrbitHoldRoute() noexcept
 {
     const auto& geometry=request_.geometry;
@@ -413,7 +503,14 @@ inline void Cycle::PreparePhysicalOrbitHoldRoute() noexcept
     // Keep the stopped position unless the traversed path or taper is proved.
     feedback_.holdRoute=HoldRoute::CapturedPoint;
     recovery_.retreatAnchor=point;
-    if(!recovery_.retreatConfigured)return;
+    // After D the cycle owns a single drain/exit path, even if an issued
+    // radial wash still has a known hub. Pause that leg at the stopped point;
+    // a fresh START restores the same leg before completing the timed exit.
+    if(!recovery_.retreatConfigured||machiningTime_.totalExpired)return;
+    if(NCG76OrbitContour::IsRadial(geometry)){
+        (void)PrepareRadialHoldRoute();
+        return;
+    }
     const bool originalPathMode=request_.retreatMode==2U;
     // The stopped point can be inside a straight chord of the descending
     // contour. Reuse its own station instead of projecting onto the cone.
@@ -422,42 +519,75 @@ inline void Cycle::PreparePhysicalOrbitHoldRoute() noexcept
         feedback_.holdRoute=HoldRoute::RetainedProcessPath;
         return;
     }
+    if(originalPathMode&&IsStoppedJoinedReentry()){
+        // Reverse the active entry to the previous terminal center, then
+        // rewind that completed path. START replays the same two portions.
+        if(!RecoveryTotal(geometry,recovery_.nominalStation))return;
+        if(point!=end)recovery_.bridgePoints[recovery_.bridgeCount++]=end;
+        recovery_.nominalAnchor=end;
+        recovery_.retreatAnchor=RecoveryGeometry(recovery_.targetOrdinal).startMCS;
+        feedback_.holdRoute=HoldRoute::RetainedProcessPath;
+        return;
+    }
     if(PrepareHoldOnCenterReturn()){
         feedback_.holdRoute=HoldRoute::RetainedProcessPath;
         return;
     }
-    if(originalPathMode||machiningTime_.totalExpired||
+    if(originalPathMode||
        geometry.kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour||
-       NCG76OrbitContour::ModeP(geometry)!=11U||recovery_.targetOrdinal!=recovery_.historyCount||
+       recovery_.targetOrdinal!=recovery_.historyCount||
        !NCG76OrbitContour::IsAngleTaperContour(geometry)||
        feedback_.flushActive||feedback_.flushCheckpointSaved||returnGapWork_.active||
        returnGapAwaitingSend_||feedback_.gapHistoryActive||previousPrimitiveLegActive_||
        !(Detail::IsNominal(recovery_.sourcePhase)||(recovery_.sourcePhase==Phase::Settle&&
          (recovery_.sourceAction==SettleAction::BeginNominal||recovery_.sourceAction==SettleAction::NextNominal)))||
-       source.start[0]!=source.end[0]||source.start[1]!=source.end[1]||start[2]<=end[2]||
-       !Detail::Positive(budget)||std::hypot(end[0]-start[0],end[1]-start[1])>budget||
+       !Detail::Positive(budget)||
        !NCG76OrbitContour::Detail::SameFixed(start,end)||
        !NCG76OrbitContour::Detail::SameFixed(point,start)||
        !InsideTravel(start)||!InsideTravel(point))return;
     Point8 coneStart=start;
     if(NCG76OrbitContour::HasTaperLead(geometry)&&
        !NCG76OrbitContour::EndpointAt(geometry,1U,coneStart))return;
-    const double grow=coneStart[2]-end[2];
-    const double radius=std::hypot(point[0]-coneStart[0],point[1]-coneStart[1]);
-    // A WCS inverse/forward map may spell the same native X/Y a few ULPs
-    // apart. Program X/Y identity above stays exact; bound only native error.
-    if(std::hypot(coneStart[0]-start[0],coneStart[1]-start[1])>budget||
-       !NCG76OrbitContour::Detail::SameFixed(coneStart,start)||
-       !Detail::Positive(grow)||!std::isfinite(radius)||
-       radius>geometry.radiusMm+budget||point[2]>start[2]||point[2]<end[2])return;
-    if(radius>budget){
-        const double lift=radius*(grow/geometry.radiusMm);
-        // The first leg must end at the one programmed swing origin. A
-        // point at the same Z on an interior chord cannot prove this taper.
-        if(!Detail::Positive(lift)||std::fabs((coneStart[2]-point[2])-lift)>budget||
-           coneStart[2]<=point[2]||!InsideTravel(coneStart))return;
+    if(NCG76OrbitContour::ModeP(geometry)!=11U){
+        // A straight side at full depth and its apex define one face of the
+        // programmed pyramid. Reuse the admitted rotated MCS side; a J-mask
+        // connector through the center is not a side of that face.
+        if(feedback_.nominalPhase!=Phase::ContourFinish||leg_.circle||
+           !OnStoppedLineSegment(start,end,coneStart,budget)||!InsideTravel(coneStart))return;
+        if(NCG76SphereRuntimeGeometry::QuadrantRestricted(geometry)){
+            NCG76QuadrantGeometry::Piece piece{};
+            if(!NCG76QuadrantGeometry::PieceAtKnown(NCG76OrbitContour::ModeP(geometry),
+                source.polygonSides,source.shapeAngleDeg,geometry.quadrantMask,feedback_.layerIndex,
+                geometry.arcCenterMCS[0],piece)||!piece.perimeter)return;
+        }
+        Point8 sideStart{},sideEnd{},center{};
+        double length=0.0,prefix=0.0;
+        if(!NCG76OrbitContour::FinishLegAt(geometry,feedback_.layerIndex,sideStart,sideEnd,
+               center,length,prefix)||center!=end||leg_.start!=sideStart||leg_.end!=sideEnd||
+           !OnStoppedLineSegment(sideStart,sideEnd,point,budget))return;
         recovery_.bridgePoints[recovery_.bridgeCount++]=coneStart;
-    }else if(point[2]<coneStart[2])return; // Keep only the axial lead above the apex.
+    }else{
+        // P11 uses the program XY plane even for an inclined target. Only the
+        // proven downward, coaxial circle admits this radial cone shortcut.
+        if(source.start[0]!=source.end[0]||source.start[1]!=source.end[1]||
+           start[2]<=end[2]||std::hypot(end[0]-start[0],end[1]-start[1])>budget)return;
+        const double grow=coneStart[2]-end[2];
+        const double radius=std::hypot(point[0]-coneStart[0],point[1]-coneStart[1]);
+        // A WCS inverse/forward map may spell the same native X/Y a few ULPs
+        // apart. Program X/Y identity above stays exact; bound only native error.
+        if(std::hypot(coneStart[0]-start[0],coneStart[1]-start[1])>budget||
+           !NCG76OrbitContour::Detail::SameFixed(coneStart,start)||
+           !Detail::Positive(grow)||!std::isfinite(radius)||
+           radius>geometry.radiusMm+budget||point[2]>start[2]||point[2]<end[2])return;
+        if(radius>budget){
+            const double lift=radius*(grow/geometry.radiusMm);
+            // The first leg must end at the one programmed swing origin. A
+            // point at the same Z on an interior chord cannot prove this taper.
+            if(!Detail::Positive(lift)||std::fabs((coneStart[2]-point[2])-lift)>budget||
+               coneStart[2]<=point[2]||!InsideTravel(coneStart))return;
+            recovery_.bridgePoints[recovery_.bridgeCount++]=coneStart;
+        }else if(point[2]<coneStart[2])return; // Keep only the axial lead above the apex.
+    }
     if(recovery_.bridgePoints[recovery_.bridgeCount-1U]!=start)
         recovery_.bridgePoints[recovery_.bridgeCount++]=start;
     // The bridge replaces the current parent's reverse/forward contour.
@@ -707,8 +837,7 @@ inline void Cycle::StepRecoveryMove(const Input& input,double dt) noexcept
     const bool bridgeLines=recovery_.stage==RecoveryStage::BridgeOutLines||recovery_.stage==RecoveryStage::BridgeInLines;
     const bool retainedPath=feedback_.holdRoute==HoldRoute::RetainedProcessPath&&
         (recovery_.evaluationGeometry||bridgeLines);
-    const bool taperBridge=(request_.retreatMode==3U||request_.retreatMode==4U)&&
-        feedback_.holdRoute==HoldRoute::TaperCenterline&&bridgeLines;
+    const bool taperBridge=feedback_.holdRoute==HoldRoute::TaperCenterline&&bridgeLines;
     const bool pace=feedback_.phase==Phase::RecoveryMove&&IsPhysicalOrbit(request_)&&(retainedPath||taperBridge);
     bool finished=false;
     if(pace){

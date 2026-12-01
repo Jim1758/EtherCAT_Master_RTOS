@@ -5,10 +5,9 @@
 
 // Pure G76 mode/shape selection. Recognition is not execution permission;
 // each NC/Motion lane still admits its own exact modes and process scope.
-// EDM273 adds the vector mode identities through the existing complete-contour
-// geometry. Their target-axis/K/Q contract is shared with the corresponding
-// shape. Physical G76 quadrant clipping is applied by the separate immutable
-// quadrant geometry service; UnitBoundary itself remains the full contour.
+// The native contour planner generates center-to-tip strokes for vector modes.
+// The target-axis frame, K rotation and polygon side count use the same words
+// as the corresponding perimeter. A radial quadrant mask selects whole spokes.
 namespace NCG76Mode
 {
 inline bool ContourRetreatAllowed(double mode,bool physical) noexcept
@@ -39,6 +38,11 @@ inline bool TryModeFromLiteral(double literal,std::uint32_t& modeP) noexcept
 }
 inline bool IsVector(std::uint32_t modeP) noexcept
 { return IsRecognized(modeP)&&(modeP%10U==4U||modeP%10U==5U||modeP%10U==7U); }
+inline bool IsVectorLiteral(double literal) noexcept
+{
+    std::uint32_t mode = 0U;
+    return TryModeFromLiteral(literal, mode) && IsVector(mode);
+}
 inline bool IsHoleExpansion(std::uint32_t modeP) noexcept
 { return modeP>=21U&&modeP<=27U; }
 inline bool IsImplementedFixedRadius(std::uint32_t modeP) noexcept
@@ -119,7 +123,8 @@ inline bool PolygonVertex(unsigned sides,unsigned vertex,double& x,double& y) no
 inline bool UnitBoundary(std::uint32_t modeP,unsigned sample,double& x,double& y,unsigned polygonSides=0U) noexcept
 {
     // Families change the center/radius path, not the normalized contour.
-    // EDM273 vector entries currently share this entire closed boundary.
+    // This helper describes the reference outline. Native vector machining
+    // calculates its strokes separately in NCG76RadialGeometry.inl.
     modeP=CanonicalContourMode(modeP);
     x=y=0.0;
     if(sample>24U||(modeP==16U?!ValidPolygonSides(polygonSides):polygonSides!=0U))return false;

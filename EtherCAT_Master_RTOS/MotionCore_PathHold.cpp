@@ -560,7 +560,7 @@ bool MotionCore::ProcessPathCoreHoldExcursion(AxisCommand& command) noexcept
         if ((m_pathHold.movementOwned || m_pathHold.unionActive) && m_Group.isActive &&
             CBIdentity(m_Group.currentCmd.execution, m_pathHold.status.identity) &&
             GetCommandAuthorizationFailure(m_Group.currentCmd) == MotionRejectReason::NONE)
-            TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_HOLD_GENERATION);
         m_pathHold.movementOwned = false;
         m_pathHold.generation = generation;
         m_pathHold.startPending = false;
@@ -587,7 +587,7 @@ bool MotionCore::ProcessPathCoreHoldExcursion(AxisCommand& command) noexcept
         {
             if (IsPathCoreHoldExcursionDriving())
             {
-                TriggerGroupMappingIntegrityEmergencyStop(-1, true); return true;
+                TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_HOLD_REBIND); return true;
             }
             const auto transitions = m_pathHold.status.transitionSequence;
             // Fixed RT-owned POD reset in place; avoid a second complete runtime
@@ -668,7 +668,7 @@ bool MotionCore::ProcessPathCoreHoldExcursion(AxisCommand& command) noexcept
         // retirement. Cancellation revokes tickets, never this stopped fence.
         if (!CBIdentity(m_Group.currentCmd.execution, m_pathHold.status.identity) ||
             !m_Group.currentCmd.ownerLease.Matches(m_pathHold.status.ownerLease))
-            TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_HOLD_STOP_IDENTITY);
         command.instantCmdPos = m_Group.virtualAxis.currentCmdPos; command.instantCmdVel = 0.0;
         return true;
     }
@@ -677,7 +677,7 @@ bool MotionCore::ProcessPathCoreHoldExcursion(AxisCommand& command) noexcept
     {
         if (m_Group.isActive && CBIdentity(m_Group.currentCmd.execution, m_pathHold.status.identity) &&
             GetCommandAuthorizationFailure(m_Group.currentCmd) == MotionRejectReason::NONE)
-            TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_HOLD_INVALID_DRIVING);
         return true;
     }
     if (m_pathHold.status.phase == MotionPathCoreHoldExcursionPhase::IDLE ||
@@ -687,7 +687,7 @@ bool MotionCore::ProcessPathCoreHoldExcursion(AxisCommand& command) noexcept
     {
         if (IsPathCoreHoldExcursionDriving())
         {
-            TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_HOLD_SOURCE);
             SetPathCoreHoldPhase(MotionPathCoreHoldExcursionPhase::INVALIDATED, 2U);
         }
         return false;

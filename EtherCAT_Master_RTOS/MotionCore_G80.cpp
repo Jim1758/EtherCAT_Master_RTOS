@@ -1,4 +1,5 @@
 #include "MotionCore.h"
+#include "G80AlarmDetail.h"
 #include "G80Coordinates.h"
 #include "AlarmManager.h"
 #include <algorithm>
@@ -8,6 +9,21 @@
 
 namespace
 {
+// The frozen frame describes six addressable slots. Only installed slots
+// have AxisContext storage, and an omitted trailing slot must never participate.
+bool G80AxisLayoutMatches(const std::vector<AxisContext>* contexts,const NCAxisIdentitySnapshot& identity,
+    std::uint32_t participantMask) noexcept
+{
+    if(!contexts||(participantMask&~0x3fU)!=0U)return false;
+    for(unsigned i=0U;i<6U;++i){
+        const bool installed=i<contexts->size()&&(*contexts)[i].isExist;
+        if(installed!=(identity.exists[i]!=0U))return false;
+        if(installed){
+            if((*contexts)[i].axisIndex!=static_cast<int>(i))return false;
+        }else if(participantMask&(1U<<i))return false;
+    }
+    return true;
+}
 bool G80SameIdentity(const MotionExecutionIdentity& a,const MotionExecutionIdentity& b) noexcept
 { return a.epoch==b.epoch && a.segmentId==b.segmentId && a.sourceBlockId==b.sourceBlockId && a.source==b.source; }
 G80::SimulationSettings G80SimulationSettings(const G80::Config& config) noexcept
@@ -18,21 +34,6 @@ G80::SimulationSettings G80SimulationSettings(const G80::Config& config) noexcep
     settings.spreadMm=config.simulationSpreadMm;settings.spreadDeg=config.simulationSpreadDeg;
     settings.sourceLossDistanceMm=config.simulationLossDistanceMm;settings.sourceLossDistanceDeg=config.simulationLossDistanceDeg;
     return settings;
-}
-std::uint32_t G80Alarm(G80::Fault fault) noexcept
-{
-    switch(fault) {
-    case G80::Fault::SourceLost: case G80::Fault::PdoLost:
-    case G80::Fault::NonMonotonicTick: case G80::Fault::SourceSequenceRegression:
-        return AlarmManager::G80_SIGNAL_INVALID;
-    case G80::Fault::InitialContact: case G80::Fault::ApproachContact:
-        return AlarmManager::G80_CONTACT_AT_START;
-    case G80::Fault::CycleTimeout: case G80::Fault::SearchDistanceExceeded: return AlarmManager::G80_EDGE_NOT_FOUND;
-    case G80::Fault::ReleaseTimeout: return AlarmManager::G80_CONTACT_NOT_RELEASED;
-    case G80::Fault::MeanErrorExceeded: return AlarmManager::G80_REPEAT_ERROR;
-    case G80::Fault::SettleTimeout: return AlarmManager::G80_SETTLE_TIMEOUT;
-    default: return AlarmManager::G80_RUNTIME_FAULT;
-    }
 }
 }
 
@@ -55,7 +56,7 @@ bool MotionCore::TryG80Move(const G80::Request& requested,const NCTranslationSna
         (owner.owner!=MotionOwner::AUTO && owner.owner!=MotionOwner::MDI) ||
         (requested.hasApproach && owner.owner!=MotionOwner::AUTO) ||
         !HasExactExecutionDrainAcknowledgement(epoch,owner) || m_pContexts==nullptr ||
-        m_pCoordMgr==nullptr || m_pContexts->size()<6U ||
+        m_pCoordMgr==nullptr || !G80AxisLayoutMatches(m_pContexts,frame.axisIdentity,0U) ||
         GetQueueSize()!=0U || GetCommandIngressSize()!=0U || GetCommandReplaySize()!=0U)
         return false;
     // One immutable sidecar at a time; the previous session can be replaced only
@@ -75,16 +76,16 @@ bool MotionCore::TryG80Move(const G80::Request& requested,const NCTranslationSna
     command.sourceG162Active=frame.axisIdentity.eccentricEnabled!=0U;
     command.sourcePlaneMode=frame.rotationPlane;
     for(unsigned i=0U;i<6U;++i) {
-        const auto& axis=(*m_pContexts)[i];
         const bool participates=requested.direction[i]!=0.0 ||
             (requested.hasApproach && requested.approachEndMCS[i]!=requested.startMCS[i]);
         if(!std::isfinite(requested.startMCS[i]) || !std::isfinite(requested.direction[i])) return false;
-        if(!axis.isExist) {
+        if(!frame.axisIdentity.exists[i]) {
             if(participates) return false;
             frozen.request.velocityCapsNative[i]=frozen.request.accelerationCapsNative[i]=
                 frozen.request.decelerationCapsNative[i]=1.0;
             continue;
         }
+        const auto& axis=(*m_pContexts)[i];
         const double ppu=axis.resolution_PPR/axis.finalLead;
         if(axis.axisIndex!=static_cast<int>(i) || !std::isfinite(ppu) || ppu<=0.0 ||
             !std::isfinite(axis.maxVel_PPS) || axis.maxVel_PPS<=0.0 ||
@@ -120,6 +121,9 @@ bool MotionCore::TryG80Move(const G80::Request& requested,const NCTranslationSna
         }
         if(bounded) { frozen.request.travelMask|=1U<<i; frozen.request.travelMin[i]=lo;frozen.request.travelMax[i]=hi; }
         if(!participates) continue;
+        // The probe endpoint zero clamp has no calibration-slew phase.
+        if((i==0U&&m_CompEngine.IsXStagedProfileAdmitted())||
+           !m_CompEngine.AllowsGroupAxis(static_cast<int>(i),axis))return false;
         if(!m_pCoordMgr->IsTargetWithinSoftwareTravelLimit(axis,requested.startMCS[i]) ||
             (requested.hasApproach && !m_pCoordMgr->IsTargetWithinSoftwareTravelLimit(axis,requested.approachEndMCS[i]))) return false;
         frozen.axisMask|=1U<<i;
@@ -175,7 +179,8 @@ bool MotionCore::IsG80CommandAuthorized(const MotionCommand& command) const noex
     G80Frozen frozen{};
     if(!m_g80Requests.Read(frozen).Ready() || !frozen.request.session ||
         m_g80Claim.load(std::memory_order_acquire)!=frozen.request.session ||
-        std::memcmp(&command,&frozen.command,sizeof(command))!=0) return false;
+        std::memcmp(&command,&frozen.command,sizeof(command))!=0 ||
+        !G80AxisLayoutMatches(m_pContexts,command.sourceTranslation.axisIdentity,frozen.axisMask)) return false;
     for(unsigned i=0U;i<6U;++i) if(frozen.axisMask&(1U<<i)) {
         const auto& axis=(*m_pContexts)[i];const auto& b=frozen.axis[i];
         if(axis.resolution_PPR!=b.resolution || axis.finalLead!=b.lead || axis.maxVel_PPS!=b.maxVelocity ||
@@ -202,12 +207,12 @@ void MotionCore::ObserveG80RuntimeInput() noexcept
     if(pendingRead) {m_g80InputSession=request.session;m_g80InputIdentity=frozen.command.execution;}
     // Q1 changes only this parent's GAP voltage. The clock, EtherCAT receipt,
     // axis identity, operation-enabled bits and actual pose remain physical.
-    bool source=pendingRead && request.session!=0ULL && request.inputSource<=1U &&
+    bool source=pendingRead && participantMask!=0U && request.session!=0ULL && request.inputSource<=1U &&
         m_g80Input.pdoValid && m_edmZClockValid && m_edmZClockFrequency!=0ULL &&
-        m_g80Input.nowUs!=0ULL && m_pContexts!=nullptr && m_pContexts->size()>=6U;
+        m_g80Input.nowUs!=0ULL && G80AxisLayoutMatches(m_pContexts,frozen.command.sourceTranslation.axisIdentity,participantMask);
     for(unsigned i=0U;source && i<6U;++i) {
+        if(!frozen.command.sourceTranslation.axisIdentity.exists[i]) continue;
         const auto& axis=(*m_pContexts)[i];
-        if(!axis.isExist) continue;
         MotionServoInputSnapshot input{};
         source=!axis.isFirstCycle && ReadMotionServoInputCompatibilitySnapshotBySlot(static_cast<int>(i),input) &&
             ((participantMask&(1U<<i))==0U || ((input.StatusWord&0x006FU)==0x0027U && input.ModesOfOperationDisplay==9));
@@ -275,30 +280,37 @@ bool MotionCore::LoadG80Command(const MotionCommand& front) noexcept
     if(m_g80AdmissionSession!=m_g80Frozen.request.session) {
         m_g80AdmissionSession=m_g80Frozen.request.session;m_g80AdmissionTick=m_ncSettleRuntimeCycleTick;
     }
-    const auto reject=[&](std::uint32_t alarm) noexcept {
+    const auto reject=[&](std::uint32_t alarm,int axisIndex=-1) noexcept {
         MotionCommand popped{};
         if(HasPendingExecutionEpochChange() || !m_Group.cmdQueue.ConsumerTryPop(popped)) return false;
         m_g80Current=MotionG80Feedback{};m_g80Current.session=m_g80Frozen.request.session;
         m_g80Current.identity=popped.execution;m_g80Current.owner=popped.ownerLease;
-        m_g80Current.accepted=true;m_g80Current.terminal=true;m_g80Current.runtimeFault=alarm;
+        m_g80Current.accepted=true;m_g80Current.terminal=true;m_g80Current.runtimeFault=alarm;m_g80Current.alarmCode=static_cast<int>(alarm);m_g80Current.alarmAxis=axisIndex;
         m_g80Cycle.Reset();
         RejectMotionCommand(popped,MotionRejectReason::NOT_READY,alarm);
+        AlarmManager::GetInstance().Trigger(alarm,m_g80Frozen.request.sourceLine,axisIndex);
+        m_g80Current.alarmReported=true;
         PublishG80Runtime();
-        AlarmManager::GetInstance().Trigger(alarm,popped.sourceLinePC);
         RequestEmergencyStopAllAxes();
         return false;
     };
     if(GetCommandAuthorizationFailure(front)!=MotionRejectReason::NONE)
-        return reject(AlarmManager::G80_FRAME_CHANGED);
-    if(!m_g80Input.sourceValid || !m_g80Input.pdoValid) return reject(AlarmManager::G80_SIGNAL_INVALID);
+        return reject(AlarmManager::G80_COMMAND_AUTHORITY);
+    if(!m_g80Input.pdoValid) return reject(m_ncSettleRuntimeCycleValid ? AlarmManager::G80_PDO_NONCONTIGUOUS : AlarmManager::G80_PDO_LOST);
+    if(!m_g80Input.sourceValid) return reject(AlarmManager::G80_SOURCE_LOST);
     const double waited=static_cast<double>(m_ncSettleRuntimeCycleTick-m_g80AdmissionTick)*G80::SampleSeconds;
     for(int slot=0;slot<front.axisCount;++slot) {
         const unsigned i=static_cast<unsigned>(front.axisIndices[slot]);
         const auto& axis=(*m_pContexts)[i];
-        if(axis.logicalCmdPos.Load()!=front.mem_startPos[slot] || axis.homeRuntime.active || axis.isFault || axis.isLagAlarm)
-            return reject(AlarmManager::G80_FRAME_CHANGED);
+        if(axis.logicalCmdPos.Load()!=front.mem_startPos[slot]) return reject(AlarmManager::G80_START_MOVED,static_cast<int>(i));
+        if(axis.homeRuntime.active) return reject(AlarmManager::G80_AXIS_HOMING,static_cast<int>(i));
+        if(axis.isFault) return reject(AlarmManager::G80_DRIVE_FAULT,static_cast<int>(i));
+        if(axis.isLagAlarm) return reject(AlarmManager::G80_AXIS_LAG,static_cast<int>(i));
+        if(i==0U&&m_CompEngine.IsXStagedProfileAdmitted()) return reject(AlarmManager::G80_NONZERO_X,static_cast<int>(i));
+        if(!m_CompEngine.HasGroupAxisReference(axis)) return reject(AlarmManager::G80_AXIS_REFERENCE,static_cast<int>(i));
+        if(!IsPbcControlScope(axis)) return reject(AlarmManager::G80_CONTROL_SCOPE,static_cast<int>(i));
         if(!IsG80IncomingReady(axis) || !axis.IsMechanicalCompensationReadyForCompletion())
-            return waited>=m_g80Frozen.request.config.settleTimeoutSeconds?reject(AlarmManager::G80_SETTLE_TIMEOUT):false;
+            return waited>=m_g80Frozen.request.config.settleTimeoutSeconds?reject(AlarmManager::G80_SETTLE_TIMEOUT,static_cast<int>(i)):false;
     }
     MotionCommand command{};
     if(HasPendingExecutionEpochChange() || !m_Group.cmdQueue.ConsumerTryPop(command)) return false;
@@ -314,9 +326,11 @@ bool MotionCore::LoadG80Command(const MotionCommand& front) noexcept
     m_g80Cycle.Reset();
     if(!m_g80Cycle.Begin(m_g80Frozen.request,m_g80Input)) {
         m_g80Current.runtimeFault=3U;m_g80Current.terminal=true;
-        FaultTrackedMotionCommand(G80Alarm(m_g80Cycle.Current().fault),MotionRejectReason::NOT_READY);
+        m_g80Current.alarmCode=G80AlarmDetail::Cycle(m_g80Cycle.Current());
+        FaultTrackedMotionCommand(m_g80Current.alarmCode,MotionRejectReason::NOT_READY);
+        AlarmManager::GetInstance().Trigger(m_g80Current.alarmCode,m_g80Frozen.request.sourceLine);
+        m_g80Current.alarmReported=true;
         PublishG80Runtime();
-        AlarmManager::GetInstance().Trigger(G80Alarm(m_g80Cycle.Current().fault),command.sourceLinePC);
         RequestEmergencyStopAllAxes();
         return false;
     }
@@ -550,7 +564,7 @@ bool MotionCore::RetireG80ForResetSafetyBatch(MotionExecutionEpoch resetEpoch,
     return true;
 }
 
-void MotionCore::FailG80Runtime(std::uint32_t fault,bool emergency) noexcept
+void MotionCore::FailG80Runtime(std::uint32_t fault,bool emergency,int detailAlarm,int axisIndex) noexcept
 {
     if(!m_g80Running) return;
     // A matched Reset with output held may span several NC authority scans.
@@ -565,10 +579,22 @@ void MotionCore::FailG80Runtime(std::uint32_t fault,bool emergency) noexcept
     (void)m_g80Cycle.Step(m_g80Input);
     if(cancelled) AbortTrackedMotionCommand();
     else {
-        const auto alarm=fault==4U?static_cast<std::uint32_t>(AlarmManager::G80_SETTLE_TIMEOUT):(fault==1U?static_cast<std::uint32_t>(AlarmManager::G80_SIGNAL_INVALID):
-            (fault==2U?static_cast<std::uint32_t>(AlarmManager::G80_FRAME_CHANGED):G80Alarm(m_g80Cycle.Current().fault)));
+        const int inputAlarm = !m_g80Input.pdoValid ? (m_ncSettleRuntimeCycleValid ? AlarmManager::G80_PDO_NONCONTIGUOUS : AlarmManager::G80_PDO_LOST) :
+            m_g80Input.tick != m_ncSettleRuntimeCycleTick ? AlarmManager::G80_INPUT_TICK : AlarmManager::G80_SOURCE_LOST;
+        int alarm=detailAlarm;
+        if(!alarm) {
+            switch(fault) {
+            case 1U: alarm=inputAlarm; break;
+            case 2U: alarm=AlarmManager::G80_FRAME_CHANGED; break;
+            case 4U: alarm=AlarmManager::G80_SETTLE_TIMEOUT; break;
+            default: alarm=G80AlarmDetail::Cycle(m_g80Cycle.Current()); break;
+            }
+        }
+        m_g80Current.alarmAxis=axisIndex;
+        m_g80Current.alarmCode=alarm;
         FaultTrackedMotionCommand(alarm,MotionRejectReason::NOT_READY);
-        AlarmManager::GetInstance().Trigger(alarm,m_g80Frozen.command.sourceLinePC);
+        AlarmManager::GetInstance().Trigger(alarm,m_g80Frozen.request.sourceLine,axisIndex);
+        m_g80Current.alarmReported=true;
     }
     RestoreG80PidLimits();
     m_g80ZeroDemand=true;m_g80Running=false;
@@ -585,6 +611,8 @@ bool MotionCore::StepG80Runtime() noexcept
         m_g80Input.tick!=m_ncSettleRuntimeCycleTick) {FailG80Runtime(1U,true);return true;}
     if(IsG80ResetOutputHeld()) return true; // No command advance behind Reset's PDO hold.
     if(GetCommandAuthorizationFailure(m_Group.currentCmd)!=MotionRejectReason::NONE ||
+        m_Group.axisCount!=m_g80Frozen.command.axisCount ||
+        !std::equal(m_Group.axisIndices,m_Group.axisIndices+m_Group.axisCount,m_g80Frozen.command.axisIndices) ||
         m_Group.enableTransform || m_Group.enableHistory || m_Group.jumpManager.state!=JumpState::IDLE ||
         m_pathHold.sourceSeen || !std::isfinite(m_Group.feedrateOverride) ||
         m_Group.feedrateOverride<0.0 || m_Group.feedrateOverride>1.0) {FailG80Runtime(2U,true);return true;}
@@ -595,9 +623,10 @@ bool MotionCore::StepG80Runtime() noexcept
         const unsigned i=static_cast<unsigned>(m_Group.axisIndices[slot]);auto& axis=(*m_pContexts)[i];
         const double position=output.commandMCS[i]*m_g80Frozen.pulsePerNative[i];
         const double velocity=output.velocityNative[i]*m_g80Frozen.pulsePerNative[i];
-        if(!std::isfinite(position) || !std::isfinite(velocity) ||
-            !m_pCoordMgr->IsTargetWithinSoftwareTravelLimit(axis,output.commandMCS[i])) {
-            FailG80Runtime(3U,true);return true;
+        if(!std::isfinite(position)) {FailG80Runtime(3U,true,AlarmManager::G80_OUTPUT_POSITION,i);return true;}
+        if(!std::isfinite(velocity)) {FailG80Runtime(3U,true,AlarmManager::G80_OUTPUT_VELOCITY,i);return true;}
+        if(!m_pCoordMgr->IsTargetWithinSoftwareTravelLimit(axis,output.commandMCS[i])) {
+            FailG80Runtime(3U,true,AlarmManager::G80_TRAVEL_LIMIT,i);return true;
         }
         axis.logicalCmdPos=axis.currentCmdPos=position;axis.logicalCmdVel=axis.currentCmdVel=velocity;
         axis.planningPos=position;axis.finalTargetPos=position;
@@ -624,11 +653,11 @@ bool MotionCore::StepG80Runtime() noexcept
             if(reservation.IsAcquired() && !AlarmManager::GetInstance().HasAlarm() &&
                 GetCommandAuthorizationFailure(m_Group.currentCmd)==MotionRejectReason::NONE) {
                 if(!RetireG80Axes())
-                    {reservation.Release();FailG80Runtime(3U,true);return true;}
+                    {reservation.Release();FailG80Runtime(3U,true,AlarmManager::G80_AXIS_RETIRE);return true;}
                 const auto feedbackBefore=m_lastPublishedMotionFeedbackSequence.load(std::memory_order_acquire);
                 CompleteTrackedMotionCommand(m_Group.currentCmd);
                 if(m_lastPublishedMotionFeedbackSequence.load(std::memory_order_acquire)==feedbackBefore) {
-                    reservation.Release();FailG80Runtime(3U,true);return true;
+                    reservation.Release();FailG80Runtime(3U,true,AlarmManager::G80_COMPLETION_FEEDBACK);return true;
                 }
                 RestoreG80PidLimits();
                 m_Group.isActive=false;m_g80Running=false;
@@ -709,7 +738,8 @@ bool MotionCore::CommitG80CompletedEndpoint(std::uint64_t session,const MotionEx
     G80Frozen frozen{};
     if(!m_g80Requests.Read(frozen).Ready() || frozen.request.session!=session ||
         !G80SameIdentity(frozen.command.execution,identity) || !frozen.command.ownerLease.Matches(owner) ||
-        !MatchesNCTranslation(frozen.command.sourceTranslation) || report.runtimeFault!=0U ||
+        !MatchesNCTranslation(frozen.command.sourceTranslation) ||
+        !G80AxisLayoutMatches(m_pContexts,frozen.command.sourceTranslation.axisIdentity,frozen.axisMask) || report.runtimeFault!=0U ||
         report.cycle.phase!=G80::Phase::Complete || report.cycle.fault!=G80::Fault::None) return false;
     for(unsigned i=0U;i<6U;++i) if(frozen.axisMask&(1U<<i)) {
         const double pulse=report.endpointMCS[i]*frozen.pulsePerNative[i];

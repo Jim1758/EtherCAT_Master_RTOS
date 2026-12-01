@@ -10,6 +10,7 @@
 #include <atomic>
 #include "CoreTimerShutdown.h"
 #include "EDMAnalogInput.h"
+struct EtherCatPdoExchangeTrace;
 #include "EDMGapPhysicalRTShadow.h"
 #include "EDMGapPhysicalRecipeRTShadow.h"
 #pragma pack(push, 1)
@@ -404,7 +405,9 @@ public:
         int* dcWkc,
         int timeout,
         EtherCatDcCycleTiming* dcCycleTiming = nullptr,
-        bool* cleanReceiveDeadline = nullptr);
+        bool* cleanReceiveDeadline = nullptr,
+        EtherCatPdoExchangeTrace* exchangeTrace = nullptr,
+        bool* transientPdoMiss = nullptr);
     int ecx_FPWR(uint16_t slaveAddr, uint16_t regAddr, void* data, int len, int timeout);//指定位址物理寫入
     int ecx_FPRD(uint16_t slaveAddr, uint16_t regAddr, void* data, int len, int timeout);//指定位址物理讀取
     int ecx_SDOwrite(int slave_pos, uint16_t index, uint8_t subindex, int CA, int size, void* data, int timeout);//服務資料物件寫入 (SDO Write / 寫入物件字典)

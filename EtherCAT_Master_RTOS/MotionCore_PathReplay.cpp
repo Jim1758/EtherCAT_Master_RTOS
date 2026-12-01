@@ -1,5 +1,7 @@
+#include "G76BatchReceiptAlarm.h"
 #include "MotionCore.h"
 #include "MotionRetainedInterval.h"
+#include "OrdinaryFeedCompensatedTravel.h"
 #include "NCTranslationArcPrecision.h"
 #include "NCG76DiagnosticPrint.h"
 #include <algorithm>
@@ -282,6 +284,24 @@ bool MotionCore::TryPathCoreRetainedIntervalMoveTransactionalTail(
     if (!PrepareRetainedTraversal(m_pContexts, geometry, startU, endU, feedMMMin,
         travelGuard, commandedMCSTail, workspace))
         return false;
+    if (m_CompEngine.IsXStagedProfileAdmitted()) {
+        double beginX = 0.0, endX = 0.0;
+        if (!EvaluateNCPathCoreRetainedAxisCanonical(geometry, 0, startU, beginX) ||
+            !EvaluateNCPathCoreRetainedAxisCanonical(geometry, 0, endU, endX)) {
+            result.code = MotionPathCoreRetainedCode::GEOMETRY_REJECTED;
+            return false;
+        }
+        double minimumX = (std::min)(beginX, endX), maximumX = (std::max)(beginX, endX);
+        if ((geometry.kind == NCPathCoreRetainedKind::ARC &&
+                !OrdinaryFeedCompensatedTravel::IncludeArcExtrema(geometry.centerMCS[0], geometry.radiusMM,
+                    geometry.startAngle + startU * geometry.sweepRadians, (endU - startU) * geometry.sweepRadians,
+                    0U, minimumX, maximumX)) ||
+            !IsOrdinaryCalibratedXTravelAllowed(minimumX, maximumX, m_pendingTranslation.storedStrokeMode)) {
+            result.travelLimitRejected = true;
+            result.code = MotionPathCoreRetainedCode::GEOMETRY_REJECTED;
+            return false;
+        }
+    }
     MotionCommand& cmd = commandWorkspace;
     ClearRetainedCommand(cmd);
     const bool arc = geometry.kind == NCPathCoreRetainedKind::ARC;
@@ -395,7 +415,8 @@ bool MotionCore::TryPathCoreRetainedIntervalMoveTransactionalTail(
         m_g00ProducerQueueTailEpoch = MOTION_EXECUTION_EPOCH_INVALID;
         m_g00ProducerQueueTailOwnerLease = MotionOwnerLease{};
         m_g00ProducerQueueTailValidMask = 0U;
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch());
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(),
+            code == MotionPathCoreRetainedCode::CAPTURE_MISMATCH ? AlarmManager::GROUP_POST_ACCEPT_CAPTURE : AlarmManager::GROUP_POST_ACCEPT_STALE);
         RequestEmergencyStopAllAxes();
         return false;
     };
@@ -481,7 +502,8 @@ bool MotionCore::TryG76MixedMoveTransactionalTail(const NCG76Mixed::Plan& plan,
         result.rejectionGate=gate; result.rejectionAxis=axis; result.rejectionSegment=segment; result.rejectionReason=reason;
         if (formal) {
             MotionCommand c{}; c.mode=InterpolationMode::LINEAR; c.sourceLinePC=m_pendingSourcePC; c.commandPathMode=MotionCommandPathMode::EXACT_STOP;
-            if (invalid) RejectInvalidProducerMotionCommand(c,GetCurrentExecutionEpoch(),source,GetMotionOwnerLease(),&receipt.identity,&receipt.ownerLease);
+            if (invalid) RejectInvalidProducerMotionCommand(c,GetCurrentExecutionEpoch(),source,GetMotionOwnerLease(),&receipt.identity,&receipt.ownerLease,
+                G76GeometryGateAlarm(gate, AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY), axis);
             else RejectNonGeometryProducerMotionCommand(c,GetCurrentExecutionEpoch(),source,GetMotionOwnerLease(),reason,&receipt.identity,&receipt.ownerLease);
         }
         receipt.committedFingerprint=MixedNativeTailFingerprint(m_g00ProducerQueueTailPulse,commandedMCSTail,G00_overrideRatio);
@@ -682,7 +704,8 @@ bool MotionCore::TryG76MixedMoveTransactionalTail(const NCG76Mixed::Plan& plan,
         receipt.preservedOnReject=receipt.endpointExact=receipt.accountingValid=false;
         receipt.committedFingerprint=committed?stagedFingerprint:receipt.beforeFingerprint;
         PublishQueueTailTransactionReceipt(receipt,false);
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch()); RequestEmergencyStopAllAxes(); return false;
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(),
+            gate == MotionG76AdmissionGate::CAPTURE_BIND ? AlarmManager::GROUP_POST_ACCEPT_CAPTURE : AlarmManager::GROUP_POST_COMMIT_STALE); RequestEmergencyStopAllAxes(); return false;
     };
     bool capture=stable() && m_programBlockMotionCaptureActive && !m_programBlockMotionCapture.overflow && m_programBlockMotionCapture.count==plan.count;
     for (unsigned k=0U;capture && k<plan.count;++k) {
@@ -818,7 +841,8 @@ bool MotionCore::TryG76GapMoveTransactionalTail(const EDM173::Plan& plan,
         result.rejectionGate=gate; result.rejectionAxis=axis; result.rejectionSegment=segment; result.rejectionReason=reason;
         if (formal) {
             MotionCommand c{}; c.mode=InterpolationMode::LINEAR; c.sourceLinePC=m_pendingSourcePC; c.commandPathMode=MotionCommandPathMode::EXACT_STOP;
-            if (invalid) RejectInvalidProducerMotionCommand(c,GetCurrentExecutionEpoch(),source,GetMotionOwnerLease(),&receipt.identity,&receipt.ownerLease);
+            if (invalid) RejectInvalidProducerMotionCommand(c,GetCurrentExecutionEpoch(),source,GetMotionOwnerLease(),&receipt.identity,&receipt.ownerLease,
+                G76GeometryGateAlarm(gate, AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY), axis);
             else RejectNonGeometryProducerMotionCommand(c,GetCurrentExecutionEpoch(),source,GetMotionOwnerLease(),reason,&receipt.identity,&receipt.ownerLease);
         }
         receipt.committedFingerprint=MixedNativeTailFingerprint(m_g00ProducerQueueTailPulse,commandedMCSTail,G00_overrideRatio);
@@ -1078,7 +1102,8 @@ bool MotionCore::TryG76GapMoveTransactionalTail(const EDM173::Plan& plan,
         receipt.preservedOnReject=receipt.endpointExact=receipt.accountingValid=false;
         receipt.committedFingerprint=committed?stagedFingerprint:receipt.beforeFingerprint;
         PublishQueueTailTransactionReceipt(receipt,false);
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch()); RequestEmergencyStopAllAxes(); return false;
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(),
+            gate == MotionG76AdmissionGate::CAPTURE_BIND ? AlarmManager::GROUP_POST_ACCEPT_CAPTURE : AlarmManager::GROUP_POST_COMMIT_STALE); RequestEmergencyStopAllAxes(); return false;
     };
     bool capture=stable() && m_programBlockMotionCaptureActive && !m_programBlockMotionCapture.overflow && m_programBlockMotionCapture.count==native.count;
     for (unsigned k=0U;capture && k<native.count;++k) {

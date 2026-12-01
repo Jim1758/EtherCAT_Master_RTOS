@@ -163,6 +163,11 @@ bool MotionCore::IsEccentricCCommandLiveValid(const MotionCommand& command,
         (m_Group.feedrateOverride != 0.0 && m_Group.feedrateOverride != 1.0)) return false;
     const auto& source = runtime.AuthoredPath();
     const auto& extended = runtime.ExtendedPath();
+    if (m_CompEngine.IsXStagedProfileAdmitted() &&
+        (!m_CompEngine.HasGroupAxisReference((*m_pContexts)[0]) || !IsPbcControlScope((*m_pContexts)[0]) ||
+         !IsOrdinaryCalibratedXTravelAllowed(extended.minMCS[0], extended.maxMCS[0], command.sourceTranslation.storedStrokeMode) ||
+         !IsOrdinaryCalibratedXTravelAllowed(runtime.MinimumPulse()[0] / runtime.PulsePerNative()[0],
+             runtime.MaximumPulse()[0] / runtime.PulsePerNative()[0], command.sourceTranslation.storedStrokeMode))) return false;
     for (unsigned index = 0U; index < 8U; ++index)
     {
         const bool present = index < m_pContexts->size() && (*m_pContexts)[index].isExist;
@@ -357,10 +362,10 @@ BASE79F_CONSUMER_NOINLINE bool MotionCore::LoadEccentricCCommand(
     }
     if (!committed && popped)
     {
-        if (integrityFailure) TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        if (integrityFailure) TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_QUEUE_ID);
         RejectMotionCommand(state.dequeued, integrityFailure ? MotionRejectReason::INVALID_GEOMETRY :
             MotionRejectReason::NOT_READY, integrityFailure ?
-            static_cast<std::uint32_t>(AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY) : 0U);
+            static_cast<std::uint32_t>(AlarmManager::GROUP_QUEUE_ID) : 0U);
     }
     else if (!committed && integrityFailure)
         (void)RejectFrontCommandForPathModeAuthority(front,
@@ -373,14 +378,14 @@ BASE79F_CONSUMER_NOINLINE bool MotionCore::StepEccentricCProfile(
 {
     point.Clear();
     if (!m_eccentricCConsumer || !m_eccentricCConsumer->transaction.IsValid())
-    { TriggerGroupMappingIntegrityEmergencyStop(-1, true); return false; }
+    { TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_ECCENTRIC_TX); return false; }
     auto& state = *m_eccentricCConsumer;
     auto& transaction = state.transaction;
     const auto& executor = transaction.Committed();
     if (!MotionEccentricCConsumerDetail::SamePacket(m_Group.currentCmd, transaction.Command()) ||
         !IsEccentricCCommandLiveValid(m_Group.currentCmd, executor.Runtime(), false) ||
         !MotionEccentricCConsumerDetail::PreviousImage(m_Group, m_pContexts, executor))
-    { TriggerGroupMappingIntegrityEmergencyStop(-1, true); return false; }
+    { TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_ECCENTRIC_FRAME); return false; }
     const MotionEccentricCContext context = GetEccentricCContext();
     if (m_safetyControlledStopInProgress)
     {
@@ -420,7 +425,7 @@ BASE79F_CONSUMER_NOINLINE bool MotionCore::StepEccentricCProfile(
         executor.State() == NCEccentricCProfileState::STOPPED_BEFORE_END)
         prepared = transaction.PrepareResume(context, state.ticket);
     else prepared = transaction.PrepareAdvance(context, state.ticket);
-    if (!prepared) { TriggerGroupMappingIntegrityEmergencyStop(-1, true); return false; }
+    if (!prepared) { TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_ECCENTRIC_PREPARE); return false; }
     EccentricCCommitReservation reservation{};
     if (!TryAcquireEccentricCCommitReservation(context, reservation))
     {
@@ -475,7 +480,7 @@ BASE79F_CONSUMER_NOINLINE bool MotionCore::StepEccentricCProfile(
         });
     const bool released = ReleaseEccentricCCommitReservation(reservation);
     if (!released) { EmergencyStopAllAxesImpl(false); point.Clear(); return false; }
-    if (integrityFailure) { TriggerGroupMappingIntegrityEmergencyStop(-1, true); return false; }
+    if (integrityFailure) { TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_ECCENTRIC_COMMIT); return false; }
     return committed;
 }
 

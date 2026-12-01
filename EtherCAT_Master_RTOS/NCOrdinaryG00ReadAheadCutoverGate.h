@@ -177,7 +177,8 @@ public:
         const NCOrdinaryG00InflightRegistrySnapshot& registry,
         const NCOrdinaryG00InflightRegistryCounters& registryCounters,
         std::uint64_t queueDepth,
-        NCBlock& selectedBlock) noexcept
+        NCBlock& selectedBlock,
+        const NCProgramCache* program = nullptr) noexcept
     {
         selectedBlock = NCBlock{};
         ++m_counters.evaluations;
@@ -263,9 +264,10 @@ public:
         m_snapshot.warmupSession = m_warmupSession;
         m_snapshot.legacyWarmupProven = true;
         m_snapshot.chainSourcePC = m_chainSourcePC;
-        const bool contiguousChain =
-            m_chainSourcePC >= 0 &&
-            context.sourcePC == m_chainSourcePC + 1;
+        const int nextPC = m_chainSourcePC >= 0 ? m_chainSourcePC + 1 : -1;
+        const bool contiguousChain = nextPC >= 0 &&
+            context.sourcePC == ((program && program->GetGeneration() == context.runtimeSource.cacheGeneration) ?
+                program->FirstNonMarkerPC(nextPC) : nextPC);
         m_snapshot.contiguousChain = contiguousChain;
         if (!contiguousChain)
         {

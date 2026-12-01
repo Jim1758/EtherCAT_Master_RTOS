@@ -180,7 +180,7 @@ unsigned CoordinateManager::GetInvalidSoftwareTravelLimitMask(
 {
     if (!axis.isExist || !axis.isHomed) return 0U;
     const bool strokeEnabled = storedStrokeMode == 0 ?
-        m_programmableTravelLimitEnabled : storedStrokeMode == 22;
+        m_programmableTravelLimitEnabled.load() : storedStrokeMode == 22;
     return GetInvalidConfiguredSoftwareTravelLimitMask(axis, strokeEnabled);
 }
 

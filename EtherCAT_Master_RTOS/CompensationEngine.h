@@ -42,6 +42,16 @@ public:
     bool HasEnabledPitch() const noexcept;
     bool IsSealed() const noexcept { return m_sealed.load(std::memory_order_acquire); }
     unsigned EnabledAxisCount() const noexcept;
+    // NC admission reads only the sealed configuration and the HOME receipt.
+    bool AllowsGroupAxis(int index, const AxisContext& axis) const noexcept;
+    // RT load additionally requires the actual committed coordinate frame.
+    bool HasGroupAxisReference(const AxisContext& axis) const noexcept;
+    // Read-only control frame for an all-zero PDO transport pause. Preserves
+    // a pending ramp's target and the last software-accepted offset.
+    bool ReadFrozenGroupX(const AxisContext& axis, const AxisCommand& command,
+        pbc::ControlFrame& control) const noexcept;
+    // Reserve both independently slewed offsets inside the raw X stroke.
+    bool RestrictGroupTravel(int index, double& low, double& high) const noexcept;
     unsigned CoordinateContractChecks() const noexcept { return m_coordinateContractChecks; }
     unsigned LifecycleContractChecks() const noexcept { return m_lifecycleContractChecks; }
 
@@ -192,10 +202,13 @@ private:
     unsigned m_lifecycleContractChecks = 0U; // PBC-3B boot-only local model tests
     unsigned m_xReferenceChecks = 0U; // boot-only, local nonzero HOME tests
     std::uint64_t m_xReferenceSequence = 0ULL; // RT writer, never reset/replayed
+    std::array<const AxisContext*, pbc::AxisCount> m_configuredAxes{};
+    bool MatchesConfiguredAxis(int index, const AxisContext& axis) const noexcept;
     const AxisContext* m_configuredXAxis = nullptr;
     double m_xConfiguredResolution = 0.0, m_xConfiguredLead = 0.0;
     bool m_xConfiguredReverse = false, m_xConfiguredAxisReverse = false;
     bool m_xConfiguredPitch = false, m_xConfiguredBacklash = false;
+    double m_xOffsetLow = 0.0, m_xOffsetHigh = 0.0;
     bool m_xZeroOnlyAdmitted = false; // boot writer; immutable after seal
     bool m_xPitchOnlyAdmitted = false; // separate bounded symmetric-pitch profile
     bool m_xBacklashOnlyAdmitted = false; // separate symmetric-backlash-only profile

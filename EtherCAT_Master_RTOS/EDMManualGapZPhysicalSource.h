@@ -7,6 +7,8 @@
 namespace EDM382Source {
 constexpr std::uint64_t MaximumAgeUs=1500ULL;
 enum class TransportGapResult { Waiting, Ready, Fault };
+enum class ObservationGate { Adapter, Idle, TransportPause, Backwards };
+struct ObservationFailure { ObservationGate gate; EDM63::Reason reason; };
 class Source {
 public:
  bool Begin(const EDMGapInput::Profile& profile,const EDMAnalogInput::Snapshot& baseline,
@@ -26,15 +28,25 @@ public:
   baselineCaptured_=baseline.capturedAtUs;active_=true;return true;
  }
  bool Observe(const EDMAnalogInput::Snapshot& sample,bool read,std::uint64_t nowUs,
-     bool clockValid,std::uint64_t frequency) noexcept {
-  if(!active_)return false;
-  if(transportGap_)return Fail();
+     bool clockValid,std::uint64_t frequency,ObservationFailure* failure=nullptr) noexcept {
+  const auto fail=[&](ObservationGate gate,EDM63::Reason reason) noexcept {
+   if(failure)*failure={gate,reason};
+   return Fail();
+  };
+  if(!active_){
+   if(failure)*failure={ObservationGate::Idle,EDM63::Reason::AwaitBegin};
+   return false;
+  }
+  if(transportGap_)return fail(ObservationGate::TransportPause,EDM63::Reason::Scope);
   const auto old=ready_?frame_.capturedAtUs:baselineCaptured_;
-  if(!clockValid||nowUs<old||nowUs-old>MaximumAgeUs)return Fail();
+  if(!clockValid)return fail(ObservationGate::Adapter,EDM63::Reason::ObserverClock);
+  if(nowUs<old)return fail(ObservationGate::Backwards,EDM63::Reason::SourceClock);
+  if(nowUs-old>MaximumAgeUs)return fail(ObservationGate::Adapter,EDM63::Reason::Stale);
   const auto receipt=adapter_.Observe(sample,read,nowUs,clockValid,frequency);
   if(receipt.state==EDM63::State::AwaitFresh)return true;
   if(!receipt.Usable()||receipt.reason!=EDM63::Reason::None||!receipt.ageKnown||receipt.ageUs>MaximumAgeUs)
-   return Fail();
+   return fail(ObservationGate::Adapter,receipt.reason==EDM63::Reason::None&&receipt.ageKnown&&receipt.ageUs>MaximumAgeUs?
+       EDM63::Reason::Stale:receipt.reason);
   frame_.identity=config_.identity;frame_.sequence=sample.sequence;frame_.capturedAtUs=sample.capturedAtUs;
   frame_.voltageV=static_cast<double>(receipt.conversion.voltageMv)/1000.0;frame_.valid=true;
   ready_=true;return true;

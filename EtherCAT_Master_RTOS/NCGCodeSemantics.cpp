@@ -128,6 +128,11 @@ namespace NCGCodeSemantics
                 NCGCodeRole::PRIMARY_ACTION, 200, true, true, true);
             return true;
             // BR-END
+        case 182: // Nonmodal execution-record range start.
+        case 183: // Nonmodal execution-record range end.
+            descriptor = MakeDescriptor(code, NCGCodeModalGroup::NONE,
+                NCGCodeRole::PRIMARY_ACTION, 200, false, false, true);
+            return true;
         case 181: // EDM331: standalone persistent HOLD previous-parent count.
             descriptor=MakeDescriptor(code,NCGCodeModalGroup::HOLD_RETREAT,
                 NCGCodeRole::SETTING,140,true,false,true);

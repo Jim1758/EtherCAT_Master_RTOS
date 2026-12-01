@@ -43,6 +43,7 @@ struct Request
     // G00 contributes only this leading leg's requested speed. Once paired
     // into the G80 parent, its ramps use the frozen G80 times for the cycle.
     Point6 rapidVelocityNative{};     // native units / second, moving axes > 0
+    int sourceLine=0; // Authored NC line used only for fault reporting.
 };
 struct Input
 {
@@ -64,6 +65,7 @@ struct Feedback
     std::uint64_t session = 0, tick = 0;
     std::uint32_t slowCount = 0, targetCount = 0;
     bool contact = false, held = false, fastCaptured = false;
+    bool clockRegressed = false; // Diagnostic only. The original cycle fault retains its wire value.
     bool statisticsValid = false;
     // EDM278 diagnostic only: exact command velocities at the first normal
     // approach-to-seek boundary, before consuming any remaining tick time.

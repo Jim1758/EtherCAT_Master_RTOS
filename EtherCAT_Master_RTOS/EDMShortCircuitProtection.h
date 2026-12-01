@@ -18,12 +18,22 @@ struct Config
     std::uint64_t maxAgeUs = 5000ULL, maxGapUs = 5000ULL;
 };
 
+// A reason travels with the original invalid sample on the internal RT feedback
+// channel. It never grants a move or qualifies a short.
+enum class Cause : std::uint16_t
+{
+    Unspecified = 0,
+#define EDM_ALARM(symbol, id, parent, zh, en) symbol = id,
+#include "CollisionInputAlarm.def"
+#undef EDM_ALARM
+};
 struct Input
 {
     std::uint64_t sequence = 0ULL, nowUs = 0ULL, capturedAtUs = 0ULL;
     double voltageV = 0.0;
     bool valid = false;
     std::uint64_t sourceIdentity = 0ULL, sourceRevision = 0ULL;
+    Cause invalidCause = Cause::Unspecified;
 };
 
 struct Snapshot
@@ -33,6 +43,7 @@ struct Snapshot
     double voltageV = 0.0;
     // RT adapter owns this incident counter; pure detection leaves it zero.
     std::uint64_t manualStopSequence = 0ULL;
+    Cause invalidCause = Cause::Unspecified;
 };
 
 inline bool ValidateConfig(const Config& config) noexcept
@@ -91,11 +102,14 @@ public:
     {
         snapshot_.sequence = input.sequence;
         snapshot_.voltageV = std::isfinite(input.voltageV) ? input.voltageV : 0.0;
-        if (!configured_ || !input.valid || !std::isfinite(input.voltageV) || input.voltageV < 0.0 ||
-            input.sequence == 0ULL || input.capturedAtUs > input.nowUs ||
-            input.nowUs - input.capturedAtUs > config_.maxAgeUs)
-            return Invalidate();
-        if (haveSample_ && input.nowUs < lastNowUs_) return Invalidate();
+        if (!configured_) return Invalidate(!input.valid && input.invalidCause != Cause::Unspecified ?
+            input.invalidCause : Cause::COLLISION_CONFIG_INVALID);
+        if (!input.valid) return Invalidate(input.invalidCause);
+        if (!std::isfinite(input.voltageV) || input.voltageV < 0.0) return Invalidate(Cause::COLLISION_CONVERSION);
+        if (!input.sequence) return Invalidate(Cause::COLLISION_SEQUENCE);
+        if (input.capturedAtUs > input.nowUs) return Invalidate(Cause::COLLISION_SAMPLE_CLOCK);
+        if (input.nowUs - input.capturedAtUs > config_.maxAgeUs) return Invalidate(Cause::COLLISION_STALE);
+        if (haveSample_ && input.nowUs < lastNowUs_) return Invalidate(Cause::COLLISION_OBSERVER_CLOCK);
 
         if (haveSource_ && (sourceIdentity_ != input.sourceIdentity || sourceRevision_ != input.sourceRevision))
         {
@@ -108,13 +122,12 @@ public:
             lastCapturedAtUs_ = input.capturedAtUs;
             lastNowUs_ = input.nowUs;
             haveSample_ = true;
-            return Invalidate();
+            return Invalidate(Cause::COLLISION_SIGNAL_CHANGED);
         }
         if (haveSample_)
         {
-            if (input.sequence <= lastSequence_ || input.nowUs < lastNowUs_ ||
-                input.capturedAtUs <= lastCapturedAtUs_)
-                return Invalidate();
+            if (input.sequence <= lastSequence_) return Invalidate(Cause::COLLISION_SEQUENCE);
+            if (input.capturedAtUs <= lastCapturedAtUs_) return Invalidate(Cause::COLLISION_SAMPLE_CLOCK);
             if (input.capturedAtUs - lastCapturedAtUs_ > config_.maxGapUs)
             {
                 // An outage does not qualify dwell; retain a new monotonic
@@ -122,7 +135,7 @@ public:
                 lastSequence_ = input.sequence;
                 lastCapturedAtUs_ = input.capturedAtUs;
                 lastNowUs_ = input.nowUs;
-                return Invalidate();
+                return Invalidate(Cause::COLLISION_GAP_TIME);
             }
         }
         haveSource_ = true;
@@ -185,13 +198,16 @@ public:
         // as a valid clear. A new high sample or a qualified short proves level.
         snapshot_.valid = haveAcceptedLevel_ && !recoveryRequired_;
         snapshot_.blocked = !snapshot_.valid || snapshot_.shortActive;
+        snapshot_.invalidCause = snapshot_.valid ? Cause::Unspecified :
+            (pending_ == Pending::Entering ? Cause::COLLISION_ENTER_DWELL : Cause::COLLISION_HYSTERESIS);
         return snapshot_;
     }
 
 private:
     enum class Pending : std::uint8_t { None, Entering, Exiting };
-    Snapshot Invalidate() noexcept
+    Snapshot Invalidate(Cause reason = Cause::Unspecified) noexcept
     {
+        snapshot_.invalidCause = reason;
         snapshot_.valid = false;
         snapshot_.blocked = true;
         pending_ = Pending::None;

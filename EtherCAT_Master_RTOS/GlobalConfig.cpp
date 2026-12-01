@@ -1566,15 +1566,20 @@ bool GlobalConfig::InitSystemParameters(EtherCatMaster& master)
     {
         const std::string path = GlobalConfig::GetInstance().ParameterDir + "EDMManualGapZConfig.txt";
         EDM382::Config config{}; std::string error;
+        EDM382::FileFault fileFault=EDM382::FileFault::None;
         bool loaded = false;
-        try { loaded = EDM382::LoadFile(path.c_str(), config, error); }
-        catch (...) { config = EDM382::Config{}; error = "EXCEPTION"; }
-        if (!loaded) { config = EDM382::Config{}; config.configurationInvalid = error != "FILE_MISSING"; }
+        try { loaded = EDM382::LoadFile(path.c_str(), config, error, &fileFault); }
+        catch (...) { fileFault=EDM382::FileFault::Exception; error = "EXCEPTION"; }
+        if (!loaded) {
+            config = EDM382::Config{};
+            config.configurationInvalid = fileFault != EDM382::FileFault::FileMissing;
+            config.fileFault = fileFault;
+        }
         const bool installed = EDM382::InstallBeforeStart(config);
-        RtPrintf("[EDM382] event=CONFIG enabled=%u installed=%u blocked=%u manualExternalPower=%u requiredE=%u file=%.160s reason=%.80s feeds=NORMAL_PARAMETER_E_ROW generatorControl=EXTERNAL S92=INHIBITED S93=INHIBITED\n",
+        RtPrintf("[EDM382] event=CONFIG enabled=%u installed=%u blocked=%u manualExternalPower=%u requiredE=%u file=%.160s reason=%.80s configAlarm=%d feeds=NORMAL_PARAMETER_E_ROW generatorControl=EXTERNAL S92=INHIBITED S93=INHIBITED\n",
             loaded && installed && config.enabled ? 1U : 0U, installed ? 1U : 0U,
             EDM382::Current().configurationInvalid ? 1U : 0U, config.manualExternalPower ? 1U : 0U, config.requiredECode,
-            path.c_str(), loaded ? "OK" : error.c_str());
+            path.c_str(), loaded ? "OK" : error.c_str(), EDM382::FileAlarm(config,0));
     }
 
     // EDM15 optional boot profile: strict parsing, no fallback and no runtime I/O.
@@ -1644,19 +1649,22 @@ bool GlobalConfig::InitSystemParameters(EtherCatMaster& master)
         EDMProcessConfigIO::Diagnostic processDiagnostic{};
         bool processLoaded = false;
         try { processLoaded = EDMProcessConfigIO::LoadBundle(processDirectory, processProfile, processDiagnostic); }
-        catch (...) { processDiagnostic.reason = "exception while loading process profile"; }
+        catch (...) { processDiagnostic.alarmCode = AlarmManager::EDM_CFG_EXCEPTION; processDiagnostic.reason = "exception while loading process profile"; }
         RtPrintf("[EDM20_FIX1][BOOT] phase=PROCESS_BUNDLE_EXIT ok=%u file=%.200s line=%u key=%.64s reason=%.128s\n",
             processLoaded ? 1U : 0U, processDiagnostic.path.c_str(), static_cast<unsigned>(processDiagnostic.line),
             processDiagnostic.key.c_str(), processDiagnostic.reason.c_str());
         PrintCNCStartupStackCheckpoint("EDM20_PROCESS_LOAD_EXIT");
         RtPrintf("[EDM20_FIX1][BOOT] phase=INSTALL_ENTER axes=%u\n", static_cast<unsigned>(master.m_Axes.size()));
+        NCManager::ProcessInstallFailure installFailure{};
         const bool processInstalled = processLoaded && master.m_NC->InstallEDMProcessProfileBeforeStart(
-            processProfile, master.m_Axes.empty() ? nullptr : &master.m_Axes[0], master.m_Axes.size());
+            processProfile, master.m_Axes.empty() ? nullptr : &master.m_Axes[0], master.m_Axes.size(), &installFailure);
         RtPrintf("[EDM20_FIX1][BOOT] phase=INSTALL_EXIT ready=%u\n", processInstalled ? 1U : 0U);
         if (!processLoaded || !processInstalled)
         {
-            AlarmManager::GetInstance().Trigger(AlarmManager::EDM_PROCESS_CONFIG_INVALID);
-            DEBUG_PRINT("[EDM20] event=PROFILE result=REJECT alarm=4020 file=%.160s line=%u key=%.64s reason=%.112s mode=SHADOW_ONLY physicalPermit=0 discharge=0\n",
+            const int detail = processLoaded ? installFailure.code : processDiagnostic.alarmCode;
+            const int alarm = detail ? detail : static_cast<int>(AlarmManager::EDM_PROCESS_CONFIG_INVALID);
+            AlarmManager::GetInstance().Trigger(alarm, 0, installFailure.axis);
+            RtPrintf("[EDM20] event=PROFILE result=REJECT alarm=%d axis=%d file=%.160s line=%u key=%.64s reason=%.112s mode=SHADOW_ONLY physicalPermit=0 discharge=0\n", alarm, installFailure.axis,
                 processDiagnostic.path.empty() ? processPath.c_str() : processDiagnostic.path.c_str(), static_cast<unsigned>(processDiagnostic.line), processDiagnostic.key.c_str(),
                 processLoaded ? "INSTALL_OR_AXIS_GAINS" : processDiagnostic.reason.c_str());
         }

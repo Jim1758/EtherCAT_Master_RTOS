@@ -51,6 +51,7 @@ bool NCProgramCache::Build(
 
             // Pure Parse exactly once for this source line.
             line.parsedBlock = parser.ParseLine(line.rawLine);
+            line.rangeMarker = NCExecutionRangeMarker::Decode(line.parsedBlock);
 
             if (firstParseErrorPC < 0 &&
                 line.parsedBlock.error != NCParseError::NONE)
@@ -79,6 +80,13 @@ bool NCProgramCache::Build(
         return false;
     }
 
+    int nextPC = static_cast<int>(parsedLines.size());
+    for (int i = nextPC; i > 0; --i)
+    {
+        auto& row = parsedLines[static_cast<std::size_t>(i - 1)];
+        if (!row.rangeMarker.IsValid()) nextPC = i - 1;
+        row.firstNonMarkerPC = nextPC;
+    }
     m_lines.swap(parsedLines);
     m_jumpTable.swap(jumpTable);
     m_firstParseErrorPC = firstParseErrorPC;

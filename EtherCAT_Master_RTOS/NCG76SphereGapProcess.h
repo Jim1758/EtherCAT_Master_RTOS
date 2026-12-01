@@ -58,6 +58,7 @@ struct Config
     bool orbitFeedsEnabled=false;
     // Manual external generator: these limits grant axis motion only.
     bool physicalZManual=false;
+    std::uint16_t executionRecordE=0U; // Selected E on this accepted recipe page. Observational only.
     // Native envelope, frozen and revalidated by Motion at admission. Signed
     // EDM derives its finite envelope from MAX_Speed and the PDO interval,
     // independent of G00/Stop times; explicit mode caps are applied separately.
@@ -123,7 +124,7 @@ inline bool Valid(const Config& c) noexcept
 {
     if(c.recipeFlushHeightLimitScaled< -1LL||
        (c.recipeFlushHeightLimitScaled>=0LL&&
-        (!c.enabled||!c.physicalZManual||!c.orbitFeedsEnabled||c.parameterFeeds)))return false;
+        (!c.enabled||!c.physicalZManual||c.orbitFeedsEnabled==c.parameterFeeds)))return false;
     if(c.shortRetreatBoundaryTimeoutMs>600000U || c.maxMissedPdoCycles>EDM20::MaximumMissedPdoCycles)return false;
     if(!EDM386E5::Valid(c.e5WorkTimer)||(!c.enabled&&c.e5WorkTimer.mode!=0U))return false;
     if(c.e5WorkTimer.mode==1U){
@@ -162,7 +163,8 @@ inline bool Valid(const Config& c) noexcept
         if(!c.enabled||!c.signedMotionEnabled||
            (c.flushMotionEnabled&&!c.independentFeedsEnabled)||
            !ParameterFeedDetail::ProfileCeiling(c,ceiling)||
-           !std::isfinite(c.jumpHeightMm)||c.jumpHeightMm<0.0||c.jumpHeightMm>10.0)return false;
+           !std::isfinite(c.jumpHeightMm)||c.jumpHeightMm<0.0||
+           c.jumpHeightMm>static_cast<double>(MaximumResolvedFlushHeightScaled(c))/NCG76SphereDeepFlush::Scale)return false;
     }
     if(c.flushMotionEnabled&&(!c.enabled||!(c.jumpHeightMm>0.0)))return false;
     if(c.signedMotionEnabled&&!c.enabled)return false;
@@ -566,6 +568,7 @@ public:
         e5StartUs_=e5DueUs_=elapsedClockUs_=0ULL;holdRoundReset_=false;
         pendingLiveRecipeFlush_=false;pendingLiveRecipeConfig_=Config{};
         probeElapsedUs_=0ULL;probeLengthMm_=0.0;probeSeeded_=probeEntered_=false;
+        radialWork_={};
         feedback_.simulationMode=mode;finishLegCount_=4U;nominalLegCount_=25U;nominalWorkEndIndex_=24U;
         if(Disabled(config)&&!config.flushMotionEnabled&&!config.signedMotionEnabled){
             if(!Valid(config)||continuation||mode!=SimulationMode::Wave||polygonGeometry||physicalSource||config.physicalZManual)
@@ -594,6 +597,7 @@ public:
                polygonGeometry->kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour||
                (!NCG76SphereRuntimeGeometry::QuadrantRestricted(*polygonGeometry)&&
                 !NCG76SphereRuntimeGeometry::HasJoinedBottomContour(*polygonGeometry)&&
+                !NCG76OrbitContour::IsRadial(*polygonGeometry)&&
                 !NCG76OrbitContour::IsFixedRadiusContour(*polygonGeometry)&&
                 !NCG76OrbitContour::IsAngleTaperContour(*polygonGeometry)&&
                 NCG76OrbitContour::ModeP(*polygonGeometry)!=16U&&
@@ -612,7 +616,9 @@ public:
             const bool fourSide=NCG76OrbitContour::IsFourSideContour(*polygonGeometry);
             const bool restricted=NCG76SphereRuntimeGeometry::QuadrantRestricted(*polygonGeometry);
             const bool finish=NCG76OrbitContour::FinishEnabled(*polygonGeometry);
-            if(restricted?(finish?(count<1U||count>56U||
+            radialWork_.Bind(*polygonGeometry);
+            if(radialWork_.mode?(radialWork_.directions<1U||radialWork_.directions>12U||
+                    count!=(finish?2U*radialWork_.directions:0U)):restricted?(finish?(count<1U||count>56U||
                     count!=NCG76SphereRuntimeGeometry::QuadrantPieceCount(*polygonGeometry)):count!=0U):
                ((circle&&count!=0U)||(!circle&&finish&&
                 ((fourSide&&count!=4U)||(!fourSide&&
@@ -620,7 +626,7 @@ public:
                 (!finish&&count!=0U)))
             {Withdraw(Reason::Configuration);return false;}
             const unsigned authoredLegCount=NCG76OrbitContour::NominalLegCountFor(*polygonGeometry);
-            if(restricted?(authoredLegCount<2U||authoredLegCount>56U):
+            if(radialWork_.mode?authoredLegCount<2U:restricted?(authoredLegCount<2U||authoredLegCount>56U):
                authoredLegCount!=((NCG76OrbitContour::HasTaperLead(*polygonGeometry)||
                 NCG76OrbitContour::IsExpansionContour(*polygonGeometry)||
                 NCG76OrbitContour::IsFixedRadiusContour(*polygonGeometry))?26U:25U))
@@ -894,10 +900,11 @@ public:
             n.phase==NCG76SphereCycle::Phase::Settle&&n.nominalPhase==NCG76SphereCycle::Phase::InitialDepth&&
             n.nominalLengthMm>0.0&&n.nominalProgressMm==n.nominalLengthMm&&
             n.speedMmS==0.0&&n.signedSpeedMmS==0.0&&n.gapMotionEnabled;
+        // The adapter proves a stopped H endpoint with its scoped zero-send.
+        // The separate moving receipt can only describe a nonzero nominal axis.
+        const bool sentMovingWork=movingWork&&input.acceptedSendTick!=0ULL&&input.acceptedSendTick==input.tick-1ULL;
         const bool eligible=!input.stationaryNominal&&!seed&&!acknowledged&&!feedback_.suspended&&
-            (movingWork||additionalEndpoint)&&
-            input.acceptedSendTick!=0ULL&&input.acceptedSendTick==input.tick-1ULL&&
-            signedGapSpeed>0.0;
+            (sentMovingWork||additionalEndpoint)&&signedGapSpeed>0.0;
         feedback_.eligible=eligible&&!feedback_.pending;
         // Mode 0 retains successful-forward accounting. Mode 1 uses voltage
         // only for first-discharge confirmation, then continuous elapsed time.
@@ -1215,6 +1222,7 @@ private:
     bool IsWorkPhase(NCG76SphereCycle::Phase phase,unsigned layer) const noexcept
     {
         using P=NCG76SphereCycle::Phase;
+        if(radialWork_.mode)return phase==P::ReturnGapMachining||radialWork_.Cutting(phase,layer);
         // Only actual GAP-controlled work phases may start a round. Ordinary
         // geometric return, HOLD and initial retreat cannot start E5.
         return phase==P::InitialDepth||phase==P::CircleEntry||phase==P::Orbit||phase==P::ReturnGapMachining||
@@ -1348,6 +1356,7 @@ private:
         feedback_.candidateMCS=Point8{};feedback_.nominalPhase=NCG76SphereCycle::Phase::Idle;
         feedback_.layerIndex=0U;feedback_.nominalProgressMm=feedback_.nominalLengthMm=0.0;
     }
+    NCG76SphereCycle::RadialWorkLayout radialWork_{};
     unsigned finishLegCount_=4U,nominalLegCount_=25U,nominalWorkEndIndex_=24U;
     Config config_{};Config pendingLiveRecipeConfig_{};bool pendingLiveRecipeFlush_=false;
     Feedback feedback_{};EDM130::WorkEvidence work_{};

@@ -12,6 +12,7 @@
 // EDM386_GAP_FAULT_TRACE_END
 #include <array>
 #include <cstdint>
+#include <cstddef>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -329,7 +330,7 @@ inline bool TerminalQualified(const NCG76SphereCycle::Feedback& feedback,const N
 enum class MotionG76SphereAdmissionGate : std::uint8_t
 {
     None,Request,Frame,Compensation,OwnerDrain,AxisConfiguration,NativeBaseline,
-    Travel,RuntimeRequest,Reservation,Publication,Enqueue,FlushEnvelope
+    Travel,RuntimeRequest,Reservation,Publication,Enqueue,FlushEnvelope,DrainProof
 };
 struct MotionG76SphereAdmission
 {
@@ -343,6 +344,7 @@ inline const char* MotionG76SphereAdmissionGateName(MotionG76SphereAdmissionGate
     case MotionG76SphereAdmissionGate::Request:return "REQUEST";
     case MotionG76SphereAdmissionGate::Frame:return "FRAME";
     case MotionG76SphereAdmissionGate::Compensation:return "COMPENSATION";
+    case MotionG76SphereAdmissionGate::DrainProof:return "DRAIN_PROOF";
     case MotionG76SphereAdmissionGate::OwnerDrain:return "OWNER_OR_DRAIN";
     case MotionG76SphereAdmissionGate::AxisConfiguration:return "AXIS_CONFIG";
     case MotionG76SphereAdmissionGate::NativeBaseline:return "NATIVE_BASELINE";
@@ -467,7 +469,10 @@ struct MotionG76SphereFeedback
     std::uint64_t previousParentSession=0ULL;
     std::int32_t previousParentPC=-1;
     NCG76SphereRuntimeGeometry::Kind nominalKind=NCG76SphereRuntimeGeometry::Kind::Sphere;
+    std::int8_t runtimeAlarmAxis=-1;
+    std::uint16_t runtimeAlarmCode=0U;
     std::uint32_t runtimeFault=0U;
+    std::int32_t runtimeAlarmSourceLine=0;
     MotionG76SphereInputDiagnostic firstInputFault{};
     // EDM386_GAP_FAULT_TRACE_BEGIN
     MotionG76SphereGapInputFault firstGapInputFault{};
@@ -493,6 +498,7 @@ struct MotionG76SphereFeedback
     bool transportLastValidShort=false,transportLastValidSample=false;
     bool transportShortBlocked=false,transportBudgetExpired=false;
     bool transportPaused=false;
+    bool runtimeAlarmReported=false; // This RT terminal fault called AlarmManager::Trigger.
     // Separate RT receipts; birth process generation and physical PID banks stay immutable.
     std::uint64_t liveCurveTuningGeneration=0ULL,liveFlushTuningGeneration=0ULL;
     // Distinct receipts: immediate recipe/curve, whole flush configuration,
@@ -512,6 +518,10 @@ struct MotionG76SphereFeedback
     MotionG76TransportMissDisposition transportMissDisposition=MotionG76TransportMissDisposition::None;
     double returnGapMachiningStartStationMm=0.0,returnGapMachiningEndStationMm=0.0;
 };
+static_assert(offsetof(MotionG76SphereFeedback,runtimeFault)==offsetof(MotionG76SphereFeedback,nominalKind)+4U,
+    "RT alarm detail must fit the existing feedback alignment gap.");
+static_assert(offsetof(MotionG76SphereFeedback,firstInputFault)==offsetof(MotionG76SphereFeedback,runtimeFault)+8U,
+    "Fault source line must fit the existing input-alignment gap.");
 static_assert(sizeof(MotionG76SphereFeedback)<=2048U,"P50 diagnostics must fit the existing bounded feedback channel.");
 
 namespace MotionG76SphereShortRetreat
@@ -565,9 +575,13 @@ inline bool AuxiliaryCanonicalCheckpoint(const MotionG76SphereFeedback& report,
     else if(f.nominalPhase>=P::InitialDepth&&f.nominalPhase<=P::AdvanceCenter)
         stage=static_cast<S>(static_cast<unsigned>(f.nominalPhase)-static_cast<unsigned>(P::InitialDepth));
     else return false;
-    if(!std::isfinite(f.nominalProgressMm)||!std::isfinite(f.nominalLengthMm)||f.nominalLengthMm<=0.0||
+    const bool sectorOrbit=g.kind==NCG76SphereRuntimeGeometry::Kind::Sphere&&
+        NCG76SphereRuntimeGeometry::QuadrantRestricted(g)&&stage==S::Orbit;
+    const unsigned piece=sectorOrbit?f.nominalPieceIndex:NCG76SphereRetreat::NoPiece;
+    if((sectorOrbit&&piece>=NCG76SphereRuntimeGeometry::QuadrantPieceCount(g))||
+       !std::isfinite(f.nominalProgressMm)||!std::isfinite(f.nominalLengthMm)||f.nominalLengthMm<=0.0||
        f.nominalProgressMm<0.0||f.nominalProgressMm>f.nominalLengthMm||
-       !NCG76SphereRetreat::GetSpan(g,stage,f.layerIndex,span)||
+       !NCG76SphereRetreat::GetSpan(g,stage,f.layerIndex,span,piece)||
        std::fabs(f.nominalLengthMm-span.length)>8.0*g.arithmeticErrorBoundMm)return false;
     return NCG76SphereRetreat::Evaluate(g,span,f.nominalProgressMm/f.nominalLengthMm,point,center);
 }
@@ -596,7 +610,8 @@ inline bool AnalyticAuxiliaryTimedEndpointWithinStroke(const MotionG76SphereFeed
         }
         return true;
     };
-    if(request.retreatMode==2U){
+    const unsigned routeMode=NCG76SphereCycle::EffectiveFlushRouteMode(request);
+    if(routeMode==2U){
         const double start=report.returnGapMachiningStartStationMm,end=report.returnGapMachiningEndStationMm;
         const double canonicalStation=canonicalSpan.start+f.nominalProgressMm;
         if(role!=P::FlushPathReturn||!std::isfinite(start)||!std::isfinite(end)||start<0.0||end<=start||
@@ -608,16 +623,20 @@ inline bool AnalyticAuxiliaryTimedEndpointWithinStroke(const MotionG76SphereFeed
         NCG76SphereRetreat::Span pathSpan{},endSpan{};Point unused{};
         if(!NCG76SphereRetreat::Locate(g,start,false,pathSpan)||
            !NCG76SphereRetreat::Locate(g,end,true,endSpan)||pathSpan.stage!=endSpan.stage||
-           pathSpan.layer!=endSpan.layer||end>pathSpan.end+metricBudget)return false;
+           pathSpan.layer!=endSpan.layer||pathSpan.pieceIndex!=endSpan.pieceIndex||
+           end>pathSpan.end+metricBudget)return false;
         const double station=start+(end-start)*(f.phaseProgressMm/f.phaseLengthMm);
         if(!NCG76SphereRetreat::Evaluate(g,pathSpan,NCG76SphereRetreat::Fraction(pathSpan,station),expected,unused)||
            !NCG76SphereRetreat::Evaluate(g,pathSpan,NCG76SphereRetreat::Fraction(pathSpan,start),top,unused))return false;
     }else{
         if(role==P::FlushPathReturn)return false;
         Point endpoint=canonical;Vector direction=g.axis;
-        const bool centerContour=g.kind==K::OrbitContour&&request.retreatMode>=3U;
+        const bool radialMode=NCG76OrbitContour::IsRadial(g);
+        const bool centerContour=g.kind==K::OrbitContour&&routeMode>=3U;
         if(centerContour){
             if(!NCG76OrbitContour::CenterFlushAxis(g,direction))return false;
+            if(radialMode&&!NCG76SphereRetreat::RadialClearanceHub(g,canonicalSpan.stage,canonicalSpan.layer,
+                f.nominalProgressMm/f.nominalLengthMm,canonical,center))return false;
         }else if(g.kind==K::OrbitContour){
             if(request.retreatMode!=0U||role!=P::FlushReturn)return false;
             if(f.nominalPhase==P::Orbit){
@@ -631,13 +650,13 @@ inline bool AnalyticAuxiliaryTimedEndpointWithinStroke(const MotionG76SphereFeed
                 for(unsigned a=0U;a<3U;++a)direction[a]=(finish[a]-begin[a])/canonicalSpan.length;
             }
         }else if(g.kind!=K::Sphere)return false;
-        if((g.kind==K::Sphere||centerContour)&&request.retreatMode>=3U){
+        if((g.kind==K::Sphere||centerContour)&&routeMode>=3U){
             Vector radial{};for(unsigned a=0U;a<3U;++a)radial[a]=canonical[a]-center[a];
             const double radius=std::sqrt(radial[0]*radial[0]+radial[1]*radial[1]+radial[2]*radial[2]);
             if(!std::isfinite(radius))return false;
             Point waypoint=center;
-            if(request.retreatMode==4U)for(unsigned a=0U;a<3U;++a)waypoint[a]-=direction[a]*radius;
-            if(centerContour&&role==P::FlushReturn&&request.retreatMode==4U&&
+            if(routeMode==4U&&!radialMode)for(unsigned a=0U;a<3U;++a)waypoint[a]-=direction[a]*radius;
+            if(centerContour&&role==P::FlushReturn&&routeMode==4U&&!radialMode&&
                report.returnGapMachiningLengthMm+radius>NCG76SphereCycle::MaximumFlushHeightMm(request)+metricBudget)return false;
             if(role==P::FlushReturn)endpoint=waypoint;
             else{

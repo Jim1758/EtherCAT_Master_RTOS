@@ -376,6 +376,7 @@ inline bool SameProcessProfile(const EDM20::ProcessProfile& a,const EDM20::Proce
     if(a.schemaVersion!=b.schemaVersion||a.revision!=b.revision||a.machineProfileId!=b.machineProfileId||
        a.mode!=b.mode||!SameServoProfile(a.servo,b.servo)||!SameFlushProfile(a.flush,b.flush)||
        !SameDouble(a.orbitScaleMmPerVoltMin,b.orbitScaleMmPerVoltMin)||
+       !SameDouble(a.vectorAxialLayerStepMm,b.vectorAxialLayerStepMm)||
        !EDM386E5::Same(a.e5WorkTimer,b.e5WorkTimer)||
        a.shortRetreatBoundaryTimeoutMs!=b.shortRetreatBoundaryTimeoutMs||a.maxMissedPdoCycles!=b.maxMissedPdoCycles)return false;
     for(unsigned axis=0U;axis<8U;++axis){
@@ -444,7 +445,7 @@ inline Binding Capture(const EDMRecipe::Controller& controller,const EDM20::Proc
     // The older commissioning lane retains its separately released 50% floor.
     const EDMRecipe::Value low[]={0LL,(parameterFeeds||physicalInput)?10000000LL:50000000LL,1000000LL,15000000LL};
     const EDMRecipe::Value high[]={parameterFeeds?10000000LL:2000000LL,100000000LL,100000000LL,200000000LL};
-    const bool useRecipeHeightLimit=physicalInput&&orbitFeeds;
+    const bool useRecipeHeightLimit=physicalInput;
     static_assert(EDMRecipe::Scale==NCG76SphereDeepFlush::Scale,"Flush height limits use recipe millionths.");
     for(unsigned i=0U;i<4U;++i){
         EDM58::Binding semantic{};
@@ -493,6 +494,7 @@ inline Binding Capture(const EDMRecipe::Controller& controller,const EDM20::Proc
     if(!EDMSpecialGapGainBinding::Apply(out.specialGain,out.config.curve)){
         out.reason=Reason::FieldRejected;out.error=EDM58::BindingError::InvalidRecipe;return out;}
     out.config.workTimeUs=timed.recipe.workTimeUs;
+    out.config.executionRecordE=before.eCode;
     out.config.recipeGeneration=before.generation;out.config.tuningGeneration=tuningGeneration;
     out.config.jumpHeightMm=static_cast<double>(out.values[1])/EDMRecipe::Scale;
     out.config.jumpSpeedPercent=static_cast<double>(out.values[2])/EDMRecipe::Scale;

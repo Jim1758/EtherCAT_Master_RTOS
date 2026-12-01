@@ -185,8 +185,13 @@ namespace
 }
 
 bool NCManager::InstallEDMProcessProfileBeforeStart(const EDM20::ProcessProfile& profile,
-    const AxisContext* axes, std::size_t axisCount) noexcept
+    const AxisContext* axes, std::size_t axisCount, ProcessInstallFailure* failure) noexcept
 {
+    if (failure) *failure = ProcessInstallFailure{};
+    const auto reject = [&](int code, int axis = -1) {
+        if (failure) { failure->code = code; failure->axis = axis; }
+        return false;
+    };
     // Startup only: failed/repeated installation cannot leave an old protection
     // configuration live. An unconfigured RT monitor blocks protected motion.
     m_motion.ConfigureCollisionProtection(profile.servo, false);
@@ -194,11 +199,12 @@ bool NCManager::InstallEDMProcessProfileBeforeStart(const EDM20::ProcessProfile&
     {
         m_edmProcessReady = false;
         m_edmProcessShadow = EDMProcessShadowSnapshot{};
-        return false;
+        return reject(AlarmManager::EDM_CFG_INSTALL_REPEAT);
     }
     m_edmProcessInstallAttempted = true;
-    if (!EDM20::ValidateProcessProfile(profile) || axes == nullptr || axisCount == 0U ||
-        axisCount > EDM20::AxisGainSlotCount) return false;
+    if (!EDM20::ValidateProcessProfile(profile)) return reject(AlarmManager::EDM_CFG_INSTALL_PROFILE);
+    if (!axes || !axisCount) return reject(AlarmManager::EDM_CFG_INSTALL_AXES);
+    if (axisCount > EDM20::AxisGainSlotCount) return reject(AlarmManager::EDM_CFG_INSTALL_AXIS_COUNT);
     std::array<EDM20::GainResolution, 8> discharge{}, flush{};
     std::uint32_t installedAxisMask=0U;
     for (std::size_t axis = 0U; axis < axisCount; ++axis)
@@ -211,14 +217,16 @@ bool NCManager::InstallEDMProcessProfileBeforeStart(const EDM20::ProcessProfile&
         m_edmCncGainBaseline[axis] = cnc;
         discharge[axis] = EDM20::ResolveAxisGains(profile.axisGains, EDM20::GainBank::Discharge, axis, cnc);
         flush[axis] = EDM20::ResolveAxisGains(profile.axisGains, EDM20::GainBank::Flush, axis, cnc);
-        if (discharge[axis].status != EDM20::GainResolveStatus::Ready ||
-            flush[axis].status != EDM20::GainResolveStatus::Ready) return false;
+        if (discharge[axis].status != EDM20::GainResolveStatus::Ready)
+            return reject(AlarmManager::EDM_CFG_DISCHARGE_GAIN,static_cast<int>(axis));
+        if (flush[axis].status != EDM20::GainResolveStatus::Ready)
+            return reject(AlarmManager::EDM_CFG_FLUSH_GAIN,static_cast<int>(axis));
     }
     // EDM382 freezes the normally resolved INI/CNC banks once at startup.
     // No gain is applied until the RT owner enters this physical-only parent.
     if(EDM382::Current().enabled&&
-       !m_motion.ConfigureManualGapZAxisGainsBeforeStart(discharge,flush,installedAxisMask))return false;
-    if (!m_motion.ConfigureCollisionProtection(profile.servo, true)) return false;
+       !m_motion.ConfigureManualGapZAxisGainsBeforeStart(discharge,flush,installedAxisMask))return reject(AlarmManager::EDM_CFG_INSTALL_GAIN_BANK);
+    if (!m_motion.ConfigureCollisionProtection(profile.servo, true)) return reject(AlarmManager::EDM_CFG_INSTALL_COLLISION);
     m_edmProcessProfile = profile;
     m_edmDischargeGains = discharge; m_edmFlushGains = flush;
     m_edmProcessActiveAxisMask = installedAxisMask;

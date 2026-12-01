@@ -126,7 +126,7 @@ namespace GCodeHandlers
         if (!nc->GetMotion().TryG53MoveTransactionalTail(axes, nativeTargets, nc->CoordSys.commandedMCS))
         {
             if (!AlarmManager::GetInstance().HasAlarm())
-                AlarmManager::GetInstance().Trigger(AlarmManager::PATH_EXECUTION_NOT_READY);
+                AlarmManager::GetInstance().Trigger(AlarmManager::G53_POSITION_REQUEST_REJECTED);
             nc->ChangeState(NCState::HOLD);
             return nullptr;
         }

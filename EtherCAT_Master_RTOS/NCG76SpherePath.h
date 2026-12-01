@@ -261,7 +261,27 @@ inline Status Build(const Geometry& source,Descriptor& output) noexcept
         p.stationErrorBoundMm=ulp*32.0;
         if(!Detail::Positive(p.stationErrorBoundMm)||p.stationErrorBoundMm>MaximumStationErrorMm)return Status::PrecisionLoss;
         double previousEnd=0.0;
-        for(unsigned i=0U;i<NCG76SphereRetreat::ContourApproachCount(geometry);++i){
+        const unsigned approachCount=NCG76SphereRetreat::ContourApproachCount(geometry);
+        unsigned finalGroupStart=0U,groupLength=0U;
+        if(NCG76OrbitContour::IsRadial(geometry)&&NCG76OrbitContour::IsFixedRadiusContour(geometry)){
+            const unsigned directions=NCG76OrbitContour::RadialDirectionCount(geometry);
+            if(directions==0U||directions>12U)return Status::InvalidGeometry;
+            groupLength=1U+2U*directions;
+            const unsigned nominalCount=NCG76OrbitContour::NominalLegCountFor(geometry);
+            if(nominalCount<groupLength||nominalCount%groupLength)return Status::InvalidGeometry;
+            finalGroupStart=nominalCount-groupLength;
+        }
+        for(unsigned i=0U;i<approachCount;++i){
+            // Fixed-radius radial layers repeat one axial segment and the same
+            // out-and-back lengths. Their stations use direct formulas, never an
+            // accumulating sum. The global ULP above bounds all interior layers.
+            // Check the full first group and the possibly shorter terminal group.
+            if(groupLength&&i==groupLength&&finalGroupStart>i){
+                i=finalGroupStart;
+                const double lastGroupStart=NCG76OrbitContour::RadialNominalStation(geometry,i);
+                if(!std::isfinite(lastGroupStart)||lastGroupStart<=previousEnd)return Status::PrecisionLoss;
+                previousEnd=lastGroupStart;
+            }
             Span span{};const auto status=Detail::SpanUnchecked(p,Stage::ContourNominal,i,span);
             if(status!=Status::Ok)return status;
             if(!Detail::Bits(span.startMm,previousEnd)||span.lengthMm<=p.stationErrorBoundMm*64.0||

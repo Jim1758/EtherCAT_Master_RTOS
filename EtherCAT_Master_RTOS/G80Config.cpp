@@ -221,13 +221,21 @@ bool ValidateConfig(const Config& config, std::string& error) noexcept
 
 ConfigLoadStatus LoadConfig(const std::string& path, Config& config, std::string& error) noexcept
 {
+    ConfigFailure failure{};
+    return LoadConfig(path, config, error, failure);
+}
+
+ConfigLoadStatus LoadConfig(const std::string& path, Config& config, std::string& error,
+    ConfigFailure& failure) noexcept
+{
+    failure = ConfigFailure::None;
     config = Config{};
     try {
         error.clear(); errno = 0;
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open()) {
             if (errno == ENOENT) return ConfigLoadStatus::MissingDisabled;
-            error = "CONFIG_OPEN_FAILED"; return ConfigLoadStatus::Invalid;
+            failure = ConfigFailure::Open; error = "CONFIG_OPEN_FAILED"; return ConfigLoadStatus::Invalid;
         }
         // Bound the read before line parsing, including a maliciously long line.
         // Allocation happens only in this NC/startup loader, never in RT.
@@ -235,10 +243,10 @@ ConfigLoadStatus LoadConfig(const std::string& path, Config& config, std::string
         file.read(&contents[0U], static_cast<std::streamsize>(contents.size()));
         const auto readBytes = file.gcount();
         if (file.bad() || (file.fail() && !file.eof()) || readBytes < 0) {
-            error = "CONFIG_READ_FAILED"; return ConfigLoadStatus::Invalid;
+            failure = ConfigFailure::Read; error = "CONFIG_READ_FAILED"; return ConfigLoadStatus::Invalid;
         }
         if (static_cast<std::size_t>(readBytes) > MaximumFileBytes) {
-            error = "CONFIG_TOO_LARGE"; return ConfigLoadStatus::Invalid;
+            failure = ConfigFailure::FileSize; error = "CONFIG_TOO_LARGE"; return ConfigLoadStatus::Invalid;
         }
         contents.resize(static_cast<std::size_t>(readBytes));
         std::istringstream input(contents);
@@ -247,6 +255,7 @@ ConfigLoadStatus LoadConfig(const std::string& path, Config& config, std::string
         while (std::getline(input, line)) {
             ++lineNumber; bytes += line.size() + 1U;
             if (line.size() > MaximumLineBytes || bytes > MaximumFileBytes) {
+                failure = line.size() > MaximumLineBytes ? ConfigFailure::LineLength : ConfigFailure::FileSize;
                 error = "CONFIG_TOO_LARGE"; return ConfigLoadStatus::Invalid;
             }
             if (lineNumber == 1U && line.size() >= 3U &&
@@ -259,28 +268,29 @@ ConfigLoadStatus LoadConfig(const std::string& path, Config& config, std::string
             const auto prefix = "LINE_" + std::to_string(lineNumber) + "_";
             const auto equal = content.find('=');
             if (equal == std::string::npos || content.find('=', equal + 1U) != std::string::npos) {
-                error = prefix + "EXPECTED_KEY_VALUE"; return ConfigLoadStatus::Invalid;
+                failure = ConfigFailure::Assignment; error = prefix + "EXPECTED_KEY_VALUE"; return ConfigLoadStatus::Invalid;
             }
             const auto key = Trim(content.substr(0U, equal));
             const auto value = Trim(content.substr(equal + 1U));
             if (key.empty() || value.empty() || !Ascii(key) || !Ascii(value)) {
-                error = prefix + "NON_ASCII_OR_EMPTY_KEY_VALUE"; return ConfigLoadStatus::Invalid;
+                failure = ConfigFailure::NameOrValue; error = prefix + "NON_ASCII_OR_EMPTY_KEY_VALUE"; return ConfigLoadStatus::Invalid;
             }
             if (!seen.insert(key).second) {
-                error = prefix + "DUPLICATE_KEY_" + key; return ConfigLoadStatus::Invalid;
+                failure = ConfigFailure::Duplicate; error = prefix + "DUPLICATE_KEY_" + key; return ConfigLoadStatus::Invalid;
             }
             const auto parsed = Assign(candidate, key, value);
             if (parsed != ParseResult::Valid) {
+                failure = parsed == ParseResult::Unknown ? ConfigFailure::Unknown : ConfigFailure::InvalidValue;
                 error = prefix + (parsed == ParseResult::Unknown ? "UNKNOWN_KEY_" : "INVALID_VALUE_") + key;
                 return ConfigLoadStatus::Invalid;
             }
         }
         if (!input.eof() || input.bad()) {
-            error = "CONFIG_READ_FAILED"; return ConfigLoadStatus::Invalid;
+            failure = ConfigFailure::Read; error = "CONFIG_READ_FAILED"; return ConfigLoadStatus::Invalid;
         }
-        const auto required = [&seen, &error](const std::string& key) {
+        const auto required = [&seen, &error, &failure](const std::string& key) {
             if (seen.count(key)) return true;
-            error = "MISSING_KEY_" + key; return false;
+            failure = ConfigFailure::MissingKey; error = "MISSING_KEY_" + key; return false;
         };
         if (!required("Enabled")) return ConfigLoadStatus::Invalid;
         for (const auto& field : RealFields) if (!required(field.key)) return ConfigLoadStatus::Invalid;
@@ -296,10 +306,10 @@ ConfigLoadStatus LoadConfig(const std::string& path, Config& config, std::string
         for (unsigned axis = 0U; axis < AxisCount; ++axis)
             for (const auto& field : GainFields)
                 if (!required(std::string(1U, "XYZCUV"[axis]) + "_" + field.key)) return ConfigLoadStatus::Invalid;
-        if (!ValidateConfig(candidate, error)) return ConfigLoadStatus::Invalid;
+        if (!ValidateConfig(candidate, error)) {failure = ConfigFailure::Validation; return ConfigLoadStatus::Invalid;}
         config = candidate; return ConfigLoadStatus::Loaded;
     } catch (...) {
-        config = Config{}; error.clear(); return ConfigLoadStatus::Invalid;
+        failure = ConfigFailure::Exception; config = Config{}; error.clear(); return ConfigLoadStatus::Invalid;
     }
 }
 }

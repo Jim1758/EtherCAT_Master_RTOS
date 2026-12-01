@@ -287,10 +287,10 @@ inline bool Append(ProgramPlan& p, const Endpoint& point, bool flush) noexcept
 }
 inline bool ValidInput(const PlanInput& in, Point3& delta, double& coordinateScale,
     bool allowTargetAxisRetained = false, double maximumFeedMmMin = MaximumFeedMmMin,
-    bool enforceLegacyCenterTravelLimit = true) noexcept
+    bool enforceLegacyCenterTravelLimit = true, bool enforceLegacyRadiusLimit = true) noexcept
 {
     if (!FinitePoint(in.start) || !FinitePoint(in.end) ||
-        !Finite(in.radiusMm) || !(in.radiusMm > 0.0) || in.radiusMm > MaximumRadiusMm ||
+        !Finite(in.radiusMm) || !(in.radiusMm > 0.0) || (enforceLegacyRadiusLimit && in.radiusMm > MaximumRadiusMm) ||
         !Finite(maximumFeedMmMin) || !Finite(in.feedMmMin) || !(in.feedMmMin > 0.0) || in.feedMmMin > maximumFeedMmMin ||
         !Finite(in.heightMm) || !Finite(in.centerReturnFeedMmMin) || !ValidShapeAngle(in.shapeAngleDeg) ||
         in.centerReturnFeedMmMin < 0.0 || in.centerReturnFeedMmMin > MaximumFeedMmMin ||

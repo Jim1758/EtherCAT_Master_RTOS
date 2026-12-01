@@ -70,7 +70,7 @@ public:
     // 回傳 true 表示一個 Frame 已成功提交；false 表示未提交。
     bool SendPacket(unsigned char* pData, unsigned int length,
         NicTxReceipt* receipt = nullptr,
-        const NicTxCallContext* context = nullptr);
+        const NicTxCallContext* context = nullptr, bool* retryableOwnershipWait = nullptr);
 
     // Same accepted transaction only, after the caller validates its current
     // EtherCAT response. This never returns NAL ownership or grants motion.

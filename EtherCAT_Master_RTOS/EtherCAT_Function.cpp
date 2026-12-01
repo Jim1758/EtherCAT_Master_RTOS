@@ -30,6 +30,7 @@
 #include "EtherCatMaster.h"
 #include "EtherCatMaster_DC_Internal.h"
 #include "EtherCatRxForensics.h"
+#include "EtherCatPdoExchangeTrace.h"
 #include "NicTxReceipt.h"
 #include "ConfigReader.h"
 #include "GlobalConfig.h" // 如果你有用到 DEBUG_PRINT 等功能
@@ -5481,8 +5482,21 @@ int EtherCatMaster::ecx_LRW_FRMW(
     int* dcWkc,
     int timeout,
     EtherCatDcCycleTiming* dcCycleTiming,
-    bool* cleanReceiveDeadline)
+    bool* cleanReceiveDeadline,
+    EtherCatPdoExchangeTrace* exchangeTrace,
+    bool* transientPdoMiss)
 {
+    if (transientPdoMiss) *transientPdoMiss = false;
+    using ExchangeStage = EtherCatPdoExchangeTrace::Stage;
+    if (exchangeTrace) *exchangeTrace = EtherCatPdoExchangeTrace{};
+    const auto rejectExchange = [exchangeTrace](ExchangeStage stage, unsigned detail = 0U) noexcept {
+        if (exchangeTrace) {
+            exchangeTrace->stage = stage;
+            exchangeTrace->detail = detail;
+        }
+        return -1;
+    };
+
     // The output belongs only to this exact exchange, including early failures.
     if (cleanReceiveDeadline) *cleanReceiveDeadline = false;
 
@@ -5498,25 +5512,25 @@ int EtherCatMaster::ecx_LRW_FRMW(
 
     if (m_pNic == nullptr)
     {
-        return -1;
+        return rejectExchange(ExchangeStage::Arguments, 1U);
     }
 
 
     if (data == nullptr)
     {
-        return -1;
+        return rejectExchange(ExchangeStage::Arguments, 2U);
     }
 
 
     if (dcReferenceTime == nullptr)
     {
-        return -1;
+        return rejectExchange(ExchangeStage::Arguments, 3U);
     }
 
 
     if (dcWkc == nullptr)
     {
-        return -1;
+        return rejectExchange(ExchangeStage::Arguments, 4U);
     }
 
 
@@ -5628,7 +5642,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
         totalFrameLength >
             (int)sizeof(m_rxBuffer))
     {
-        return -1;
+        return rejectExchange(ExchangeStage::FrameLength, 1U);
     }
 
 
@@ -5642,7 +5656,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
     if (etherCatPayloadLength >
         0x07FF)
     {
-        return -1;
+        return rejectExchange(ExchangeStage::FrameLength, 2U);
     }
 
 
@@ -6112,7 +6126,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
     if (calculatedFrameLength !=
         totalFrameLength)
     {
-        return -1;
+        return rejectExchange(ExchangeStage::FrameLength, 3U);
     }
 
 
@@ -6192,7 +6206,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
             frameReservation))
     {
         m_Motion.EndServoOutputFrameAfterSend(frameReservation, false, false);
-        return -1;
+        return rejectExchange(ExchangeStage::OutputBegin);
     }
     memcpy(
         &frame[lrwDataOffset],
@@ -6203,7 +6217,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
             frameReservation))
     {
         m_Motion.EndServoOutputFrameAfterSend(frameReservation, false, false);
-        return -1;
+        return rejectExchange(ExchangeStage::OutputFinalize);
     }
     if (frameReservation.recopyRequired)
     {
@@ -6219,7 +6233,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
             frameReservation, static_cast<const uint8_t*>(data), length, &frame[lrwDataOffset], length))
     {
         m_Motion.EndServoOutputFrameAfterSend(frameReservation, false, false);
-        return -1;
+        return rejectExchange(ExchangeStage::ProbeSeal);
     }
 
     // Retain the classification of the serialized image before ending the
@@ -6289,12 +6303,13 @@ int EtherCatMaster::ecx_LRW_FRMW(
     memcpy(etherCatTxHeader, &frame[14], sizeof(etherCatTxHeader));
     memcpy(lrwTxHeader, &frame[lrwOffset], sizeof(lrwTxHeader));
     memcpy(frmwTxHeader, &frame[frmwOffset], sizeof(frmwTxHeader));
+    bool retryableOwnershipWait = false;
     const bool sendSucceeded =
         m_pNic->
             SendPacket(
                 frame,
                 totalFrameLength,
-                &txReceipt, &txContext);
+                &txReceipt, &txContext, transientPdoMiss ? &retryableOwnershipWait : nullptr);
 
     // DC-RX.3D: capture the SendPacket() return boundary before any
     // reservation-release bookkeeping. This keeps the exact TX software
@@ -6321,7 +6336,14 @@ int EtherCatMaster::ecx_LRW_FRMW(
     if (!sendSucceeded)
     {
         rxResyncPending = true;
-        return -1;
+        if (transientPdoMiss && isRuntimeProcessImage && eligibleForMissCounting && retryableOwnershipWait &&
+            txReceipt.reason == NicTxReason::PreSubmitOwnershipRejected && !txReceipt.WasTransmissionAttempted() &&
+            txReceipt.openGeneration && txReceipt.length == static_cast<unsigned>(totalFrameLength) &&
+            txReceipt.frameSlot == 0U && txReceipt.error == ERROR_NOT_OWNER)
+            *transientPdoMiss = true;
+        if (exchangeTrace && txReceipt.errorValid)
+            exchangeTrace->nicError = txReceipt.error;
+        return rejectExchange(ExchangeStage::NicSend, static_cast<unsigned>(txReceipt.reason));
     }
 
 
@@ -6712,6 +6734,17 @@ int EtherCatMaster::ecx_LRW_FRMW(
     NicRxCallDiagnostic rxLastCallDiagnostic{};
     bool rxLastCallDiagnosticValid = false;
     bool onlyEmptyReceiveCalls = true;
+    bool frameAfterOnlyEmptyCalls = false;
+    // Existing clock reads only. A deadline following a backwards sample
+    // does not certify a newly tolerated transient.
+    bool missClockOrdered = qpcBeforeSendValid && qpcAfterSendValid && rxDeadlineValid &&
+        qpcBeforeSend.QuadPart > 0 && qpcAfterSend.QuadPart >= qpcBeforeSend.QuadPart &&
+        rxStartQpc.QuadPart >= qpcAfterSend.QuadPart && rxHardDeadlineQpc > rxStartQpc.QuadPart;
+    LONGLONG lastMissClock = rxStartQpc.QuadPart;
+    const auto observeMissClock = [&](LONGLONG sample) noexcept {
+        if (sample < lastMissClock) missClockOrdered = false;
+        lastMissClock = sample;
+    };
     uint64_t rxCycleReceiveCallMaxNs = 0ULL;
     uint32_t rxCycleEventSignaledCount = 0u;
     uint32_t rxCycleEventTimeoutCount = 0u;
@@ -6726,6 +6759,13 @@ int EtherCatMaster::ecx_LRW_FRMW(
         NicRxCallDiagnostic diagnostic{};
         if (m_pNic->GetLastReceiveCallDiagnostic(&diagnostic))
         {
+            if (receivedLength > 0) {
+                frameAfterOnlyEmptyCalls = onlyEmptyReceiveCalls && diagnostic.CallSequence != 0ULL &&
+                    (!rxLastCallDiagnosticValid || diagnostic.CallSequence == rxLastCallDiagnostic.CallSequence + 1ULL) &&
+                    diagnostic.Outcome == static_cast<uint32_t>(NicRxCallOutcome::Frame) &&
+                    diagnostic.NalCallSucceeded == 1U && diagnostic.LastError == ERROR_SUCCESS &&
+                    diagnostic.Length == static_cast<unsigned>(receivedLength);
+            }
             // ReceivePacket publishes this synchronous result on every return.
             // Any received frame (even unrelated), driver error or missing result
             // disqualifies the complete exchange; a later empty poll cannot erase it.
@@ -6737,7 +6777,25 @@ int EtherCatMaster::ecx_LRW_FRMW(
             rxLastCallDiagnosticValid = true;
             AccumulateRx4aNalOutcome(diagnostic);
         }
-        else onlyEmptyReceiveCalls = false;
+        else { onlyEmptyReceiveCalls = false; frameAfterOnlyEmptyCalls = false; }
+    };
+
+    // A late frame can justify pausing safely, but it never commits input,
+    // acknowledges a zero, or releases a TX pool slot.
+    const auto immutableHeadersMatch = [&]() noexcept {
+        return memcmp(&m_rxBuffer[14], etherCatTxHeader, 2U) == 0 &&
+            memcmp(&m_rxBuffer[lrwOffset], lrwTxHeader, 7U) == 0 &&
+            (m_rxBuffer[lrwOffset + 7] & 0xBFU) == (lrwTxHeader[7] & 0xBFU) &&
+            memcmp(&m_rxBuffer[frmwOffset], frmwTxHeader, 7U) == 0 &&
+            (m_rxBuffer[frmwOffset + 7] & 0xBFU) == (frmwTxHeader[7] & 0xBFU);
+    };
+    const auto trustworthyLateResponse = [&](int receivedLength) noexcept {
+        if (receivedLength < totalFrameLength || !rxLastCallDiagnosticValid || !frameAfterOnlyEmptyCalls ||
+            rxLastCallDiagnostic.Outcome != static_cast<uint32_t>(NicRxCallOutcome::Frame) ||
+            m_rxBuffer[12] != 0x88 || m_rxBuffer[13] != 0xA4 || !immutableHeadersMatch()) return false;
+        const int lrw = m_rxBuffer[lrwWkcOffset] | (static_cast<int>(m_rxBuffer[lrwWkcOffset + 1]) << 8);
+        const int dc = m_rxBuffer[frmwWkcOffset] | (static_cast<int>(m_rxBuffer[frmwWkcOffset + 1]) << 8);
+        return EXPECTED_WKC_PDO > 0 && lrw == EXPECTED_WKC_PDO && dc > 0;
     };
 
     auto ComputeRxElapsedNs =
@@ -6842,6 +6900,22 @@ int EtherCatMaster::ecx_LRW_FRMW(
     };
 
 
+    // Read only the send receipt and receive diagnostics from this invocation.
+    const auto recordReceiveFailure = [&](ExchangeStage stage, EtherCatRxIncidentReason reason, int rxLength) noexcept {
+        if (!exchangeTrace) return;
+        exchangeTrace->stage = stage;
+        exchangeTrace->detail = static_cast<unsigned>(reason);
+        exchangeTrace->txAccepted = sendSucceeded && txReceipt.reason == NicTxReason::Accepted &&
+            txReceipt.callSequence != 0ULL && txReceipt.nalInvoked == 1U &&
+            txReceipt.apiResult != 0 && txReceipt.submitted == 1U;
+        exchangeTrace->attempts = rxAttemptNumber;
+        exchangeTrace->rxLength = rxLength;
+        if (rxLastCallDiagnosticValid) {
+            exchangeTrace->nicOutcome = rxLastCallDiagnostic.Outcome;
+            exchangeTrace->nicError = rxLastCallDiagnostic.LastError;
+        }
+    };
+
     // 集中記錄一次 Hard Timeout，避免不同 timeout 出口漏掉欄位。
     auto MarkRxHardTimeoutDiagnostic =
         [&](EtherCatRxIncidentReason reason,
@@ -6850,18 +6924,53 @@ int EtherCatMaster::ecx_LRW_FRMW(
             int rxLength,
             uint64_t rxElapsedNs)
     {
-        if (cleanReceiveDeadline) {
+        recordReceiveFailure(ExchangeStage::Receive, reason, rxLength);
+        if (cleanReceiveDeadline || exchangeTrace || transientPdoMiss) {
             const bool clockDeadline = reason == EtherCatRxIncidentReason::PreReceiveDeadline ||
                 reason == EtherCatRxIncidentReason::PostReceiveLate ||
                 reason == EtherCatRxIncidentReason::PreWaitDeadline ||
                 reason == EtherCatRxIncidentReason::PreFallbackDeadline;
-            *cleanReceiveDeadline = isRuntimeProcessImage && sendSucceeded &&
+            const bool clean = isRuntimeProcessImage && sendSucceeded &&
                 txReceipt.reason == NicTxReason::Accepted && txReceipt.callSequence != 0ULL &&
                 txReceipt.nalInvoked == 1U && txReceipt.apiResult != 0 && txReceipt.submitted == 1U &&
                 eligibleForMissCounting && rxDeadlineValid && clockDeadline &&
                 rxAttemptNumber != 0U && rxLastCallDiagnosticValid && onlyEmptyReceiveCalls &&
                 rxLength == 0 && rxCycleEventFailedCount == 0U && rxCycleEventFallbackSleepCount == 0U &&
                 rxCycleReceiveCallMaxNs < ETHERCAT_RX4A_NAL_STALL_HINT_NS;
+            if (cleanReceiveDeadline) *cleanReceiveDeadline = clean;
+            if (transientPdoMiss) {
+                // A request can miss its scheduling window before any poll, or
+                // return exactly its own reply too late. Neither grants input.
+                const bool accepted = sendSucceeded && txReceipt.reason == NicTxReason::Accepted &&
+                    txReceipt.callSequence != 0ULL && txReceipt.nalInvoked == 1U &&
+                    txReceipt.apiResult != 0 && txReceipt.submitted == 1U &&
+                    txReceipt.openGeneration && txReceipt.frameSlot != 0U &&
+                    txReceipt.length == static_cast<unsigned>(totalFrameLength);
+                const bool observedDeadline = isRuntimeProcessImage && eligibleForMissCounting && accepted &&
+                    missClockOrdered && lastMissClock >= rxHardDeadlineQpc && clockDeadline &&
+                    rxCycleEventFailedCount == 0U && rxCycleEventFallbackSleepCount == 0U;
+                if (observedDeadline) {
+                    const bool noAttempt = rxAttemptNumber == 0U && reason == EtherCatRxIncidentReason::PreReceiveDeadline;
+                    const bool allEmpty = rxAttemptNumber != 0U && rxLastCallDiagnosticValid &&
+                        onlyEmptyReceiveCalls && rxLength == 0;
+                    *transientPdoMiss = noAttempt || allEmpty ||
+                        (reason == EtherCatRxIncidentReason::PostReceiveLate && trustworthyLateResponse(rxLength));
+                }
+            }
+            if (exchangeTrace) {
+                // Explain the existing empty-receive proof only on a failed exchange.
+                // This mask has no authority over retry, motion or alarm decisions.
+                unsigned missing = 0U;
+                if (!exchangeTrace->txAccepted) missing |= 0x01U;
+                if (!isRuntimeProcessImage || !eligibleForMissCounting) missing |= 0x02U;
+                if (!rxDeadlineValid || !clockDeadline) missing |= 0x04U;
+                if (!rxAttemptNumber || !rxLastCallDiagnosticValid) missing |= 0x08U;
+                if (!onlyEmptyReceiveCalls || rxLength != 0) missing |= 0x10U;
+                if (rxCycleEventFailedCount || rxCycleEventFallbackSleepCount) missing |= 0x20U;
+                if (rxCycleReceiveCallMaxNs >= ETHERCAT_RX4A_NAL_STALL_HINT_NS) missing |= 0x40U;
+                exchangeTrace->missProofFlags = missing;
+                exchangeTrace->cleanEmpty = clean;
+            }
         }
 
         rxResyncPending =
@@ -7329,6 +7438,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
             }
 
 
+            observeMissClock(rxNowQpc.QuadPart);
             if (rxNowQpc.QuadPart >=
                 rxHardDeadlineQpc)
             {
@@ -7418,6 +7528,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
             }
 
 
+            observeMissClock(rxAfterReceiveQpc.QuadPart);
             if (rxAttemptStartQpcValid &&
                 rxAfterReceiveQpc.QuadPart >=
                 rxAttemptStartQpc)
@@ -7548,6 +7659,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
                         return -1;
                     }
 
+                    observeMissClock(rxBeforeWaitQpc.QuadPart);
                     rxBeforeWaitQpcValid =
                         true;
 
@@ -7689,6 +7801,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
                                     rxBeforeWaitQpc.QuadPart),
                                 0ULL);
                         PublishRx4aIncident(stoppedRecord);
+                        recordReceiveFailure(ExchangeStage::QueueStopped, EtherCatRxIncidentReason::EventStopped, rxLen);
 
                         FinalizeRxDiagnostic();
 
@@ -7732,6 +7845,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
                             return -1;
                         }
 
+                        observeMissClock(rxBeforeFallbackSleepQpc.QuadPart);
                         if (rxBeforeFallbackSleepQpc.QuadPart >=
                             rxHardDeadlineQpc)
                         {
@@ -7976,14 +8090,7 @@ int EtherCatMaster::ecx_LRW_FRMW(
         // hard-deadline, frame-bounds and both command/index checks above.
         // C (circulated) and IRQ are mutable; the EtherCAT header, addresses,
         // lengths and M chain flags must still equal the serialized request.
-        const bool immutableTxHeadersMatch =
-            memcmp(&m_rxBuffer[14], etherCatTxHeader, 2U) == 0 &&
-            memcmp(&m_rxBuffer[lrwOffset], lrwTxHeader, 7U) == 0 &&
-            (m_rxBuffer[lrwOffset + 7] & 0xBFU) ==
-                (lrwTxHeader[7] & 0xBFU) &&
-            memcmp(&m_rxBuffer[frmwOffset], frmwTxHeader, 7U) == 0 &&
-            (m_rxBuffer[frmwOffset + 7] & 0xBFU) ==
-                (frmwTxHeader[7] & 0xBFU);
+        const bool immutableTxHeadersMatch = immutableHeadersMatch();
         if (isRuntimeProcessImage &&
             rxDeadlineValid && rxAfterReceiveQpcValid && rxAttemptStartQpcValid &&
             rxAttemptStartQpc >= rxStartQpc.QuadPart &&
@@ -8081,6 +8188,10 @@ int EtherCatMaster::ecx_LRW_FRMW(
         // Return LRW Working Counter
         // =================================================
 
+        if (exchangeTrace && isRuntimeProcessImage &&
+            (static_cast<int>(lrwWkc) != EXPECTED_WKC_PDO || receivedDcWkc == 0U)) {
+            recordReceiveFailure(ExchangeStage::ResponseWkc, EtherCatRxIncidentReason::None, rxLen);
+        }
         return (int)
             lrwWkc;
     }
@@ -8090,5 +8201,6 @@ int EtherCatMaster::ecx_LRW_FRMW(
     // Timeout / no matching EtherCAT response before RX deadline
     // =====================================================
 
+    recordReceiveFailure(ExchangeStage::Receive, EtherCatRxIncidentReason::None, 0);
     return -1;
 }

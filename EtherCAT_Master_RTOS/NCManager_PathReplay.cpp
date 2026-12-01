@@ -351,6 +351,10 @@ void NCManager::RejectPathCoreReplaySameThread(std::uint32_t code, int alarmCode
             else alarmCode = AlarmManager::PATH_MOTION_NOT_ADMITTED;
         }
     }
+    if (code == 6U && alarmCode == AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY && m_pathReplayMotion.receipt.commandAccepted) {
+        if (m_pathReplayMotion.receipt.code == MotionPathCoreRetainedCode::STALE_AFTER_ACCEPT) alarmCode = AlarmManager::GROUP_POST_ACCEPT_STALE;
+        else if (m_pathReplayMotion.receipt.code == MotionPathCoreRetainedCode::CAPTURE_MISMATCH) alarmCode = AlarmManager::GROUP_POST_ACCEPT_CAPTURE;
+    }
     RtPrintf("[PCORE-ALARM] alarm=%d unit=REPLAY run=%llu dispatch=%llu code=%u pc=%d line=%d producer=%u geometry=NA accepted=%u history=%u historyFault=%u cursor=%u\n",
         alarmCode, static_cast<unsigned long long>(m_pathReplay.run), static_cast<unsigned long long>(m_pathReplay.dispatch),
         static_cast<unsigned int>(code), m_pathReplay.sourcePC, m_pathReplay.sourceLine,

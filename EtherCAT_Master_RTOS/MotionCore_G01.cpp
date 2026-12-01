@@ -519,6 +519,16 @@ bool MotionCore::TryG01MoveTransactionalCncTail(
         result.code = MotionFeedLineCode::INVALID_INPUT; return false;
     }
 
+    const double xMinimum = result.blendGeometry.valid ? result.blendGeometry.boundsMinMCS[0] :
+        (std::min)(result.line.startMCS[0], result.line.endMCS[0]);
+    const double xMaximum = result.blendGeometry.valid ? result.blendGeometry.boundsMaxMCS[0] :
+        (std::max)(result.line.startMCS[0], result.line.endMCS[0]);
+    if (!IsOrdinaryCalibratedXTravelAllowed(xMinimum, xMaximum, m_pendingTranslation.storedStrokeMode))
+    {
+        result.travelLimitRejected = true;
+        result.code = MotionFeedLineCode::GEOMETRY_REJECTED;
+        return false;
+    }
     const bool accepted = TryLineMove(
         axes, workspace.targetPulse, result.blendGeometry.valid ? result.cornerDispatchVelocityPPS : result.line.velocityPPS,
         workspace.accTime, workspace.decTime, buffered ? BufferMode::BUFFERED : BufferMode::ABORTING,
@@ -582,7 +592,8 @@ bool MotionCore::TryG01MoveTransactionalCncTail(
         m_g00ProducerQueueTailEpoch = MOTION_EXECUTION_EPOCH_INVALID;
         m_g00ProducerQueueTailOwnerLease = MotionOwnerLease{};
         m_g00ProducerQueueTailValidMask = 0U;
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch());
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(),
+            code == MotionFeedLineCode::CAPTURE_MISMATCH ? AlarmManager::GROUP_POST_ACCEPT_CAPTURE : AlarmManager::GROUP_POST_ACCEPT_STALE);
         RequestEmergencyStopAllAxes();
         return false;
     };
@@ -853,6 +864,13 @@ bool MotionCore::TryG01RotaryMoveTransactionalTail(int axisIndex, double program
     }
     workspace.rotaryAxes.push_back(axisIndex);
     workspace.targetPulse.push_back(targetPulse);
+    if (!IsOrdinaryCalibratedXTravelAllowed(commandedMCSTail[0],commandedMCSTail[0],
+        m_pendingTranslation.storedStrokeMode))
+    {
+        result.travelLimitRejected = true;
+        result.code = MotionFeedLineCode::GEOMETRY_REJECTED;
+        return false;
+    }
     const bool accepted = TryLineMove(workspace.rotaryAxes, workspace.targetPulse,
         result.rotary.velocityPPS, workspace.accTime, workspace.decTime,
         BufferMode::ABORTING, MotionCommandPathMode::EXACT_STOP,
@@ -889,7 +907,8 @@ bool MotionCore::TryG01RotaryMoveTransactionalTail(int axisIndex, double program
         m_g00ProducerQueueTailEpoch = MOTION_EXECUTION_EPOCH_INVALID;
         m_g00ProducerQueueTailOwnerLease = MotionOwnerLease{};
         m_g00ProducerQueueTailValidMask = 0U;
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch());
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(),
+            code == MotionFeedLineCode::CAPTURE_MISMATCH ? AlarmManager::GROUP_POST_ACCEPT_CAPTURE : AlarmManager::GROUP_POST_ACCEPT_STALE);
         RequestEmergencyStopAllAxes();
         return false;
     };
@@ -1161,6 +1180,13 @@ bool MotionCore::TryG01ZCMoveTransactionalTail(double programmedZ, double progra
         workspace.rotaryAxes.push_back(static_cast<int>(selected));
         workspace.targetPulse.push_back(input.endPulse[selected]);
     }
+    if (!IsOrdinaryCalibratedXTravelAllowed(commandedMCSTail[0],commandedMCSTail[0],
+        m_pendingTranslation.storedStrokeMode))
+    {
+        result.travelLimitRejected = true;
+        result.code = MotionFeedLineCode::GEOMETRY_REJECTED;
+        return false;
+    }
     const bool accepted = TryLineMove(workspace.rotaryAxes, workspace.targetPulse,
         result.zc.velocityPPS, workspace.accTime, workspace.decTime,
         BufferMode::ABORTING, MotionCommandPathMode::EXACT_STOP,
@@ -1196,7 +1222,8 @@ bool MotionCore::TryG01ZCMoveTransactionalTail(double programmedZ, double progra
         m_g00ProducerQueueTailEpoch = MOTION_EXECUTION_EPOCH_INVALID;
         m_g00ProducerQueueTailOwnerLease = MotionOwnerLease{};
         m_g00ProducerQueueTailValidMask = 0U;
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch());
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(),
+            code == MotionFeedLineCode::CAPTURE_MISMATCH ? AlarmManager::GROUP_POST_ACCEPT_CAPTURE : AlarmManager::GROUP_POST_ACCEPT_STALE);
         RequestEmergencyStopAllAxes();
         return false;
     };
@@ -1445,6 +1472,13 @@ bool MotionCore::TryG01XYZCMoveTransactionalTail(
         workspace.rotaryAxes.push_back(static_cast<int>(selected));
         workspace.targetPulse.push_back(input.endPulse[selected]);
     }
+    if (!IsOrdinaryCalibratedXTravelAllowed((std::min)(input.startMCS[0],input.endMCS[0]),(std::max)(input.startMCS[0],input.endMCS[0]),
+        m_pendingTranslation.storedStrokeMode))
+    {
+        result.travelLimitRejected = true;
+        result.code = MotionFeedLineCode::GEOMETRY_REJECTED;
+        return false;
+    }
     const bool accepted = TryLineMove(workspace.rotaryAxes, workspace.targetPulse,
         result.xyzc.velocityPPS, workspace.accTime, workspace.decTime,
         BufferMode::ABORTING, MotionCommandPathMode::EXACT_STOP,
@@ -1480,7 +1514,8 @@ bool MotionCore::TryG01XYZCMoveTransactionalTail(
         m_g00ProducerQueueTailEpoch = MOTION_EXECUTION_EPOCH_INVALID;
         m_g00ProducerQueueTailOwnerLease = MotionOwnerLease{};
         m_g00ProducerQueueTailValidMask = 0U;
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch());
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(),
+            code == MotionFeedLineCode::CAPTURE_MISMATCH ? AlarmManager::GROUP_POST_ACCEPT_CAPTURE : AlarmManager::GROUP_POST_ACCEPT_STALE);
         RequestEmergencyStopAllAxes();
         return false;
     };
@@ -1791,6 +1826,13 @@ bool MotionCore::TryG01XYZCUVMoveTransactionalTail(
         workspace.rotaryAxes.push_back(static_cast<int>(selected));
         workspace.targetPulse.push_back(input.endPulse[selected]);
     }
+    if (!IsOrdinaryCalibratedXTravelAllowed((std::min)(input.startMCS[0],input.endMCS[0]),(std::max)(input.startMCS[0],input.endMCS[0]),
+        m_pendingTranslation.storedStrokeMode))
+    {
+        result.travelLimitRejected = true;
+        result.code = MotionFeedLineCode::GEOMETRY_REJECTED;
+        return false;
+    }
     const bool accepted = TryLineMove(workspace.rotaryAxes, workspace.targetPulse,
         result.xyzcuv.velocityPPS, workspace.accTime, workspace.decTime,
         BufferMode::ABORTING, MotionCommandPathMode::EXACT_STOP,
@@ -1827,7 +1869,8 @@ bool MotionCore::TryG01XYZCUVMoveTransactionalTail(
         m_g00ProducerQueueTailEpoch = MOTION_EXECUTION_EPOCH_INVALID;
         m_g00ProducerQueueTailOwnerLease = MotionOwnerLease{};
         m_g00ProducerQueueTailValidMask = 0U;
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch());
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(),
+            code == MotionFeedLineCode::CAPTURE_MISMATCH ? AlarmManager::GROUP_POST_ACCEPT_CAPTURE : AlarmManager::GROUP_POST_ACCEPT_STALE);
         RequestEmergencyStopAllAxes();
         return false;
     };

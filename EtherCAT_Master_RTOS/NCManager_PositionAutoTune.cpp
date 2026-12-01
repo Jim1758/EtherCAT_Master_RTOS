@@ -17,6 +17,29 @@
 #include <new>
 
 namespace {
+// Only the fault publication path performs this lookup. Each stage keeps its original alarm family.
+int TuneAlarmForReason(const char* reason, int family) noexcept {
+    if (!reason || !*reason) return family;
+    const char* prefix = nullptr;
+    switch (family) {
+    case AlarmManager::G_Code_Invalid_parameter: prefix = "TUNE_BLOCK_"; break;
+    case AlarmManager::PATH_EXECUTION_NOT_READY: prefix = "TUNE_ENTRY_"; break;
+    case AlarmManager::PATH_MOTION_NOT_ADMITTED: prefix = "TUNE_RUN_"; break;
+    default: return family;
+    }
+    struct Entry { const char* symbol; int code; int parent; };
+    static const Entry entries[] = {
+#define EDM_ALARM(symbol, code, parent, zh, en) { #symbol, AlarmManager::symbol, parent },
+#include "AuxiliaryNCAlarm.def"
+#undef EDM_ALARM
+    };
+    const std::size_t length = std::strlen(prefix);
+    for (const auto& entry : entries) {
+        if (entry.parent == family && std::strncmp(entry.symbol, prefix, length) == 0 &&
+            std::strcmp(entry.symbol + length, reason) == 0) return entry.code;
+    }
+    return family;
+}
 // TUNE03 FIX5: RtPrintf does not consume floating-point conversions. Format
 // NC-only diagnostics with the CRT, then submit one bounded string. Keeping
 // this out of line avoids adding its buffer to every NC caller's stack frame.
@@ -256,7 +279,7 @@ bool NCManager::ValidatePositionAutoTuneBlockSameThread(const NCBlock& block,int
         for(int i=MacroVariableRules::TuningResultFirst;i<=MacroVariableRules::TuningResultLast;++i)MacroSys.SetSysVar(i,0.0);
         MacroSys.SetSysVar(933,5.0);MacroSys.SetSysVar(905,100.0);MacroSys.SetSysVar(964,6.0);MacroSys.SetSysVar(901,6.0);
         TunePrintDiagnosticLine("[TUNE10] event=ADMISSION result=REJECT line=%d reason=%s motion=0 gainsChanged=0\n",line,reason);
-        AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter,line);m_state=NCState::ALARM;return false;
+        AlarmManager::GetInstance().Trigger(TuneAlarmForReason(reason, AlarmManager::G_Code_Invalid_parameter), line);m_state=NCState::ALARM;return false;
     }
     m_positionAutoTune->sourcePC=pc;m_positionAutoTune->sourceLine=line;return true;
 }
@@ -442,7 +465,7 @@ WaitConditionFunc NCManager::StartPositionAutoTuneSameThread(const NCBlock& bloc
     s.failed=true;s.done=true;s.active=false;s.phase=TunePhase::Done;
     std::snprintf(s.failure,sizeof(s.failure),"%s",reason?reason:"ADMISSION");PublishPositionAutoTuneSameThread();
     TunePrintDiagnosticLine("[TUNE10] event=ADMISSION result=REJECT line=%d reason=%s motion=0 gainsChanged=0\n",sourceLine,s.failure);
-    AlarmManager::GetInstance().Trigger(AlarmManager::PATH_EXECUTION_NOT_READY,sourceLine);m_state=NCState::ALARM;
+    AlarmManager::GetInstance().Trigger(TuneAlarmForReason(s.failure, AlarmManager::PATH_EXECUTION_NOT_READY), sourceLine);m_state=NCState::ALARM;
     return nullptr;
 }
 
@@ -546,7 +569,7 @@ void NCManager::AbortPositionAutoTuneSameThread(const char* reason,bool raiseAla
         // report a previous session's terminal recorder while waiting here.
         s.done=true;s.active=false;s.phase=TunePhase::Done;
         if(raiseAlarm&&!AlarmManager::GetInstance().HasAlarm()){
-            AlarmManager::GetInstance().Trigger(AlarmManager::PATH_EXECUTION_NOT_READY,s.sourceLine);m_state=NCState::ALARM;
+            AlarmManager::GetInstance().Trigger(TuneAlarmForReason(s.failure, AlarmManager::PATH_EXECUTION_NOT_READY), s.sourceLine, s.axis);m_state=NCState::ALARM;
         }
         printDiagnostic();
         TunePrintDiagnosticLine("[TUNE10] event=ADMISSION result=ABORT session=%llu reason=%s motion=0 gainsChanged=0\n",
@@ -560,7 +583,7 @@ void NCManager::AbortPositionAutoTuneSameThread(const char* reason,bool raiseAla
     TunePrintDiagnosticLine("[TUNE10] event=ABORT session=%llu axis=%d reason=%s returnToOrigin=0 resume=RESET_REQUIRED\n",
         static_cast<unsigned long long>(s.session),s.axis,s.failure);
     if(raiseAlarm&&!AlarmManager::GetInstance().HasAlarm()){
-        AlarmManager::GetInstance().Trigger(AlarmManager::PATH_MOTION_NOT_ADMITTED,s.sourceLine);m_state=NCState::ALARM;
+        AlarmManager::GetInstance().Trigger(TuneAlarmForReason(s.failure, AlarmManager::PATH_MOTION_NOT_ADMITTED), s.sourceLine, s.axis);m_state=NCState::ALARM;
     }
     PublishPositionAutoTuneSameThread();
 }
@@ -643,7 +666,7 @@ void NCManager::ServicePositionAutoTuneSameThread() noexcept {
             TunePrintDiagnosticLine("[TUNE10] event=ADMISSION result=REJECT session=%llu reason=%s motion=0 gainsChanged=0\n",
                 static_cast<unsigned long long>(s.session),s.failure);
             PublishPositionAutoTuneSameThread();
-            AlarmManager::GetInstance().Trigger(AlarmManager::PATH_EXECUTION_NOT_READY,s.sourceLine);m_state=NCState::ALARM;
+            AlarmManager::GetInstance().Trigger(TuneAlarmForReason(s.failure, AlarmManager::PATH_EXECUTION_NOT_READY), s.sourceLine, s.axis);m_state=NCState::ALARM;
             return;
         }
         const auto& axis=m_motion.GetAxisContext(s.axis);
@@ -709,7 +732,7 @@ void NCManager::ServicePositionAutoTuneSameThread() noexcept {
         if(!PositionAutoTune::PollJob(s.session,result))return;
         s.result=result;s.done=true;s.active=false;s.phase=TunePhase::Done;
         if(!result){s.failed=true;std::snprintf(s.failure,sizeof(s.failure),"WORKER_FAILED");
-            AlarmManager::GetInstance().Trigger(AlarmManager::PATH_EXECUTION_NOT_READY,s.sourceLine);m_state=NCState::ALARM;}
+            AlarmManager::GetInstance().Trigger(TuneAlarmForReason(s.failure, AlarmManager::PATH_EXECUTION_NOT_READY), s.sourceLine, s.axis);m_state=NCState::ALARM;}
         PublishPositionAutoTuneSameThread();return;
     }
     if(s.phase==TunePhase::Finish){

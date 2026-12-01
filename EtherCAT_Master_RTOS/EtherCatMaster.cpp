@@ -56,6 +56,7 @@ void EtherCatMaster::StopCyclicRuntime()
     // These callback-visible aliases stay valid until the PDO lease is drained.
     g_pdoOneShotTimerHandle = NULL;
     InterlockedExchange(&g_pdoOneShotStartupMode, 0);
+    if (m_NC) m_NC->CloseExecutionRecordAfterCallbacksStopped();
     if (hadTimers) RtPrintf("[CORE-CLOSE1] QUIESCENT pdo=0 plc=0 probe=0 cleanup=ALLOWED\n");
 }
 

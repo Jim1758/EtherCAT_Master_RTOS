@@ -1,6 +1,8 @@
 // BASE-PLANE-1. Plane-bearing G17/G18/G19 circles share one audited native producer.
 // New planes are exact-stop only; G17 queued/compensated contracts are unchanged.
 #include "NCManager.h"
+#include "NCOrdinaryGeometryAlarm.h"
+#include "NCOrdinaryBlockAlarm.h"
 #include "AlarmManager.h"
 #include "NCPathCoreRadiusArc.h"
 #include <cmath>
@@ -55,48 +57,8 @@ namespace
 NC_PATH_ARC_NOINLINE
 bool NCManager::IsPathCoreArcBlockShapeValid(const NCBlock& block, bool allowMissingFeed, int unitsMode, bool polar, int plane, bool allowPlanarPolarRadius, bool allowSparsePolarRadius) noexcept
 {
-    NCArcPlaneAxes axes{};
-    if (!TryGetNCArcPlaneAxes(plane, axes) || (plane != 17 && block.has('P'))) return false;
-    if (unitsMode != 20 && unitsMode != 21) return false;
-    const bool radiusFormat = block.has('R');
-    const double feedMMMin = block.has('F') ? NCTranslationLengthToMM(block.val('F'), unitsMode) : 0.0;
-    if (block.isEmpty || block.isGoto || !block.hasG ||
-        (block.gCode != 2 && block.gCode != 3) || block.gCount != 1 ||
-        block.gCodes[0] != block.gCode || block.mCount != 0 ||
-        (!radiusFormat && !block.has(axes.uCenter) && !block.has(axes.vCenter)) ||
-        (!block.has('F') && !allowMissingFeed) ||
-        (block.has('F') && (!std::isfinite(feedMMMin) ||
-            feedMMMin <= 0.0 || feedMMMin > 100.0))) return false;
-    // BASE-PLANE-20: sparse R syntax is explicitly requested by the
-    // G90 G17/G18/G19 G40 lane or the existing G18/G19 cutter lanes.
-    // G40 resolves from the accepted native tail;
-    // cutter resolves only from its proved NOMINAL contour. At least one
-    // authored endpoint word remains mandatory in either sparse lane.
-    // Mixed IJK, P and R full-circle inference are still rejected.
-    // This is syntax only, not a frozen-source or Motion ownership permit.
-    const bool planarPolarRadiusShape = allowPlanarPolarRadius && polar &&
-        IsNCArcPlaneCode(plane) &&
-        ((block.has(axes.uAddress) && block.has(axes.vAddress)) ||
-            (allowSparsePolarRadius && (block.has(axes.uAddress) || block.has(axes.vAddress))));
-    if (radiusFormat && ((polar && !planarPolarRadiusShape) || block.has('I') || block.has('J') || block.has('K') || block.has('P') ||
-        (!block.has(axes.uAddress) && !block.has(axes.vAddress)) || block.val('R') == 0.0)) return false;
-    for (int i = 0; i < 26; ++i)
-    {
-        if (!block.hasParam[i]) continue;
-        const char address = static_cast<char>('A' + i);
-        if (address != 'N' && address != 'F' && address != axes.uAddress && address != axes.vAddress &&
-            address != axes.uCenter && address != axes.vCenter && address != 'P' && address != 'R') return false;
-        if (!std::isfinite(block.val(address))) return false;
-        if ((address == axes.uAddress || (!polar && address == axes.vAddress) ||
-            address == axes.uCenter || address == axes.vCenter || address == 'R') &&
-            !std::isfinite(NCTranslationLengthToMM(block.val(address), unitsMode))) return false;
-    }
-    if (polar && block.has(axes.uAddress) && block.val(axes.uAddress) < 0.0) return false;
-    // P1 is this controller's explicit queued planar-transition request;
-    // EF: either endpoint word may be omitted; only both omitted is a full circle.
-    // P remains a queued transition request, not a turn count.
-    if (block.has('P') && block.val('P') != 1.0) return false;
-    return true;
+    return NCOrdinaryBlockAlarm::Arc(block, allowMissingFeed, unitsMode, polar, plane,
+        allowPlanarPolarRadius, allowSparsePolarRadius) == 0;
 }
 
 NC_PATH_ARC_NOINLINE
@@ -228,14 +190,11 @@ void NCManager::RejectPathCoreArcSameThread(std::uint32_t code, int alarmCode)
     {
         if (code == 3U || code == 4U) alarmCode = AlarmManager::PATH_EXECUTION_NOT_READY;
         else if (code == 5U) alarmCode = AlarmManager::PATH_GEOMETRY_INVALID;
-        else if (code == 6U)
-        {
-            if (m_pathArcMotion.receipt.code == MotionFeedArcCode::NOT_READY)
-                alarmCode = AlarmManager::PATH_EXECUTION_NOT_READY;
-            else if (m_pathArcMotion.receipt.code == MotionFeedArcCode::GEOMETRY_REJECTED)
-                alarmCode = AlarmManager::PATH_GEOMETRY_INVALID;
-            else alarmCode = AlarmManager::PATH_MOTION_NOT_ADMITTED;
-        }
+        else if (code == 6U) alarmCode = NCOrdinaryGeometryAlarm::Arc(m_pathArcMotion.receipt);
+    }
+    if (code == 6U && alarmCode == AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY && m_pathArcMotion.receipt.commandAccepted) {
+        if (m_pathArcMotion.receipt.code == MotionFeedArcCode::STALE_AFTER_ACCEPT) alarmCode = AlarmManager::GROUP_POST_ACCEPT_STALE;
+        else if (m_pathArcMotion.receipt.code == MotionFeedArcCode::CAPTURE_MISMATCH) alarmCode = AlarmManager::GROUP_POST_ACCEPT_CAPTURE;
     }
     RtPrintf("[PCORE-ALARM] alarm=%d unit=ARC run=%llu dispatch=%llu code=%u pc=%d line=%d producer=%u geometry=%u accepted=%u\n",
         alarmCode, static_cast<unsigned long long>(m_pathArc.run), static_cast<unsigned long long>(m_pathArc.dispatch),
@@ -261,19 +220,19 @@ void NCManager::RejectPathCoreArcSameThread(std::uint32_t code, int alarmCode)
 NC_PATH_ARC_NOINLINE
 WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
 {
-    if (!IsPathCoreArcBlockShapeValid(block, true, CoordSys.isInchMode ? 20 : 21,
-        CoordSys.isPolarCoordinateActive, CoordSys.activePlane, IsNCPolarRadiusArcNotationAllowed(CoordSys.activePlane, CoordSys.isAbsoluteMode,
-                CoordSys.isPolarCoordinateActive, CoordSys.toolRadiusMode),
-            IsNCPolarRadiusArcNotationAllowed(CoordSys.activePlane, CoordSys.isAbsoluteMode,
-                CoordSys.isPolarCoordinateActive, CoordSys.toolRadiusMode)))
+    const bool polarR = IsNCPolarRadiusArcNotationAllowed(CoordSys.activePlane, CoordSys.isAbsoluteMode,
+        CoordSys.isPolarCoordinateActive, CoordSys.toolRadiusMode);
+    const int shapeAlarm = NCOrdinaryBlockAlarm::Arc(block, true, CoordSys.isInchMode ? 20 : 21,
+        CoordSys.isPolarCoordinateActive, CoordSys.activePlane, polarR, polarR);
+    if (shapeAlarm)
     {
-        RejectPathCoreArcSameThread(2U, AlarmManager::G_Code_Invalid_parameter);
+        RejectPathCoreArcSameThread(2U, shapeAlarm);
         return nullptr;
     }
     NCArcPlaneAxes plane{};
     if (!TryGetNCArcPlaneAxes(CoordSys.activePlane, plane))
     {
-        RejectPathCoreArcSameThread(2U, AlarmManager::G_Code_Invalid_parameter);
+        RejectPathCoreArcSameThread(2U, AlarmManager::NC_FEED_PLANE_INVALID);
         return nullptr;
     }
     const unsigned planeSlots[2] = { plane.u, plane.v };
@@ -295,7 +254,7 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
     if ((cutter && !IsCutterContourBlockShapeValid(block, CoordSys.isInchMode ? 20 : 21, CoordSys.activePlane, CoordSys.isPolarCoordinateActive, CoordSys.isAbsoluteMode ? 90 : 91)) ||
         m_cutterLine.leadOutRequired)
     {
-        RejectPathCoreArcSameThread(2U, AlarmManager::G_Code_Invalid_parameter);
+        RejectPathCoreArcSameThread(2U, m_cutterLine.leadOutRequired ? AlarmManager::NC_ARC_CUTTER_LEADOUT : AlarmManager::NC_CUTTER_ARC_SHAPE);
         return nullptr;
     }
     const bool queued = m_cncFeed.selected && block.has('P');
@@ -306,21 +265,10 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
         RejectPathCoreArcSameThread(3U, AlarmManager::G_Code_Invalid_parameter);
         return nullptr;
     }
-    if (!m_pathArc.armed || m_pathArc.pending || m_pathFeed.pending || m_state != NCState::RUN ||
-        m_mode != NCOperationMode::MEMORY || m_isG66Active || !m_macroStack.empty() || Homing.IsActive() ||
-        !IsPathCoreArcConfigurationValid() || AlarmManager::GetInstance().HasAlarm() ||
-        m_currentExecutingBlockDispatchId == NC_BLOCK_DISPATCH_ID_INVALID ||
-        m_pathArc.dispatch != m_currentExecutingBlockDispatchId ||
-        !m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease) ||
-        m_motion.HasPendingSafetyOrRecoveryRequests() ||
-        (!buffered && (!m_motion.IsGroupDone() || m_motion.GetCommandIngressSize() != 0U ||
-            m_motion.GetCommandReplaySize() != 0U)))
+    const int readinessAlarm = OrdinaryFeedReadinessAlarm(true, buffered);
+    if (readinessAlarm)
     {
-        // Preserve the original admission failure and stop path. Only its
-        // operator alarm differs when this permit was revoked by a taken GOTO.
-        RejectPathCoreArcSameThread(3U,
-            (!m_pathArc.armed && m_pathArc.invalidatedByGoto) ?
-                AlarmManager::PATH_INVALIDATED_BY_GOTO : AlarmManager::G_Code_Invalid_parameter);
+        RejectPathCoreArcSameThread(3U, readinessAlarm);
         return nullptr;
     }
     // Selected candidates retain their resolved source and F provenance.
@@ -328,7 +276,7 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
     if (queued) m_pathArc.capturedFeed = m_cncFeed.candidateFeed;
     else if (!CaptureCncFeedValueSameThread(block, m_pathArc.capturedFeed))
     {
-        RejectPathCoreArcSameThread(2U, AlarmManager::G_Code_Invalid_parameter);
+        RejectPathCoreArcSameThread(2U, AlarmManager::NC_FEED_UNAVAILABLE);
         return nullptr;
     }
     if (!IsCncFeedValueCurrentSameThread(m_pathArc.capturedFeed))
@@ -366,7 +314,7 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
     m_pathArcCenterOffset[1U] = rotatedJ;
     if (!rotated)
     {
-        RejectPathCoreArcSameThread(5U, AlarmManager::G_Code_Invalid_parameter);
+        RejectPathCoreArcSameThread(5U, AlarmManager::NC_ARC_CENTER_TRANSFORM);
         return nullptr;
     }
     for (unsigned component = 0U; component < 2U; ++component)
@@ -412,7 +360,7 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
             sourceEndpointAxisMask, block.val(plane.uAddress), block.val(plane.vAddress), block.val('R'),
             block.gCode == 2 ? -1 : 1, native))
         {
-            RejectPathCoreArcSameThread(5U, AlarmManager::PATH_GEOMETRY_INVALID);
+            RejectPathCoreArcSameThread(5U, AlarmManager::NC_ARC_POLAR_ENDPOINT);
             return nullptr;
         }
         std::memcpy(m_pathArcCandidate.data(), native.endMCS, sizeof(native.endMCS));
@@ -429,7 +377,7 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
     {
         if (!PreviewCutterPolarEndpointSameThread(block, m_pathArcCandidate))
         {
-            RejectPathCoreArcSameThread(5U, AlarmManager::PATH_GEOMETRY_INVALID);
+            RejectPathCoreArcSameThread(5U, AlarmManager::NC_ARC_CUTTER_POLAR);
             return nullptr;
         }
         // Authored polar presence is not native motion selection. Both axes
@@ -442,7 +390,7 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
     {
         if (!PreviewCutterIncrementalEndpointSameThread(block, m_pathArcCandidate))
         {
-            RejectPathCoreArcSameThread(5U, AlarmManager::PATH_GEOMETRY_INVALID);
+            RejectPathCoreArcSameThread(5U, AlarmManager::NC_ARC_CUTTER_INC);
             return nullptr;
         }
         // An omitted author delta is NOT an unselected physical axis: the
@@ -458,7 +406,7 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
         // and source identity are checked before any Motion submission.
         if (!PreviewCutterAbsoluteEndpointSameThread(block, m_pathArcCandidate))
         {
-            RejectPathCoreArcSameThread(5U, AlarmManager::PATH_GEOMETRY_INVALID);
+            RejectPathCoreArcSameThread(5U, AlarmManager::NC_ARC_CUTTER_ABS);
             return nullptr;
         }
         m_pathArcProgrammed[plane.u] = m_pathArcProgrammed[plane.v] = true;
@@ -467,7 +415,7 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
     if (cutter && !BuildCutterContourSameThread(block, m_pathArc.sourcePC, m_pathArc.run,
         m_pathArc.cache, m_pathArc.dispatch, m_pathArcCandidate, m_pathArcCenterOffset, direction))
     {
-        RejectPathCoreArcSameThread(5U, AlarmManager::G_Code_Invalid_parameter);
+        RejectPathCoreArcSameThread(5U, AlarmManager::NC_ARC_CUTTER_CONTOUR);
         return nullptr;
     }
     // BASE-PLANE-10: cutter full-circle classification comes only from
@@ -490,11 +438,15 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
         // The resulting centre offset must not pass through the affine map again.
         const double signedRadiusMM = NCTranslationLengthToMM(block.val('R'), arcSource.unitsMode) *
             (arcSource.scalingMode == 51 ? arcSource.scalingFactor : 1.0);
+        NCPathRadiusArcFailure radiusFailure{};
         if (!TryResolveNCPathRadiusArcCenter(CoordSys.commandedMCS[plane.u], CoordSys.commandedMCS[plane.v],
             m_pathArcCandidate[plane.u], m_pathArcCandidate[plane.v], signedRadiusMM, direction,
-            m_pathArcCenterOffset[0], m_pathArcCenterOffset[1]))
+            m_pathArcCenterOffset[0], m_pathArcCenterOffset[1], &radiusFailure))
         {
-            RejectPathCoreArcSameThread(5U, AlarmManager::PATH_GEOMETRY_INVALID);
+            const int alarm = radiusFailure == NCPathRadiusArcFailure::ChordExceedsDiameter ?
+                AlarmManager::NC_ARC_R_TOO_SMALL : (radiusFailure == NCPathRadiusArcFailure::CoincidentEndpoints ?
+                    AlarmManager::NC_ARC_R_SAME_ENDPOINT : AlarmManager::NC_ARC_R_SOLVER);
+            RejectPathCoreArcSameThread(5U, alarm);
             return nullptr;
         }
     }

@@ -116,7 +116,12 @@ namespace GCodeHandlers
             axes, nativeTargets, profileCode, nc->CoordSys.commandedMCS))
         {
             if (!AlarmManager::GetInstance().HasAlarm())
-                AlarmManager::GetInstance().Trigger(AlarmManager::PATH_EXECUTION_NOT_READY);
+            {
+                int code = AlarmManager::PATH_EXECUTION_NOT_READY;
+                if (profileCode == 7) code = AlarmManager::G07_POSITION_REQUEST_REJECTED;
+                if (profileCode == 161) code = AlarmManager::G161_POSITION_REQUEST_REJECTED;
+                AlarmManager::GetInstance().Trigger(code);
+            }
             nc->ChangeState(NCState::HOLD);
             return nullptr;
         }

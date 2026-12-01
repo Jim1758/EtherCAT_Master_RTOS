@@ -43,6 +43,24 @@ AlarmManager& AlarmManager::GetInstance() {
     return s_instance;
 }
 
+int AlarmManager::ParentCode(int code) noexcept
+{
+    switch (code) {
+#define EDM_ALARM(symbol, id, parent, zh, en) case id: return parent;
+#include "EDMAdmissionAlarm.def"
+#include "EDMRuntimeAlarm.def"
+#include "MotionIntegrityAlarm.def"
+#include "OrdinaryNCAlarm.def"
+#include "EDMConfigAlarm.def"
+#include "CollisionInputAlarm.def"
+#include "G80Alarm.def"
+#include "AuxiliaryNCAlarm.def"
+#include "ProgramControlAlarm.def"
+#undef EDM_ALARM
+    default: return code;
+    }
+}
+
 void AlarmManager::Trigger(int code, int lineNo, int axisIndex) {
     // One RMW declares the intent before any Alarm image mutation.  The low
     // 31-bit active count is intentionally enormous relative to the fixed

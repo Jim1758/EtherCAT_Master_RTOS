@@ -21,6 +21,7 @@
 #include "EtherCatP64DeferredDiagnostics.h" // DC-DIAG.2 - P64 numeric event handoff
 #include "EDM144RuntimeTiming.h"
 #include "EDM174CommunicationTrace.h"
+#include "EtherCatPdoExchangeTrace.h"
 #include "EDM174G76LeafTiming.h"
 #include "HMI_Bridge.h"    // 🌟 1. 引入橋接器
 #include "AlarmManager.h"
@@ -5725,7 +5726,7 @@ namespace
         static bool policyLogged = false;
         if (!policyLogged)
         {
-            RtPrintf("[G01-PDO] event=POLICY_READY scope=EDM_PROCESS key=Communication.MaxMissedPdoCycles unit=CONSECUTIVE_EMPTY_RX trip=COUNT_GT_LIMIT zeroConfirmMinMs=50 dataError=STOP persistentLoss=GLOBAL_ESTOP\n");
+            RtPrintf("[G01-PDO] event=POLICY_READY scope=EDM_PROCESS key=Communication.MaxMissedPdoCycles unit=CONSECUTIVE_RETRYABLE_PDO_MISSES trip=COUNT_GT_LIMIT zeroConfirmMinMs=50 dataError=STOP persistentLoss=GLOBAL_ESTOP\n");
             policyLogged = true;
             return;
         }
@@ -5779,6 +5780,22 @@ namespace
             value.cycle.retreatMode, static_cast<unsigned>(fault.valid ? fault.phaseBeforeFault : value.cycle.phase),
             static_cast<unsigned>(fault.valid ? fault.returnGapWorkBeforeFault : value.returnGapMachiningActive),
             MotionG76SphereInputGateName(fault.gate));
+        if (value.transportPauseCount != pauses && value.transportPauseTick) {
+            EtherCatPdoExchangeTrace exchange{};
+            if (TryReadEtherCatPdoExchangeTrace(value.transportPauseTick, exchange)) {
+                RtPrintf("[G01-PDO] event=MISS_CAPTURE session=%llu tick=%llu stage=%s detail=%u "
+                    "lrw=%d/%d dc=%d cleanEmptyProved=%u missProofFlags=0x%X nicError=0x%08X\n",
+                    static_cast<unsigned long long>(value.session),
+                    static_cast<unsigned long long>(value.transportPauseTick),
+                    EtherCatPdoExchangeStageName(exchange.stage), exchange.detail, exchange.lrw,
+                    exchange.expectedLrw, exchange.dcWkc, exchange.cleanEmpty ? 1U : 0U,
+                    exchange.missProofFlags, exchange.nicError);
+            } else {
+                RtPrintf("[G01-PDO] event=MISS_CAPTURE session=%llu tick=%llu stage=UNOBSERVED\n",
+                    static_cast<unsigned long long>(value.session),
+                    static_cast<unsigned long long>(value.transportPauseTick));
+            }
+        }
         pauses = value.transportPauseCount; resumeTick = value.transportResumeTick;
         paused = value.transportPaused; terminal = value.terminal;
         retries = value.transportRetryCount; retryPolls = 0U;

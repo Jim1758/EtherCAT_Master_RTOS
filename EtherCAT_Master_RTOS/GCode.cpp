@@ -3,6 +3,7 @@
 #include "EtherCatMaster.h"
 #include "GlobalConfig.h"   // 如果你有用到 DEBUG_PRINT 等功能
 #include "AlarmManager.h"
+#include "NCProgramControlAlarm.h"
 #include "SHMManager.h"
 #include <cmath>
 #include <cstring>
@@ -24,10 +25,10 @@ namespace GCodeHandlers
             return valid && nc->CoordSys.IsToolRadiusSelectionSupported(mode, dCode);
         }
 
-        void RejectCutterParameter(NCManager* nc, const char* reason)
+        void RejectCutterParameter(NCManager* nc, const char* reason,int alarm)
         {
             RtPrintf("[CUTTER][REJECT] reason=%s beforeCommit=1\n", reason);
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(alarm);
             if (nc != nullptr) nc->ChangeState(NCState::HOLD);
         }
     }
@@ -132,7 +133,7 @@ namespace GCodeHandlers
                 !nc->CoordSys.IsToolLengthSelectionSupported(toolMode, hCode))
             {
                 RtPrintf("[TOOL][REJECT] g=%d reason=H_SELECTION beforeCommit=1\n", block.gCode);
-                AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+                AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::ToolLength(block.gCode,block,AlarmManager::NCP_H_TABLE));
                 nc->ChangeState(NCState::HOLD);
                 return nullptr;
             }
@@ -155,10 +156,11 @@ namespace GCodeHandlers
         {
             bool fields[8] = {};
             double targets[8] = {};
-            if (!nc->CoordSys.TryDecodeG92Origin(block, nc, fields, targets))
+            int alarm=AlarmManager::NONE;
+            if (!nc->CoordSys.TryDecodeG92Origin(block, nc, fields, targets,&alarm))
             {
                 RtPrintf("[ORIGIN][REJECT] g=92 reason=INPUT_OR_FRAME beforeCommit=1\n");
-                AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+                AlarmManager::GetInstance().Trigger(alarm);
                 nc->ChangeState(NCState::HOLD);
                 return nullptr;
             }
@@ -209,7 +211,7 @@ namespace GCodeHandlers
                 std::isfinite(radiusMM) && radiusMM >= 0.0;
             if (!valid)
             {
-                RejectCutterParameter(nc, "TABLE_SYNTAX");
+                RejectCutterParameter(nc, "TABLE_SYNTAX",NCProgramControlAlarm::RadiusTable(block,nc->CoordSys));
                 return [](NCManager*) { return true; };
             }
             const int dCode = static_cast<int>(row);
@@ -224,7 +226,7 @@ namespace GCodeHandlers
             writeFields, writeValues))
         {
             RtPrintf("[TOOL][REJECT] g=10 reason=TABLE_INPUT beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::ToolTable(block,nc->CoordSys));
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return true; };
         }
@@ -243,7 +245,7 @@ namespace GCodeHandlers
         {
             RtPrintf("[COORD-SAVE][BASE51] source=G10 P=%d result=FAILED ramRetained=1 retryRequired=1\n",
                 arrayIndex + 1);
-            AlarmManager::GetInstance().Trigger(AlarmManager::COORDINATE_SAVE_FAILED);
+            AlarmManager::GetInstance().Trigger(AlarmManager::NCP_TOOL_TABLE_SAVE);
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return false; };
         }
@@ -265,7 +267,7 @@ namespace GCodeHandlers
         if (!nc->CoordSys.TryDecodeWorkTableWrite(block, arrayIndex, writeFields, writeValues))
         {
             RtPrintf("[WORK][REJECT] g=160 reason=TABLE_INPUT beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::WorkTable(block,nc->CoordSys));
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return true; };
         }
@@ -275,7 +277,7 @@ namespace GCodeHandlers
         {
             RtPrintf("[COORD-SAVE][BASE51] source=G160 P=%d result=FAILED ramRetained=1\n",
                 arrayIndex + 1);
-            AlarmManager::GetInstance().Trigger(AlarmManager::COORDINATE_SAVE_FAILED);
+            AlarmManager::GetInstance().Trigger(AlarmManager::NCP_WORK_TABLE_SAVE);
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return false; };
         }
@@ -292,7 +294,7 @@ namespace GCodeHandlers
         // 1. 防呆：G68 必須包含 R (角度)
         if (!block.has('R') || !std::isfinite(block.val('R'))) {
             RtPrintf("[ROTATION][REJECT] reason=ANGLE_REQUIRED beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::Rotation(block,true));
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return true; };
         }
@@ -358,7 +360,7 @@ namespace GCodeHandlers
         if (!valid)
         {
             RtPrintf("[WORK][REJECT] g=168 reason=W_SELECTION_OR_SYNTAX beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::Work(168,block,AlarmManager::NCP_W_SHAPE));
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return true; };
         }
@@ -382,7 +384,7 @@ namespace GCodeHandlers
         if (!TryDecodeNCWorkSelection(169, block.has('W'), block.val('W'), workMode, wCode))
         {
             RtPrintf("[WORK][REJECT] g=169 reason=W_SELECTION beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(AlarmManager::NCP_W_CANCEL);
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return true; };
         }
@@ -434,7 +436,7 @@ namespace GCodeHandlers
         if (!DecodeScaleMirrorBlock(block, nc, 51, center, selected, factor))
         {
             RtPrintf("[SCALE-MIRROR][REJECT] g=51 reason=XYZ_P_SYNTAX beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::Affine(51,block,nc->CoordSys.IsTranslationRunBound()));
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return true; };
         }
@@ -449,7 +451,7 @@ namespace GCodeHandlers
         if (!DecodeScaleMirrorBlock(block, nc, 50, values, selected, factor))
         {
             RtPrintf("[SCALE-MIRROR][REJECT] g=50 reason=SYNTAX beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::Affine(50,block,nc->CoordSys.IsTranslationRunBound()));
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return true; };
         }
@@ -464,7 +466,7 @@ namespace GCodeHandlers
         if (!DecodeScaleMirrorBlock(block, nc, 151, center, selected, factor))
         {
             RtPrintf("[SCALE-MIRROR][REJECT] g=151 reason=XYZ_SYNTAX beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::Affine(151,block,nc->CoordSys.IsTranslationRunBound()));
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return true; };
         }
@@ -479,7 +481,7 @@ namespace GCodeHandlers
         if (!DecodeScaleMirrorBlock(block, nc, 150, values, selected, factor))
         {
             RtPrintf("[SCALE-MIRROR][REJECT] g=150 reason=XYZ_SYNTAX beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::Affine(150,block,nc->CoordSys.IsTranslationRunBound()));
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return true; };
         }
@@ -502,7 +504,7 @@ namespace GCodeHandlers
         if (!ValidatePolarSelectionBlock(block, 16))
         {
             RtPrintf("[POLAR][REJECT] g=16 reason=STANDALONE_SYNTAX beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(AlarmManager::NCP_POLAR_ENABLE);
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return true; };
         }
@@ -514,7 +516,7 @@ namespace GCodeHandlers
         if (!ValidatePolarSelectionBlock(block, 15))
         {
             RtPrintf("[POLAR][REJECT] g=15 reason=STANDALONE_SYNTAX beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(AlarmManager::NCP_POLAR_CANCEL);
             nc->ChangeState(NCState::HOLD);
             return [](NCManager*) { return true; };
         }
@@ -528,7 +530,7 @@ namespace GCodeHandlers
     WaitConditionFunc Handle_G41(const NCBlock& block, NCManager* nc) {
         int mode = 40, dCode = 0;
         if (!DecodeCutterSelector(block, nc, 41, mode, dCode))
-            RejectCutterParameter(nc, "D_SELECTION");
+            RejectCutterParameter(nc, "D_SELECTION",NCProgramControlAlarm::Cutter(41,block));
         else nc->CoordSys.SetToolRadiusCompensation(mode, dCode, nc);
         return [](NCManager*) { return true; };
     }
@@ -536,7 +538,7 @@ namespace GCodeHandlers
     WaitConditionFunc Handle_G42(const NCBlock& block, NCManager* nc) {
         int mode = 40, dCode = 0;
         if (!DecodeCutterSelector(block, nc, 42, mode, dCode))
-            RejectCutterParameter(nc, "D_SELECTION");
+            RejectCutterParameter(nc, "D_SELECTION",NCProgramControlAlarm::Cutter(42,block));
         else nc->CoordSys.SetToolRadiusCompensation(mode, dCode, nc);
         return [](NCManager*) { return true; };
     }
@@ -547,7 +549,7 @@ namespace GCodeHandlers
     WaitConditionFunc Handle_G40(const NCBlock& block, NCManager* nc) {
         int mode = 40, dCode = 0;
         if (!TryDecodeNCToolRadiusSelection(40, block.has('D'), block.val('D'), mode, dCode))
-            RejectCutterParameter(nc, "CANCEL_SELECTION");
+            RejectCutterParameter(nc, "CANCEL_SELECTION",AlarmManager::NCP_D_CANCEL);
         else nc->CoordSys.CancelToolRadiusCompensation(nc);
         return [](NCManager*) { return true; };
     }

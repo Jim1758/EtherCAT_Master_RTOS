@@ -1,10 +1,14 @@
 // BX / Path Core V2-01. G01 is a distinct feed producer, not a G00 override.
+#include "G76BatchReceiptAlarm.h"
 #include "NCManager.h"
+#include "NCOrdinaryGeometryAlarm.h"
+#include "NCOrdinaryBlockAlarm.h"
 #include "EDMManualGapZConfig.h"
 #include "NCFinishPolicy.h"
 #include "NCMachiningTimePolicy.h"
 #include "NCEDMCoordinatedLineSource384.h"
 #include "NCG76TimedP11Source.h"
+#include "NCG76PhysicalGapAdmission.h"
 #include "NCG76StartDiagnostic.h"
 #include "NCG76DiagnosticPrint.h"
 #include "AlarmManager.h"
@@ -400,11 +404,11 @@ void NCManager::ClearCncModalFeedSameThread() noexcept
 }
 
 NC_PATH_FEED_NOINLINE
-bool NCManager::IsCncFeedValueCurrentSameThread(const CncFeedValueSnapshot& snapshot, bool physicalG76) const noexcept
+bool NCManager::IsCncFeedValueCurrentSameThread(const CncFeedValueSnapshot& snapshot, bool physicalEdm) const noexcept
 {
-    // Only a current physical G76 block may author a feed outside the ordinary
-    // CNC range. A later modal reader still validates against its own range.
-    const double maximum = physicalG76 && snapshot.programmed ? NCG76Sphere::MaximumNativeFeedMmMin : 100.0;
+    // The extended range belongs to an explicitly programmed physical EDM cap.
+    // Each subsequent modal reader still uses its own admission contract.
+    const double maximum = NCG76SphereCycle::MaximumAuthoredFeedMmMin(physicalEdm && snapshot.programmed);
     if (!snapshot.valid || !std::isfinite(snapshot.feedMMMin) ||
         snapshot.feedMMMin <= 0.0 || snapshot.feedMMMin > maximum ||
         snapshot.run == 0ULL || snapshot.run != m_pathCoreLiveBookkeeping.currentRunToken ||
@@ -429,7 +433,7 @@ bool NCManager::IsCncFeedValueCurrentSameThread(const CncFeedValueSnapshot& snap
 
 NC_PATH_FEED_NOINLINE
 bool NCManager::CaptureCncFeedValueSameThread(const NCBlock& block,
-    CncFeedValueSnapshot& snapshot, bool physicalG76) const noexcept
+    CncFeedValueSnapshot& snapshot, bool physicalEdm) const noexcept
 {
     snapshot = CncFeedValueSnapshot{};
     if (block.has('F'))
@@ -448,7 +452,9 @@ bool NCManager::CaptureCncFeedValueSameThread(const NCBlock& block,
         snapshot = m_cncModalFeed;
         snapshot.programmed = false;
     }
-    return IsCncFeedValueCurrentSameThread(snapshot, physicalG76 && block.hasG && block.gCode == 76);
+    const bool physicalEdmBlock = physicalEdm && block.hasG && block.gCount == 1 &&
+        (block.gCode == 1 || block.gCode == 2 || block.gCode == 3 || block.gCode == 76);
+    return IsCncFeedValueCurrentSameThread(snapshot, physicalEdmBlock);
 }
 
 NC_PATH_FEED_NOINLINE
@@ -503,31 +509,7 @@ bool NCManager::IsPathCoreBasePlaneLinearBlockShapeValid(const NCBlock& block,
 NC_PATH_FEED_NOINLINE
 bool NCManager::IsPathCoreFeedBlockShapeValid(const NCBlock& block, bool allowMissingFeed, int unitsMode, bool polar, int plane) noexcept
 {
-    NCArcPlaneAxes basis{};
-    if (!TryGetNCArcPlaneAxes(plane, basis) || (plane != 17 && block.has('Q'))) return false;
-    if (unitsMode != 20 && unitsMode != 21) return false;
-    const double feedMMMin = block.has('F') ? NCTranslationLengthToMM(block.val('F'), unitsMode) : 0.0;
-    const double toleranceMM = block.has('Q') ? NCTranslationLengthToMM(block.val('Q'), unitsMode) : 0.0;
-    if (block.isEmpty || block.isGoto || !block.hasG || block.gCode != 1 ||
-        block.gCount != 1 || block.gCodes[0] != 1 || block.mCount != 0 ||
-        (!block.has('F') && !allowMissingFeed) ||
-        (block.has('F') && (!std::isfinite(feedMMMin) ||
-            feedMMMin <= 0.0 || feedMMMin > 100.0)) ||
-        !(block.has('X') || block.has('Y') || block.has('Z'))) return false;
-    for (int i = 0; i < 26; ++i)
-    {
-        if (!block.hasParam[i]) continue;
-        const char address = static_cast<char>('A' + i);
-        if (address != 'N' && address != 'F' && address != 'X' && address != 'Y' && address != 'Z' && address != 'Q') return false;
-        if (!std::isfinite(block.val(address))) return false;
-        if ((address == 'X' || address == 'Y' || address == 'Z') &&
-            (!polar || address != basis.vAddress) &&
-            !std::isfinite(NCTranslationLengthToMM(block.val(address), unitsMode))) return false;
-    }
-    if (polar && block.has(basis.uAddress) && block.val(basis.uAddress) < 0.0) return false;
-    if (block.has('Q') && (!block.has('X') || !block.has('Y') || block.has('Z') ||
-        !std::isfinite(toleranceMM) || toleranceMM < 0.0001 || toleranceMM > 1.0)) return false;
-    return true;
+    return NCOrdinaryBlockAlarm::Line(block, allowMissingFeed, unitsMode, polar, plane) == 0;
 }
 
 NC_PATH_FEED_NOINLINE
@@ -547,9 +529,43 @@ bool NCManager::IsCutterContourEndAllowedSameThread(int sourceLine)
 {
     if (CoordSys.toolRadiusMode == 40 && !m_cutterLine.leadOutRequired) return true;
     RtPrintf("[CUTTER][REJECT] reason=INCOMPLETE_CONTOUR_EOF line=%d beforeCommit=1\n", sourceLine);
-    AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter, sourceLine);
+    AlarmManager::GetInstance().Trigger(AlarmManager::NC_CUTTER_CONTOUR_EOF, sourceLine);
     ChangeState(NCState::ALARM);
     return false;
+}
+
+// The two ordinary feed producers share the same ordered admission checks.
+// Evaluate each live condition once, at the point where it can reject a block.
+NC_PATH_FEED_NOINLINE
+int NCManager::OrdinaryFeedReadinessAlarm(bool arc, bool buffered) noexcept
+{
+    if (!(arc ? m_pathArc.armed : m_pathFeed.armed))
+    {
+        if (arc ? m_pathArc.invalidatedByGoto : m_pathFeed.invalidatedByGoto)
+            return AlarmManager::PATH_INVALIDATED_BY_GOTO;
+        return AlarmManager::NC_PATH_PERMIT_ABSENT;
+    }
+    if (arc && m_pathArc.pending) return AlarmManager::NC_PATH_ARC_PENDING;
+    if (m_pathFeed.pending) return AlarmManager::NC_PATH_LINE_PENDING;
+    if (m_state != NCState::RUN) return AlarmManager::NC_PATH_NOT_RUNNING;
+    if (m_mode != NCOperationMode::MEMORY) return AlarmManager::NC_PATH_NOT_MEMORY;
+    if (m_isG66Active) return AlarmManager::NC_PATH_MODAL_MACRO;
+    if (!m_macroStack.empty()) return AlarmManager::NC_PATH_MACRO_STACK;
+    if (Homing.IsActive()) return AlarmManager::NC_PATH_HOMING;
+    if (!(arc ? IsPathCoreArcConfigurationValid() : IsPathCoreFeedConfigurationValid()))
+        return AlarmManager::NC_PATH_CONFIG;
+    if (AlarmManager::GetInstance().HasAlarm()) return AlarmManager::NC_PATH_ALARM_ACTIVE;
+    if (m_currentExecutingBlockDispatchId == NC_BLOCK_DISPATCH_ID_INVALID) return AlarmManager::NC_PATH_DISPATCH_ABSENT;
+    if ((arc ? m_pathArc.dispatch : m_pathFeed.dispatch) != m_currentExecutingBlockDispatchId) return AlarmManager::NC_PATH_DISPATCH_CHANGED;
+    if (!m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease)) return AlarmManager::NC_PATH_OWNER_STALE;
+    if (m_motion.HasPendingSafetyOrRecoveryRequests()) return AlarmManager::NC_PATH_RECOVERY_PENDING;
+    if (!buffered)
+    {
+        if (!m_motion.IsGroupDone()) return AlarmManager::NC_PATH_GROUP_BUSY;
+        if (m_motion.GetCommandIngressSize() != 0U) return AlarmManager::NC_PATH_INGRESS_BUSY;
+        if (m_motion.GetCommandReplaySize() != 0U) return AlarmManager::NC_PATH_REPLAY_BUSY;
+    }
+    return 0;
 }
 
 NC_PATH_FEED_NOINLINE
@@ -722,16 +738,11 @@ void NCManager::RejectPathCoreFeedSameThread(std::uint32_t code, int alarmCode)
     {
         if (code == 3U || code == 4U) alarmCode = AlarmManager::PATH_EXECUTION_NOT_READY;
         else if (code == 5U) alarmCode = AlarmManager::PATH_GEOMETRY_INVALID;
-        else if (code == 6U)
-        {
-            if (m_pathFeedMotion.receipt.travelLimitRejected)
-                alarmCode = AlarmManager::PROGRAMMED_OVER_TRAVEL;
-            else if (m_pathFeedMotion.receipt.code == MotionFeedLineCode::NOT_READY)
-                alarmCode = AlarmManager::PATH_EXECUTION_NOT_READY;
-            else if (m_pathFeedMotion.receipt.code == MotionFeedLineCode::GEOMETRY_REJECTED)
-                alarmCode = AlarmManager::PATH_GEOMETRY_INVALID;
-            else alarmCode = AlarmManager::PATH_MOTION_NOT_ADMITTED;
-        }
+        else if (code == 6U) alarmCode = NCOrdinaryGeometryAlarm::Line(m_pathFeedMotion.receipt);
+    }
+    if (code == 6U && alarmCode == AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY && m_pathFeedMotion.receipt.commandAccepted) {
+        if (m_pathFeedMotion.receipt.code == MotionFeedLineCode::STALE_AFTER_ACCEPT) alarmCode = AlarmManager::GROUP_POST_ACCEPT_STALE;
+        else if (m_pathFeedMotion.receipt.code == MotionFeedLineCode::CAPTURE_MISMATCH) alarmCode = AlarmManager::GROUP_POST_ACCEPT_CAPTURE;
     }
     RtPrintf("[PCORE-ALARM] alarm=%d unit=FEED run=%llu dispatch=%llu code=%u pc=%d line=%d producer=%u geometry=%u accepted=%u\n",
         alarmCode, static_cast<unsigned long long>(m_pathFeed.run), static_cast<unsigned long long>(m_pathFeed.dispatch),
@@ -1857,7 +1868,7 @@ WaitConditionFunc NCManager::StartPathCoreFeedSameThread(const NCBlock& block)
         !IsCutterContourBlockShapeValid(block, CoordSys.isInchMode ? 20 : 21, CoordSys.activePlane, CoordSys.isPolarCoordinateActive, CoordSys.isAbsoluteMode ? 90 : 91))
     {
         RtPrintf("[CUTTER][REJECT] reason=FULL_PLANE_LINE_REQUIRED beforeSubmit=1\n");
-        RejectPathCoreFeedSameThread(2U, AlarmManager::G_Code_Invalid_parameter);
+        RejectPathCoreFeedSameThread(2U, AlarmManager::NC_CUTTER_LINE_SHAPE);
         return nullptr;
     }
     const bool queued = m_cncFeed.selected;
@@ -1868,21 +1879,10 @@ WaitConditionFunc NCManager::StartPathCoreFeedSameThread(const NCBlock& block)
         RejectCncFeedSameThread("SUBMIT_SCOPE", m_pathFeed.sourceLine);
         return nullptr;
     }
-    if (!m_pathFeed.armed || m_pathFeed.pending || m_state != NCState::RUN ||
-        m_mode != NCOperationMode::MEMORY || m_isG66Active || !m_macroStack.empty() || Homing.IsActive() ||
-        !IsPathCoreFeedConfigurationValid() || AlarmManager::GetInstance().HasAlarm() ||
-        m_currentExecutingBlockDispatchId == NC_BLOCK_DISPATCH_ID_INVALID ||
-        m_pathFeed.dispatch != m_currentExecutingBlockDispatchId ||
-        !m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease) ||
-        m_motion.HasPendingSafetyOrRecoveryRequests() ||
-        (!buffered && (!m_motion.IsGroupDone() || m_motion.GetCommandIngressSize() != 0U ||
-            m_motion.GetCommandReplaySize() != 0U)))
+    const int readinessAlarm = OrdinaryFeedReadinessAlarm(false, buffered);
+    if (readinessAlarm)
     {
-        // Preserve the original admission failure and stop path. Only its
-        // operator alarm differs when this permit was revoked by a taken GOTO.
-        RejectPathCoreFeedSameThread(3U,
-            (!m_pathFeed.armed && m_pathFeed.invalidatedByGoto) ?
-                AlarmManager::PATH_INVALIDATED_BY_GOTO : AlarmManager::G_Code_Invalid_parameter);
+        RejectPathCoreFeedSameThread(3U, readinessAlarm);
         return nullptr;
     }
     // Selected candidates retain their resolved source and F provenance.
@@ -1890,7 +1890,7 @@ WaitConditionFunc NCManager::StartPathCoreFeedSameThread(const NCBlock& block)
     if (queued) m_pathFeed.capturedFeed = m_cncFeed.candidateFeed;
     else if (!CaptureCncFeedValueSameThread(block, m_pathFeed.capturedFeed))
     {
-        RejectPathCoreFeedSameThread(2U, AlarmManager::G_Code_Invalid_parameter);
+        RejectPathCoreFeedSameThread(2U, AlarmManager::NC_FEED_UNAVAILABLE);
         return nullptr;
     }
     if (!IsCncFeedValueCurrentSameThread(m_pathFeed.capturedFeed))
@@ -2053,7 +2053,7 @@ WaitConditionFunc NCManager::StartPathCoreFeedSameThread(const NCBlock& block)
     double cornerNextFeed = 0.0;
     if (corner)
     {
-        const NCProgramCacheLine* next = GetBaseProgramCache().TryGetLine(m_cncFeed.selectedPC + 1);
+        const NCProgramCacheLine* next = GetBaseProgramCache().TryGetLine(GetBaseProgramCache().FirstNonMarkerPC(m_cncFeed.selectedPC + 1));
         // Read the immutable cache, never speculative resolver state or a live
         // servo position. No queue side effect until next-row permission is proven.
         if (!queued || !next || next->parsedBlock.isBlockSkip ||
@@ -2756,7 +2756,7 @@ bool NCManager::PrepareCncFeedDispatchSameThread(const NCParsedBlock* parsed, in
         // an unknown tail. Unmarked arcs never select this new path.
         const bool markedArc = m_cncFeed.candidate.has('Q') || (m_cncFeed.candidate.has('P') &&
             (m_cncFeed.candidate.gCode == 2 || m_cncFeed.candidate.gCode == 3));
-        const NCProgramCacheLine* next = GetBaseProgramCache().TryGetLine(pc + 1);
+        const NCProgramCacheLine* next = GetBaseProgramCache().TryGetLine(GetBaseProgramCache().FirstNonMarkerPC(pc + 1));
         std::uint32_t nextMask = 0U;
         const bool nextLiteral = next != nullptr && !next->parsedBlock.isBlockSkip &&
             NCPreparedBlockQueueShadow::TryBuildLiteralBlock(next->parsedBlock, m_cncFeed.nextCandidate) &&
@@ -2867,7 +2867,7 @@ void NCManager::CommitCncFeedSameThread()
     row.line = m_pathFeed.sourceLine;
     row.lastSequence = m_lastConsumedMotionFeedbackSequence;
     m_cncFeed.tail.Assign(row.receipt);
-    m_cncFeed.nextPC = row.pc + 1;
+    m_cncFeed.nextPC = GetBaseProgramCache().FirstNonMarkerPC(row.pc + 1);
     ++m_cncFeed.count;
     ++m_cncFeed.submitted;
     if (m_cncFeed.count > m_cncFeed.peak) m_cncFeed.peak = m_cncFeed.count;
@@ -2936,7 +2936,7 @@ void NCManager::CommitCncArcSameThread()
     m_cncFeed.tail.validAxisMask = receipt.validAxisMask;
     m_cncFeed.tail.valid = receipt.valid && receipt.commandAccepted && receipt.captureBound &&
         receipt.tailCommitted && receipt.arc.valid;
-    m_cncFeed.nextPC = row.pc + 1;
+    m_cncFeed.nextPC = GetBaseProgramCache().FirstNonMarkerPC(row.pc + 1);
     ++m_cncFeed.count; ++m_cncFeed.submitted;
     if (m_cncFeed.count > m_cncFeed.peak) m_cncFeed.peak = m_cncFeed.count;
     m_pathArc.pending = false;
@@ -3107,6 +3107,9 @@ NC_PATH_FEED_NOINLINE
 bool NCManager::IsG76OrbitBlockShapeValid(const NCBlock& block, bool allowMissingFeed, int unitsMode) noexcept
 {
     const std::uint32_t modeP=FeedG76ModeValue273(block);
+    // Radial strokes use the native G76 parent in both physical and simulated
+    // operation. This legacy fixed-size AIR batch only describes perimeters.
+    if (NCG76Mode::IsVector(modeP)) return false;
     const bool fixedRadius=NCG76Mode::IsFixedRadius(modeP);
     const bool polygon=NCG76Mode::IsPolygon(modeP);
     const bool expansion=NCG76Mode::IsHoleExpansion(modeP);
@@ -3205,7 +3208,7 @@ bool NCManager::PrepareG76OrbitTranslationSameThread(const NCBlock& block)
     }
     const NCTranslationSnapshot candidate = CoordSys.GetTranslationSnapshot();
     if (!CoordSys.FreezeTranslationRun())
-    { RejectG76OrbitSameThread("FRAME_FREEZE",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return false; }
+    { RejectG76OrbitSameThread("FRAME_FREEZE",AlarmManager::GROUP_ORBIT_FRAME_FREEZE); return false; }
     for (unsigned a = 0U; a < 8U; ++a)
     {
         const AxisContext& axis = m_motion.GetAxisContext(static_cast<int>(a));
@@ -3221,7 +3224,7 @@ bool NCManager::PrepareG76OrbitTranslationSameThread(const NCBlock& block)
     const NCTranslationSnapshot frozen=CoordSys.GetTranslationSnapshot();
     m_fixedTranslationTravelGeneration=frozen.generation;
     if (!SameNCTranslationSnapshot(candidate,frozen) || !m_motion.PublishNCTranslation(frozen))
-    { RejectG76OrbitSameThread("FRAME_PUBLICATION",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return false; }
+    { RejectG76OrbitSameThread("FRAME_PUBLICATION",AlarmManager::GROUP_ORBIT_FRAME_PUBLICATION); return false; }
     if (frozen.rotationMode==68) m_motion.SetCoordinateTransform(false,0.0,0.0,0.0,0.0,0.0,0.0);
     RtPrintf("[EDM170] event=FRAME_FROZEN run=%llu generation=%llu distance=%d units=%d discharge=0\n",
         static_cast<unsigned long long>(frozen.runToken),static_cast<unsigned long long>(frozen.generation),frozen.distanceMode,frozen.unitsMode);
@@ -3267,7 +3270,7 @@ WaitConditionFunc NCManager::StartG76OrbitSameThread(const NCBlock& block)
     {
         if (m_g76Modal.run!=s.run || m_g76Modal.cache!=s.cache || !m_g76Modal.commit ||
             !m_g76Modal.lease.Matches(m_programMotionLease))
-        { RejectG76OrbitSameThread("INHERITED_B_SCOPE",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return nullptr; }
+        { RejectG76OrbitSameThread("INHERITED_B_SCOPE",AlarmManager::GROUP_ORBIT_INHERITED_B_SCOPE); return nullptr; }
         mode=m_g76Modal.mode; s.inheritedB=true;
     }
     NCG76::PlanInput input{};
@@ -3300,7 +3303,7 @@ WaitConditionFunc NCManager::StartG76OrbitSameThread(const NCBlock& block)
     for (unsigned a=0U;a<3U;++a)
     {
         if (!std::isfinite(programStart[a]))
-        { RejectG76OrbitSameThread("ACCEPTED_NATIVE_BASELINE",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return nullptr; }
+        { RejectG76OrbitSameThread("ACCEPTED_NATIVE_BASELINE",AlarmManager::GROUP_ORBIT_ACCEPTED_NATIVE_BASELINE, static_cast<int>(a)); return nullptr; }
         const char word=static_cast<char>('X'+a);
         input.start[a]=frozen.distanceMode==90 ? programStart[a] : 0.0;
         input.end[a]=block.has(word) ? NCTranslationLengthToMM(block.val(word),frozen.unitsMode) : input.start[a];
@@ -3323,7 +3326,7 @@ WaitConditionFunc NCManager::StartG76OrbitSameThread(const NCBlock& block)
         for (unsigned a=0U;a<8U;++a)
         {
             if (FeedDoubleBits(preview[a])!=FeedDoubleBits(s.native.pointsMCS[k][a]))
-            { RejectG76OrbitSameThread("FROZEN_PREVIEW_MISMATCH",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return nullptr; }
+            { RejectG76OrbitSameThread("FROZEN_PREVIEW_MISMATCH",AlarmManager::GROUP_ORBIT_FROZEN_PREVIEW_MISMATCH, static_cast<int>(a)); return nullptr; }
             const AxisContext& axis=m_motion.GetAxisContext(static_cast<int>(a));
             if (!axis.isExist) continue;
             const double low[3]={axis.travelLimit1Negative_unit,axis.travelLimit2Negative_unit,axis.travelLimit3Negative_unit};
@@ -3366,7 +3369,7 @@ WaitConditionFunc NCManager::StartG76OrbitSameThread(const NCBlock& block)
         RtPrintf("[EDM171] event=NATIVE_REJECT gate=%s axis=%d leg=%d accepted=%u\n",
             MotionG76AdmissionGateName(r.rejectionGate),r.rejectionAxis,r.rejectionSegment,r.commandAccepted?1U:0U);
         if (!r.commandAccepted && AlarmManager::GetInstance().HasAlarm()) { ChangeState(NCState::ALARM); return nullptr; }
-        RejectG76OrbitSameThread("NATIVE_BATCH_RECEIPT",r.commandAccepted ? AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY : AlarmManager::PATH_MOTION_NOT_ADMITTED); return nullptr;
+        RejectG76OrbitSameThread("NATIVE_BATCH_RECEIPT",r.commandAccepted ? G76ReceiptIntegrityAlarm(accepted, r.commandAccepted, r.rejectionGate, AlarmManager::GROUP_ORBIT_NATIVE_BATCH_RECEIPT) : AlarmManager::PATH_MOTION_NOT_ADMITTED); return nullptr;
     }
     s.active=true;
     PrintNCG76DiagnosticLine("[EDM258_FIX1] event=AIR_ROUTE dispatch=%llu retainedArm=%u activeGap=0 source=CURRENT_UNLATCHED_G76 discharge=0\n",
@@ -3417,41 +3420,42 @@ void NCManager::CommitG76OrbitCaptureSameThread(NCBlockDispatchId dispatch,const
     // Diagnostic labels wrap the original short-circuit predicates in their
     // original order. No guard or live-authority read is skipped or repeated.
     const char* rejectStage="NONE";
+    int rejectAlarm=0;
     int rejectChild=-1; // Zero-based child index; -1 means a parent-level gate.
-    const auto check=[&](bool valid,const char* stage) noexcept {
-        if (!valid) rejectStage=stage;
+    const auto check=[&](bool valid,const char* stage,int code) noexcept {
+        if (!valid) { rejectStage=stage; rejectAlarm=code; }
         return valid;
     };
     bool valid=check(committed && commit.IsValid() && ledgerFound && s.pc==pc && s.line==line &&
         commit.scope==NCProgramScope::MEMORY && commit.frameId==NC_PROGRAM_FRAME_ID_INVALID &&
-        commit.sourcePC==pc && commit.cacheGeneration==s.cache,"COMMIT_SCOPE") &&
+        commit.sourcePC==pc && commit.cacheGeneration==s.cache,"COMMIT_SCOPE", AlarmManager::GROUP_ORBIT_COMMIT_SCOPE) &&
         check(ledger.dispatchId==dispatch && ledger.programCommitted && !ledger.ncDispatchFailed && !ledger.motionCaptureOverflow &&
         ledger.sourceLineNumber==line && FeedSameSource(commit,ledger.programTarget) && FeedSameSource(commit,ledger.programCommit) &&
-        commit.sequence==ledger.programCommit.sequence,"LEDGER") &&
-        check(capture.count==r.count && !capture.overflow && r.count>0U && r.count<=128U && ledger.motionSegmentCount==r.count,"CAPTURE_COUNT") &&
-        check(IsCncFeedValueCurrentSameThread(s.feed),"FEED_SCOPE_AND_OWNER") &&
-        check(FeedTranslationCurrent(CoordSys,r.translationGeneration),"TRANSLATION_CURRENT") &&
-        check(m_motion.MatchesNCTranslation(s.mixed ? m_edm171Air->plan.input.translation : s.native.translation),"MOTION_TRANSLATION") &&
-        check(r.ownerLease.Matches(m_programMotionLease),"LEASE_BINDING") &&
-        check(m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease),"OWNER_CURRENT") &&
-        check(r.tail.IsCommitted() && r.tail.captureBound,"RECEIPT_TAIL");
-    valid=valid && check(r.count==(s.mixed ? m_edm171Air->plan.count : s.native.count),"PLAN_COUNT");
+        commit.sequence==ledger.programCommit.sequence,"LEDGER", AlarmManager::GROUP_ORBIT_LEDGER) &&
+        check(capture.count==r.count && !capture.overflow && r.count>0U && r.count<=128U && ledger.motionSegmentCount==r.count,"CAPTURE_COUNT", AlarmManager::GROUP_ORBIT_CAPTURE_COUNT) &&
+        check(IsCncFeedValueCurrentSameThread(s.feed),"FEED_SCOPE_AND_OWNER", AlarmManager::GROUP_ORBIT_FEED_SCOPE_AND_OWNER) &&
+        check(FeedTranslationCurrent(CoordSys,r.translationGeneration),"TRANSLATION_CURRENT", AlarmManager::GROUP_ORBIT_TRANSLATION_CURRENT) &&
+        check(m_motion.MatchesNCTranslation(s.mixed ? m_edm171Air->plan.input.translation : s.native.translation),"MOTION_TRANSLATION", AlarmManager::GROUP_ORBIT_MOTION_TRANSLATION) &&
+        check(r.ownerLease.Matches(m_programMotionLease),"LEASE_BINDING", AlarmManager::GROUP_ORBIT_LEASE_BINDING) &&
+        check(m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease),"OWNER_CURRENT", AlarmManager::GROUP_ORBIT_OWNER_CURRENT) &&
+        check(r.tail.IsCommitted() && r.tail.captureBound,"RECEIPT_TAIL", AlarmManager::GROUP_ORBIT_RECEIPT_TAIL);
+    valid=valid && check(r.count==(s.mixed ? m_edm171Air->plan.count : s.native.count),"PLAN_COUNT", AlarmManager::GROUP_ORBIT_PLAN_COUNT);
     for (unsigned k=0U;k<r.count && k<128U && valid;++k)
     {
         rejectChild=static_cast<int>(k);
         const auto& sub=capture.submissions[k]; const auto& seg=ledger.motionSegments[k];
         valid=check(sub.producerAccepted && sub.immediateRejectReason==MotionRejectReason::NONE &&
-            sub.commandPathMode==MotionCommandPathMode::EXACT_STOP && sub.translationGeneration==r.translationGeneration,"CHILD_SUBMISSION") &&
-            check(seg.producerAccepted && seg.immediateRejectReason==MotionRejectReason::NONE,"CHILD_LEDGER") &&
-            check(FeedFullIdentity(sub.identity,r.identities[k]) && FeedFullIdentity(seg.identity,r.identities[k]),"CHILD_IDENTITY") &&
-            check(r.identities[k].epoch==m_motion.GetCurrentExecutionEpoch(),"CHILD_EPOCH_CURRENT") &&
-            check(r.identities[k].sourceBlockId==static_cast<MotionSourceBlockId>(pc) && r.identities[k].source==MotionCommandSource::NC_MEMORY,"CHILD_SOURCE");
+            sub.commandPathMode==MotionCommandPathMode::EXACT_STOP && sub.translationGeneration==r.translationGeneration,"CHILD_SUBMISSION", AlarmManager::GROUP_ORBIT_CHILD_SUBMISSION) &&
+            check(seg.producerAccepted && seg.immediateRejectReason==MotionRejectReason::NONE,"CHILD_LEDGER", AlarmManager::GROUP_ORBIT_CHILD_LEDGER) &&
+            check(FeedFullIdentity(sub.identity,r.identities[k]) && FeedFullIdentity(seg.identity,r.identities[k]),"CHILD_IDENTITY", AlarmManager::GROUP_ORBIT_CHILD_IDENTITY) &&
+            check(r.identities[k].epoch==m_motion.GetCurrentExecutionEpoch(),"CHILD_EPOCH_CURRENT", AlarmManager::GROUP_ORBIT_CHILD_EPOCH_CURRENT) &&
+            check(r.identities[k].sourceBlockId==static_cast<MotionSourceBlockId>(pc) && r.identities[k].source==MotionCommandSource::NC_MEMORY,"CHILD_SOURCE", AlarmManager::GROUP_ORBIT_CHILD_SOURCE);
     }
     if (valid)
     {
         const auto& tail=capture.submissions[r.count-1U].queueTailReceipt;
         valid=check(tail.IsCommitted() && tail.captureBound && tail.transactionSequence==r.tail.transactionSequence &&
-            FeedFullIdentity(tail.identity,r.tail.identity) && tail.ownerLease.Matches(r.ownerLease),"CAPTURE_TAIL");
+            FeedFullIdentity(tail.identity,r.tail.identity) && tail.ownerLease.Matches(r.ownerLease),"CAPTURE_TAIL", AlarmManager::GROUP_ORBIT_CAPTURE_TAIL);
     }
     if (!valid)
     {
@@ -3467,7 +3471,7 @@ void NCManager::CommitG76OrbitCaptureSameThread(NCBlockDispatchId dispatch,const
         const auto epochObservedAtReject=m_motion.GetCurrentExecutionEpoch();
         const auto cachedFeedbackTick=m_edm94.feedback.lastTick;
         const auto receiptCount=r.count;
-        RejectG76OrbitSameThread("AGGREGATE_COMMIT_BINDING",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY);
+        RejectG76OrbitSameThread("AGGREGATE_COMMIT_BINDING",rejectAlarm);
         RtPrintf("[EDM170] event=BIND_REJECT bindDiag=1 stage=%s child=%d dispatch=%llu pc=%d line=%d children=%u receiptEpoch=%llu epochObservedAtReject=%llu receiptOwner=%u receiptGeneration=%u expectedOwner=%u expectedGeneration=%u ownerObservedAtReject=%u generationObservedAtReject=%u cachedFeedbackTick=%llu observations=SEPARATE_SNAPSHOTS_CACHED_TICK_NOT_EVENT discharge=0\n",
             rejectStage,rejectChild,static_cast<unsigned long long>(dispatch),pc,line,receiptCount,
             static_cast<unsigned long long>(receiptEpoch),static_cast<unsigned long long>(epochObservedAtReject),
@@ -3531,7 +3535,7 @@ void NCManager::ObserveG76OrbitFeedbackSameThread(const MotionFeedbackEvent& eve
             const auto expectedOwner=s.receipt.ownerLease;
             const auto dispatch=s.dispatch;
             const auto rejectedEvent=event;
-            RejectG76OrbitSameThread("CHILD_FEEDBACK_IDENTITY_OR_LIFECYCLE",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY);
+            RejectG76OrbitSameThread("CHILD_FEEDBACK_IDENTITY_OR_LIFECYCLE",AlarmManager::GROUP_ORBIT_CHILD_FEEDBACK_IDENTITY_OR_LIFECYCLE);
             PrintNCG76DiagnosticLine("[EDM173_FIX14] event=G76_FEEDBACK_REJECT dispatch=%llu child=%u type=%u ledger=%u seq=%llu prevSeq=%llu accepted=%u started=%u done=%u previousDone=%u owner=%u/%u expectedOwner=%u/%u error=%u reason=%u state=BEFORE_EVENT discharge=0\n",
                 static_cast<unsigned long long>(dispatch),k+1U,static_cast<unsigned>(rejectedEvent.type),ledgerAccepted?1U:0U,
                 static_cast<unsigned long long>(rejectedEvent.sequence),static_cast<unsigned long long>(previousSequence),
@@ -3566,7 +3570,7 @@ void NCManager::ObserveG76OrbitFeedbackSameThread(const MotionFeedbackEvent& eve
                 const auto& from=k ? s.native.pointsMCS[k-1U] : s.native.startMCS;
                 const auto& fromPulse=k ? s.receipt.legEndPulse[k-1U] : s.receipt.startPulse;
                 if (!BuildEDM171LineSameThread(from,s.native.pointsMCS[k],fromPulse,s.receipt.legEndPulse[k],s.native.feedMmMin[k],a.geometry))
-                { RejectG76OrbitSameThread("G76_NOMINAL_CANONICAL_GEOMETRY",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return; }
+                { RejectG76OrbitSameThread("G76_NOMINAL_CANONICAL_GEOMETRY",AlarmManager::GROUP_ORBIT_G76_NOMINAL_CANONICAL_GEOMETRY); return; }
                 const bool expansion=NCG76Mode::IsHoleExpansion(s.program.modeP) || NCG76Mode::IsFixedRadius(s.program.modeP);
                 AppendEDM171HistorySameThread(a.geometry,id,s.dispatch,s.commit,s.pc,s.line,expansion ? k+1U :
                     s.program.points[k].phase==NCG76::Phase::FinishCenter ? 25U : s.program.points[k].growIndex);
@@ -3594,27 +3598,27 @@ bool NCManager::CompleteG76OrbitSameThread()
         s.receipt.identities[0U].epoch!=m_motion.GetCurrentExecutionEpoch() ||
         m_motion.GetMotionFeedbackOverflowCount()!=0ULL || m_motion.GetMotionFeedbackProducerNoticeOverflowCount()!=0ULL ||
         m_motionFeedbackSequenceGapCount!=0ULL || !FeedLedgerTransportHealthy(m_blockLifecycleLedger))
-    { RejectG76OrbitSameThread("COMPLETION_SCOPE",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return false; }
+    { RejectG76OrbitSameThread("COMPLETION_SCOPE",AlarmManager::GROUP_ORBIT_COMPLETION_SCOPE); return false; }
     NCBlockLifecycleSnapshot& ledger=m_edm171Air->ledger;
     if (!m_blockLifecycleLedger.TryGetSnapshot(s.dispatch,ledger) || ledger.motionSegmentCount!=s.receipt.count ||
         !ledger.programCommitted || ledger.programCommit.sequence!=s.commit || ledger.motionFailedCount!=0U || ledger.terminalFailure)
-    { RejectG76OrbitSameThread("COMPLETION_LEDGER",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return false; }
+    { RejectG76OrbitSameThread("COMPLETION_LEDGER",AlarmManager::GROUP_ORBIT_COMPLETION_LEDGER); return false; }
     bool done=true;
     for (unsigned k=0U;k<s.receipt.count;++k)
     {
         if (!FeedFullIdentity(ledger.motionSegments[k].identity,s.receipt.identities[k]))
-        { RejectG76OrbitSameThread("COMPLETION_CHILD_IDENTITY",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return false; }
+        { RejectG76OrbitSameThread("COMPLETION_CHILD_IDENTITY",AlarmManager::GROUP_ORBIT_COMPLETION_CHILD_IDENTITY); return false; }
         done=done && s.done[k] && ledger.motionSegments[k].completed && ledger.motionSegments[k].terminal;
     }
     NCBlockMotionBoundarySnapshot boundary{};
     if (!m_blockLifecycleLedger.GetMotionBoundarySnapshot(s.dispatch,boundary))
-    { RejectG76OrbitSameThread("COMPLETION_BOUNDARY",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return false; }
+    { RejectG76OrbitSameThread("COMPLETION_BOUNDARY",AlarmManager::GROUP_ORBIT_COMPLETION_BOUNDARY); return false; }
     if (!done || boundary.state!=NCBlockMotionBoundaryState::SUCCEEDED || boundary.motionCompletedCount!=s.receipt.count ||
         boundary.motionTerminalCount!=s.receipt.count || boundary.motionFailedCount!=0U ||
         m_motion.HasPendingSafetyOrRecoveryRequests() || !m_motion.IsGroupNCDrained() || !m_motion.IsGroupDone()) return false;
     for (unsigned a=0U;a<8U;++a)
         if (FeedDoubleBits(CoordSys.commandedMCS[a])!=FeedDoubleBits(s.receipt.endMCS[a]))
-        { RejectG76OrbitSameThread("FINAL_ACCEPTED_TAIL",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return false; }
+        { RejectG76OrbitSameThread("FINAL_ACCEPTED_TAIL",AlarmManager::GROUP_ORBIT_FINAL_ACCEPTED_TAIL, static_cast<int>(a)); return false; }
     if (m_edm94.latched && EDM173::IsArm(m_edm94.gapHistoryArm) && !IsEDM173RuntimeCompleteSameThread()) return false;
     ServiceG76OrbitSameThread();
     s.active=false; s.completed=true;
@@ -3705,7 +3709,7 @@ void NCManager::ServiceG76OrbitSameThread()
 }
 
 NC_PATH_FEED_NOINLINE
-void NCManager::RejectG76OrbitSameThread(const char* reason,int alarm)
+void NCManager::RejectG76OrbitSameThread(const char* reason, int alarm, int axis)
 {
     if (m_edm94.latched && EDM173::IsArm(m_edm94.gapHistoryArm)) CancelEDM94SameThread(reason);
     const bool accepted=m_g76Orbit->receipt.commandAccepted;
@@ -3713,7 +3717,7 @@ void NCManager::RejectG76OrbitSameThread(const char* reason,int alarm)
     RtPrintf("[EDM170] event=REJECT reason=%s pc=%d accepted=%u discharge=0\n",reason,GetActiveDispatchPC(),accepted?1U:0U);
     m_g76Orbit->active=false; m_g76Orbit->bound=false; m_g76Orbit->completed=false;
     if (m_g76PowerInhibited) ForceEDMPLCOutputsOffSameThread("G76_AIR_RUN_REJECT");
-    AlarmManager::GetInstance().Trigger(alarm,line);
+    AlarmManager::GetInstance().Trigger(alarm, line, axis);
     ChangeState(NCState::ALARM);
     if (accepted) m_motion.RequestEmergencyStopAllAxes();
 }
@@ -3724,12 +3728,14 @@ void NCManager::CaptureG76OrbitConfirmationSameThread(int pc,NCBlockDispatchId d
     // A committed confirmation authorizes this one immutable main-program run.
     // Subsequent M00/HOLD stops do not consume or widen that run/cache grant.
     if (m_g76Confirmation.confirmed && !m_g76Confirmation.waiting &&
+        m_g76Confirmation.physicalG76PC<0 &&
         m_g76Confirmation.run==m_pathCoreLiveBookkeeping.currentRunToken &&
         m_g76Confirmation.cache==GetBaseProgramCache().GetGeneration()) return;
     m_g76Confirmation=G76Confirmation{};
     const auto& transaction=m_gmBlockTransaction.snapshot;
     const auto* authored=GetBaseProgramCache().TryGetLine(pc);
-    const auto* next=GetBaseProgramCache().TryGetLine(pc+1);
+    const int nextPC=GetBaseProgramCache().FirstNonMarkerPC(pc+1);
+    const auto* next=GetBaseProgramCache().TryGetLine(nextPC);
     NCBlock stop{},orbit{};
     if (!transaction.active || !transaction.fromMainProgram || transaction.sourcePC!=pc || transaction.dispatchId!=dispatch ||
         transaction.phase!=NCGMBlockTransactionPhase::READY_TO_FINALIZE || transaction.postAction!=NCGMBlockPostAction::PROGRAM_STOP_M00 ||
@@ -3739,19 +3745,40 @@ void NCManager::CaptureG76OrbitConfirmationSameThread(int pc,NCBlockDispatchId d
         authored->parsedBlock.dependsOnMacroState || next->parsedBlock.dependsOnMacroState ||
         !NCPreparedBlockQueueShadow::TryBuildLiteralBlock(authored->parsedBlock,stop) ||
         !NCPreparedBlockQueueShadow::TryBuildLiteralBlock(next->parsedBlock,orbit) ||
-        stop.gCount!=0 || stop.mCount!=1 || stop.mCode[0]!=0 || stop.isGoto || stop.isBlockSkip ||
-        !IsEDM171AirProgramSameThread(pc+1)) return;
+        stop.gCount!=0 || stop.mCount!=1 || stop.mCode[0]!=0 || stop.isGoto || stop.isBlockSkip) return;
     for (char word='A';word<='Z';++word) if (stop.has(word) && word!='N') return;
     // Analytic EDM parents use the existing completion-gated Single Block
     // boundary. Legacy G76/P50 keeps its original continuous-only grant.
     if (m_isSingleBlockEnabled &&
         !(orbit.hasG && orbit.gCount==1 && orbit.mCount==0 &&
-            (orbit.gCode==1 || orbit.gCode==2 || orbit.gCode==3))) return;
+            (orbit.gCode==1 || orbit.gCode==2 || orbit.gCode==3)))
+    {
+        if(orbit.hasG&&orbit.gCode==76)
+            RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=REJECT reason=SINGLE_BLOCK line=%d discharge=0\n",
+                next->sourceLineNumber);
+        return;
+    }
+    const bool wholeProgram=IsEDM171AirProgramSameThread(pc+1);
+    if(!wholeProgram&&!IsSinglePhysicalG76GrantSourceSameThread(nextPC))
+    {
+        if(orbit.hasG&&orbit.gCode==76)
+            RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=REJECT reason=PROGRAM_PREFLIGHT_AND_PHYSICAL_G76_SOURCE line=%d discharge=0\n",
+                next->sourceLineNumber);
+        return;
+    }
     auto& c=m_g76Confirmation;
+    if(!wholeProgram)
+    {
+        if(m_programMotionLease.owner!=MotionOwner::AUTO||!m_programMotionLease.IsValid()||
+           !m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease))return;
+        c.physicalG76PC=nextPC;
+        c.physicalG76Lease=m_programMotionLease;
+    }
     c.run=m_pathCoreLiveBookkeeping.currentRunToken; c.cache=GetBaseProgramCache().GetGeneration();
     c.dispatch=dispatch; c.firstPC=pc+1; c.startRequests=m_startDiagnosticRequests; c.waiting=true;
-    RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=WAIT_M00_START firstPC=%d run=%llu cache=%llu build=EDM309_FIX1 discharge=0\n",
-        c.firstPC,static_cast<unsigned long long>(c.run),static_cast<unsigned long long>(c.cache));
+    RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=WAIT_M00_START firstPC=%d run=%llu cache=%llu build=EDM309_FIX1 scope=%s nativePC=%d discharge=0\n",
+        c.firstPC,static_cast<unsigned long long>(c.run),static_cast<unsigned long long>(c.cache),
+        wholeProgram?"PROGRAM":"PHYSICAL_G76_BLOCK",c.physicalG76PC);
 }
 
 NC_PATH_FEED_NOINLINE
@@ -3765,12 +3792,19 @@ void NCManager::CommitG76OrbitConfirmationResumeSameThread() noexcept
         AlarmManager::GetInstance().HasAlarm() || m_motion.HasPendingSafetyOrRecoveryRequests() ||
         !m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease))
     { c=G76Confirmation{}; return; }
-    const auto* next=GetBaseProgramCache().TryGetLine(c.firstPC);
+    const int nextPC=GetBaseProgramCache().FirstNonMarkerPC(c.firstPC);
+    const auto* next=GetBaseProgramCache().TryGetLine(nextPC);
+    const bool scopeCurrent=c.physicalG76PC>=0?
+        c.physicalG76PC==nextPC&&c.physicalG76Lease.Matches(m_programMotionLease)&&
+            IsSinglePhysicalG76GrantSourceSameThread(nextPC):
+        IsEDM171AirProgramSameThread(c.firstPC);
     NCBlock orbit{};
     if (!next || next->parsedBlock.duplicateAddressMask || next->parsedBlock.dependsOnMacroState ||
-        !NCPreparedBlockQueueShadow::TryBuildLiteralBlock(next->parsedBlock,orbit) ||
-        !IsEDM171AirProgramSameThread(c.firstPC))
-    { c=G76Confirmation{}; return; }
+        !NCPreparedBlockQueueShadow::TryBuildLiteralBlock(next->parsedBlock,orbit) || !scopeCurrent)
+    {
+        RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=REJECT reason=START_SOURCE_CHANGED pc=%d discharge=0\n",nextPC);
+        c=G76Confirmation{}; return;
+    }
     if (m_isSingleBlockEnabled &&
         !(orbit.hasG && orbit.gCount==1 && orbit.mCount==0 &&
             (orbit.gCode==1 || orbit.gCode==2 || orbit.gCode==3)))
@@ -3782,8 +3816,9 @@ void NCManager::CommitG76OrbitConfirmationResumeSameThread() noexcept
     a.configured=true; a.selected=a.bound=false;
     CaptureEDM171AirE6SameThread();
     c.waiting=false; c.confirmed=true; c.startRequests=m_startDiagnosticRequests;
-    RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=START_CONFIRMED firstPC=%d run=%llu cache=%llu build=EDM309_FIX1 discharge=0\n",
-        c.firstPC,static_cast<unsigned long long>(c.run),static_cast<unsigned long long>(c.cache));
+    RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=START_CONFIRMED firstPC=%d run=%llu cache=%llu build=EDM309_FIX1 scope=%s nativePC=%d discharge=0\n",
+        c.firstPC,static_cast<unsigned long long>(c.run),static_cast<unsigned long long>(c.cache),
+        c.physicalG76PC<0?"PROGRAM":"PHYSICAL_G76_BLOCK",c.physicalG76PC);
 }
 
 NC_PATH_FEED_NOINLINE
@@ -3797,12 +3832,18 @@ void NCManager::ResetG76OrbitStateSameThread() noexcept
 }
 
 NC_PATH_FEED_NOINLINE
-bool NCManager::IsEDM171AirGrantCurrentSameThread(bool processPathSingleBlock) const noexcept
+bool NCManager::IsEDM171AirGrantCurrentSameThread(bool processPathSingleBlock,
+    int physicalG76PC,NCBlockDispatchId physicalG76Dispatch) const noexcept
 {
     // Opt-in is reserved for the exact-source G01/G02/G03 parent. Existing
     // callers retain the continuous-only P50/legacy grant by default.
     const auto& c=m_g76Confirmation; const auto& a=*m_edm171Air;
-    return c.confirmed && !c.waiting && c.run!=0ULL && c.run==m_pathCoreLiveBookkeeping.currentRunToken &&
+    const auto& physical=EDM382::Current();
+    const bool sourceCurrent=c.physicalG76PC<0||
+        (!processPathSingleBlock&&physical.enabled&&EDM382::Valid(physical)&&c.physicalG76PC==physicalG76PC&&
+         c.physicalG76Lease.Matches(m_programMotionLease)&&
+         physicalG76Dispatch>c.dispatch&&(!c.physicalG76Dispatch||c.physicalG76Dispatch==physicalG76Dispatch));
+    return sourceCurrent && c.confirmed && !c.waiting && c.run!=0ULL && c.run==m_pathCoreLiveBookkeeping.currentRunToken &&
         c.cache!=0ULL && c.cache==GetBaseProgramCache().GetGeneration() && a.configured && a.run==c.run && a.cache==c.cache &&
         a.lease.Matches(m_programMotionLease) && m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease) &&
         !m_edm94.latched && m_mode==NCOperationMode::MEMORY && !Close_System_Com_flag && m_externalReadyInterlock &&
@@ -3966,7 +4007,7 @@ void NCManager::CommitEDM171AirBlockSameThread(NCBlockDispatchId dispatch,const 
             FeedFullIdentity(identity,capture.submissions[0U].identity) && FeedFullIdentity(identity,ledger.motionSegments[0U].identity);
     }
     if (!valid)
-    { RejectG76OrbitSameThread("AIR_MODAL_COMMIT_BINDING",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return; }
+    { RejectG76OrbitSameThread("AIR_MODAL_COMMIT_BINDING",AlarmManager::GROUP_ORBIT_AIR_MODAL_COMMIT_BINDING); return; }
     m_g76Modal.run=a.run; m_g76Modal.cache=a.cache; m_g76Modal.lease=a.lease;
     m_g76Modal.commit=commit.sequence; m_g76Modal.mode=a.mode; m_g76Modal.valid=true; a.bound=true;
     RtPrintf("[EDM171] event=AIR_MODE_COMMITTED g=%d B=%u inherited=%u pc=%d dispatch=%llu commit=%llu discharge=0\n",
@@ -4134,7 +4175,7 @@ WaitConditionFunc NCManager::StartEDM171MixedMotionSameThread(const NCBlock& blo
     {
         RtPrintf("[EDM171] event=B2_NATIVE_REJECT gate=%s axis=%d leg=%d accepted=%u\n",
             MotionG76AdmissionGateName(r.rejectionGate),r.rejectionAxis,r.rejectionSegment,r.commandAccepted?1U:0U);
-        RejectG76OrbitSameThread("B2_NATIVE_BATCH_RECEIPT",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return nullptr;
+        RejectG76OrbitSameThread("B2_NATIVE_BATCH_RECEIPT",G76ReceiptIntegrityAlarm(accepted, r.commandAccepted, r.rejectionGate, AlarmManager::GROUP_ORBIT_B2_NATIVE_BATCH_RECEIPT), !accepted ? r.rejectionAxis : -1); return nullptr;
     }
     s.active=true;
     if (input.translation.workMode==168)
@@ -4170,7 +4211,7 @@ void NCManager::AppendEDM171HistorySameThread(const NCPathCoreRetainedGeometry& 
     if (!IsEDM171AirGrantCurrentSameThread() || !IsPathCoreLiveNativeConfigCurrentSameThread() ||
         !IsFixedTranslationTravelCurrentSameThread() || !identity.IsAssigned() || identity.source!=MotionCommandSource::NC_MEMORY ||
         identity.sourceBlockId!=static_cast<MotionSourceBlockId>(pc) || !dispatch || !commit || pc<0 || line<=0 || !child)
-    { RejectG76OrbitSameThread("HISTORY_SOURCE_SCOPE",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return; }
+    { RejectG76OrbitSameThread("HISTORY_SOURCE_SCOPE",AlarmManager::GROUP_ORBIT_HISTORY_SOURCE_SCOPE); return; }
     NCG76Mixed::HistoryRow row{};
     row.geometry=geometry; row.identity=identity; row.lease=a.lease; row.run=a.run; row.cache=a.cache;
     row.dispatch=dispatch; row.commit=commit; row.translationGeneration=CoordSys.GetTranslationSnapshot().generation;
@@ -4210,7 +4251,7 @@ void NCManager::AppendEDM171HistorySameThread(const NCPathCoreRetainedGeometry& 
     if (!appended)
     {
         RtPrintf("[EDM171] event=HISTORY_REJECT status=%s pc=%d child=%u\n",NCG76Mixed::StatusName(a.history.Fault()),pc,child);
-        RejectG76OrbitSameThread("CANONICAL_HISTORY_APPEND",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return;
+        RejectG76OrbitSameThread("CANONICAL_HISTORY_APPEND",AlarmManager::GROUP_ORBIT_CANONICAL_HISTORY_APPEND); return;
     }
     RtPrintf("[EDM171] event=NOMINAL_RETAINED pc=%d child=%u kind=%s history=%u dispatch=%llu commit=%llu discharge=0\n",
         pc,child,geometry.kind==NCPathCoreRetainedKind::ARC?"ARC":"LINE",a.history.Count(),
@@ -4227,7 +4268,7 @@ void NCManager::ObserveEDM171NominalFeedbackSameThread(const MotionFeedbackEvent
     if (!identity.Matches(event.identity)) return;
     if (!FeedFullIdentity(identity,event.identity) || !ledgerAccepted || event.owner!=a.lease.owner ||
         event.ownerGeneration!=a.lease.generation || event.errorCode!=0U || event.rejectReason!=MotionRejectReason::NONE)
-    { RejectG76OrbitSameThread("NOMINAL_FEEDBACK_SOURCE",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return; }
+    { RejectG76OrbitSameThread("NOMINAL_FEEDBACK_SOURCE",AlarmManager::GROUP_ORBIT_NOMINAL_FEEDBACK_SOURCE); return; }
     if (event.type!=MotionFeedbackType::COMPLETED) return;
     auto& ledger=a.ledger;
     // Match ordinary XYZ line/arc feedback; a legal completion can omit
@@ -4237,8 +4278,29 @@ void NCManager::ObserveEDM171NominalFeedbackSameThread(const MotionFeedbackEvent
         !FeedFullIdentity(identity,ledger.motionSegments[0U].identity) || ledger.motionFailedCount || !ledger.programCommitted ||
         !(arc ? BuildNCPathCoreRetainedArc(m_pathArcMotion.receipt.arc,a.geometry) :
             BuildNCPathCoreRetainedLine(m_pathFeedMotion.receipt.line,a.geometry)))
-    { RejectG76OrbitSameThread("NOMINAL_COMPLETION_RECEIPT",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY); return; }
+    { RejectG76OrbitSameThread("NOMINAL_COMPLETION_RECEIPT",AlarmManager::GROUP_ORBIT_NOMINAL_COMPLETION_RECEIPT); return; }
     AppendEDM171HistorySameThread(a.geometry,identity,a.dispatch,ledger.programCommit.sequence,a.pc,a.lineNumber,1U);
+}
+
+NC_PATH_FEED_NOINLINE
+bool NCManager::IsSinglePhysicalG76GrantSourceSameThread(int pc) const noexcept
+{
+    const auto& physical=EDM382::Current();
+    if(!physical.enabled||!EDM382::Valid(physical)||CoordSys.isInchMode)return false;
+    const auto* row=GetBaseProgramCache().TryGetLine(pc);
+    NCBlock literal{};
+    if(!row||!NCPreparedBlockQueueShadow::TryBuildLiteralBlock(row->parsedBlock,literal)||
+       literal.gCode!=76||!NCG76PhysicalGapAdmission::Authored(literal)||
+       (literal.has('B')&&!NCG76Mode::ContourRetreatAllowed(literal.val('B'),true)))return false;
+    const auto modal=CaptureG76SphereModalBSameThread();
+    if(NCG76TimedP11Source::IsOptIn(literal,true)){
+        NCG76TimedP11Source::Words words{};
+        return CoordSys.activePlane==17&&
+            NCG76TimedP11Source::Decode(row->parsedBlock,literal,modal,words,true)==NCG76TimedP11Source::Status::Ok;
+    }
+    NCG76SphereSource::Words words{};
+    return NCG76SphereSource::Decode(row->parsedBlock,modal,words,true)==NCG76SphereSource::Status::Ok&&
+        NCG76Mode::ContourRetreatAllowed(words.requestedB,true);
 }
 
 NC_PATH_FEED_NOINLINE
@@ -4247,9 +4309,14 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC) const noexcept
     const bool physicalInput=EDM382::Current().enabled;
     if(EDM382::Current().configurationInvalid)return false;
     bool intent=false;
+    if (firstPC < 0) return false;
+    int nextPC = firstPC;
     for (unsigned offset=0U;offset<96U;++offset)
     {
-        const auto* row=GetBaseProgramCache().TryGetLine(firstPC+static_cast<int>(offset));
+        const int pc = GetBaseProgramCache().FirstNonMarkerPC(nextPC);
+        if (pc == (std::numeric_limits<int>::max)()) return false;
+        const auto* row=GetBaseProgramCache().TryGetLine(pc);
+        nextPC = pc + 1;
         if (!row) return false;
         const auto& parsed=row->parsedBlock;
         if (parsed.error!=NCParseError::NONE || parsed.isBlockSkip || parsed.dependsOnMacroState ||

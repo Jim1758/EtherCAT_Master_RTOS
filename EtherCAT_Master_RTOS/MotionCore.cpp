@@ -1,4 +1,5 @@
 ﻿#include "MotionCore.h"
+#include "OrdinaryFeedCompensatedTravel.h"
 #include "NCG76StartDiagnostic.h"
 #include "EDM275G76Diagnostic.h"
 #include <algorithm> // for std::abs, std::sqrt, std::max, std::min
@@ -333,15 +334,7 @@ namespace
                 EMERGENCY_STOP_REQUEST_EVIDENCE_REQUIRED) != 0ULL;
     }
 
-    constexpr std::uint64_t P1_MAPPING_ALARM_EPOCH_MASK =
-        0x00000000FFFFFFFFULL;
-    constexpr std::uint64_t P1_MAPPING_ALARM_SEQUENCE_MASK =
-        0x7FFFFFFF00000000ULL;
-    constexpr unsigned P1_MAPPING_ALARM_SEQUENCE_SHIFT = 32U;
-    constexpr std::uint64_t P1_MAPPING_ALARM_PENDING =
-        0x8000000000000000ULL;
-    constexpr std::uint64_t P1_MAPPING_ALARM_SEQUENCE_MAX =
-        0x7FFFFFFFULL;
+    constexpr std::uint64_t P1_MAPPING_ALARM_PENDING = MotionMappingAlarmMailbox::Pending;
 
     std::uint64_t PackResetSafetyBatch(
         MotionExecutionEpoch publishedEpoch,
@@ -1367,38 +1360,40 @@ namespace
         return command.mode == InterpolationMode::LINEAR;
     }
 
-    bool IsIncomingPhysicalAxisReadyForGroup(
-        const AxisContext& axis) noexcept
+    int IncomingAxisReadinessAlarm(const AxisContext& axis) noexcept
     {
-        const double followingError =
-            std::abs(axis.GetMechanicalFollowingErrorPulse());
-        return
-            axis.isExist &&
-            axis.isServoOn &&
-            axis.startupLagMonitorArmed &&
-            !axis.startupLagPrematureMotionBlocked &&
-            !axis.isFault &&
-            !axis.isLagAlarm &&
-            axis.state == MotionState::MotionState_IDLE &&
-            axis.inPosition &&
-            axis.IsMechanicalCompensationReadyForCompletion() &&
-            std::isfinite(axis.currentCmdPos) &&
-            std::isfinite(axis.currentActPos) &&
-            std::isfinite(axis.logicalCmdPos) &&
-            std::isfinite(axis.planningPos) &&
-            std::isfinite(axis.finalTargetPos) &&
-            std::isfinite(axis.currentCmdVel) &&
-            std::isfinite(axis.logicalCmdVel) &&
-            std::isfinite(axis.targetVelocity) &&
-            std::isfinite(axis.targetEndVel) &&
-            std::isfinite(axis.inPositionWindow_Pulse) &&
-            axis.inPositionWindow_Pulse > 0.0 &&
-            std::abs(axis.currentCmdVel) <= 1.0 &&
-            std::abs(axis.logicalCmdVel) <= 1.0 &&
-            std::abs(axis.targetVelocity) <= 1.0 &&
-            std::abs(axis.targetEndVel) <= 1.0 &&
-            std::isfinite(followingError) &&
-            followingError <= axis.inPositionWindow_Pulse;
+        const double followingError = std::abs(axis.GetMechanicalFollowingErrorPulse());
+        if (!axis.isExist) return AlarmManager::GROUP_ABSENT;
+        if (!axis.isServoOn) return AlarmManager::GROUP_AXIS_SERVO_OFF;
+        if (!axis.startupLagMonitorArmed) return AlarmManager::GROUP_AXIS_LAG_ARM;
+        if (axis.startupLagPrematureMotionBlocked) return AlarmManager::GROUP_AXIS_LAG_BLOCK;
+        if (axis.isFault) return AlarmManager::GROUP_AXIS_FAULT;
+        if (axis.isLagAlarm) return AlarmManager::GROUP_AXIS_LAG_ALARM;
+        if (axis.state != MotionState::MotionState_IDLE) return AlarmManager::GROUP_AXIS_NOT_IDLE;
+        if (!axis.inPosition) return AlarmManager::GROUP_AXIS_NOT_IN_POSITION;
+        if (!axis.IsMechanicalCompensationReadyForCompletion()) return AlarmManager::GROUP_AXIS_COMP_PENDING;
+        if (!std::isfinite(axis.currentCmdPos)) return AlarmManager::GROUP_AXIS_CMD_POS;
+        if (!std::isfinite(axis.currentActPos)) return AlarmManager::GROUP_AXIS_ACT_POS;
+        if (!std::isfinite(axis.logicalCmdPos)) return AlarmManager::GROUP_AXIS_LOG_POS;
+        if (!std::isfinite(axis.planningPos)) return AlarmManager::GROUP_AXIS_PLAN_POS;
+        if (!std::isfinite(axis.finalTargetPos)) return AlarmManager::GROUP_AXIS_END_POS;
+        if (!std::isfinite(axis.currentCmdVel)) return AlarmManager::GROUP_AXIS_CMD_VEL;
+        if (!std::isfinite(axis.logicalCmdVel)) return AlarmManager::GROUP_AXIS_LOG_VEL;
+        if (!std::isfinite(axis.targetVelocity)) return AlarmManager::GROUP_AXIS_TARGET_VEL;
+        if (!std::isfinite(axis.targetEndVel)) return AlarmManager::GROUP_AXIS_END_VEL;
+        if (!std::isfinite(axis.inPositionWindow_Pulse) || axis.inPositionWindow_Pulse <= 0.0) return AlarmManager::GROUP_AXIS_WINDOW;
+        if (std::abs(axis.currentCmdVel) > 1.0) return AlarmManager::GROUP_AXIS_CMD_MOVING;
+        if (std::abs(axis.logicalCmdVel) > 1.0) return AlarmManager::GROUP_AXIS_LOG_MOVING;
+        if (std::abs(axis.targetVelocity) > 1.0) return AlarmManager::GROUP_AXIS_TARGET_MOVING;
+        if (std::abs(axis.targetEndVel) > 1.0) return AlarmManager::GROUP_AXIS_END_MOVING;
+        if (!std::isfinite(followingError)) return AlarmManager::GROUP_AXIS_FOLLOW_NAN;
+        if (followingError > axis.inPositionWindow_Pulse) return AlarmManager::GROUP_AXIS_FOLLOW_WINDOW;
+        return 0;
+    }
+
+    bool IsIncomingPhysicalAxisReadyForGroup(const AxisContext& axis) noexcept
+    {
+        return IncomingAxisReadinessAlarm(axis) == 0;
     }
 
     // A front command may wait only for a physically recoverable settle
@@ -1573,6 +1568,76 @@ namespace
         axis.finalTargetPos = axis.currentCmdPos;
         return true;
     }
+}
+
+bool MotionCore::IsOrdinaryCalibratedXTravelAllowed(double minimum, double maximum,
+    int storedStrokeMode) const noexcept
+{
+    if (!m_CompEngine.IsXStagedProfileAdmitted()) return true;
+    if (!m_pContexts || m_pContexts->empty()) return false;
+    const auto& x = (*m_pContexts)[0];
+    return x.axisIndex == 0 && x.isExist &&
+        OrdinaryFeedCompensatedTravel::Within(x, m_CompEngine, storedStrokeMode, minimum, maximum);
+}
+
+bool MotionCore::IsOrdinaryCalibratedXCommandAllowed(const MotionCommand& c) const noexcept
+{
+    if (!m_CompEngine.IsXStagedProfileAdmitted()) return true;
+    const bool line = c.pathCoreRetainedTraversal || c.pathCoreFeedExactStop || c.cncFeedLookahead || c.pathCoreRotaryFeedExactStop ||
+        c.pathCoreZCFeedExactStop || c.pathCoreXYZCFeedExactStop || c.pathCoreXYZCUVFeedExactStop;
+    if (!line && !c.pathCorePlanarCircle) return IsCalibratedPositioningXCommandAllowed(c);
+    if (c.axisCount <= 0 || c.axisCount > MAX_AXES || !m_pContexts || m_pContexts->empty() ||
+        c.mem_enableTransform || m_Group.enableTransform || m_Group.jumpManager.state != JumpState::IDLE) return false;
+    const auto& x = (*m_pContexts)[0];
+    if (!m_CompEngine.HasGroupAxisReference(x) || !IsPbcControlScope(x) ||
+        !std::isfinite(x.resolution_PPR) || !std::isfinite(x.finalLead) ||
+        x.resolution_PPR <= 0.0 || x.finalLead <= 0.0) return false;
+    const double ppu = x.resolution_PPR / x.finalLead;
+    if (!std::isfinite(ppu) || ppu <= 0.0) return false;
+    const double current = x.logicalCmdPos.Load();
+    if (!std::isfinite(current)) return false;
+    double low=current, high=current;
+    const auto include=[&](double pulse) noexcept {
+        if (!std::isfinite(pulse)) return false;
+        low=(std::min)(low,pulse); high=(std::max)(high,pulse); return true;
+    };
+    int xSlot=-1;
+    for(int i=0;i<c.axisCount;++i) if(c.axisIndices[i]==0) xSlot=i;
+    if(xSlot>=0 && !include(c.targetPos[xSlot])) return false;
+    if(c.pathCoreRetainedTraversal){
+        double startU=0.0, endU=0.0, distance=0.0, begin=0.0, end=0.0;
+        if(!GetMotionRetainedInterval(c,startU,endU,distance) ||
+            !EvaluateMotionRetainedPulseCanonical(c,0U,startU,begin) ||
+            !EvaluateMotionRetainedPulseCanonical(c,0U,endU,end) || !include(begin) || !include(end)) return false;
+        if(c.pathCorePlanarCircle && !OrdinaryFeedCompensatedTravel::IncludeArcExtrema(
+            c.mem_centerX,c.mem_radius,c.mem_startAngle+startU*c.mem_totalAngle,
+            (endU-startU)*c.mem_totalAngle,0U,low,high)) return false;
+    }else if(c.cncCornerBlend){
+        double prefix=0.0;
+        if(!ResolveCncCornerBlend(c,prefix) || !include(c.mem_startPos[0]) || !include(c.mem_ratio[0]) ||
+            !OrdinaryFeedCompensatedTravel::IncludeArcExtrema(c.centerPos[0],c.mem_radius,
+                c.mem_startAngle,c.mem_totalAngle,0U,low,high))return false;
+    }else if(c.pathCorePlanarCircle && xSlot>=0){
+        NCArcPlaneAxes plane{};
+        if(!TryGetNCArcPlaneAxes(c.sourcePlaneMode,plane) || c.axisCount!=2 ||
+            c.axisIndices[0]!=static_cast<int>(plane.u) || c.axisIndices[1]!=static_cast<int>(plane.v) ||
+            m_pContexts->size()<=plane.u || m_pContexts->size()<=plane.v)return false;
+        // Match the consumer's start: lookahead/cutter circles have a frozen
+        // authored source, regular exact stops start from the logical servo tail.
+        const bool cached=c.cncFeedLookahead || c.sourceTranslation.cutterMode!=40;
+        const auto start=[&](unsigned i,unsigned axis){
+            return cached ? c.mem_startPos[c.cncFeedLookahead ? i : axis] : (*m_pContexts)[axis].logicalCmdPos.Load();
+        };
+        const double u=start(0,plane.u), v=start(1,plane.v);
+        double pulseTolerance=0.0, mmTolerance=0.0;
+        NCPathCoreArcPulseGeometry arc{};
+        if(!include(xSlot==0?u:v) || !TryGetMotionArcSourceRoundoffPulse(c,m_pContexts,pulseTolerance,mmTolerance) ||
+            !ResolveNCPathCorePlanarCirclePulse(u,v,c.targetPos[0],c.targetPos[1],c.centerPos[0],c.centerPos[1],
+                c.startRadius,c.dir,c.pathCoreFullCircle,arc,pulseTolerance) ||
+            !OrdinaryFeedCompensatedTravel::IncludeArcExtrema(c.centerPos[xSlot],arc.radius,arc.startAngle,
+                arc.sweepRadians,static_cast<unsigned>(xSlot),low,high))return false;
+    }
+    return IsOrdinaryCalibratedXTravelAllowed(low/ppu,high/ppu,c.sourceTranslation.storedStrokeMode);
 }
 
 bool MotionCore::IsG80IncomingReady(const AxisContext& axis) const noexcept
@@ -6782,7 +6847,7 @@ bool MotionCore::MapEDM110Excursion() noexcept
 {
     EDM109::Point position{}, velocity{};
     if (!IsEDM110VirtualCurrent() || !m_edm110.Map(position, velocity))
-    { TripEDM94(EDM94::Reason::Identity); TriggerGroupMappingIntegrityEmergencyStop(-1, true); return false; }
+    { TripEDM94(EDM94::Reason::Identity); TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_EDM110_GEOMETRY); return false; }
     const bool zero = m_edm110.Current().v == 0.0;
     m_edm110SameReferencePriorTick = zero && m_edm110MappedZero &&
         m_edm110MappedTick != 0ULL && m_edm110MappedTick + 1ULL == m_ncSettleRuntimeCycleTick &&
@@ -7943,12 +8008,12 @@ bool MotionCore::MapEDM114Curve(AxisCommand& command) noexcept
         std::fabs(command.instantCmdPos - m_edm114LastPosition - integral) > tolerance ||
         (sameTick && command.instantCmdVel != m_edm114LastVelocity))
     { p.failed = true; p.reason = EDM114::Reason::Clock; PublishEDM114Feedback();
-      TripEDM94(EDM94::Reason::Identity); TriggerGroupMappingIntegrityEmergencyStop(-1, true); return false; }
+      TripEDM94(EDM94::Reason::Identity); TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_EDM114_CLOCK); return false; }
     if (!IsEDM114MappingCurrent() || !m_edm114Mapping.Eval(command.instantCmdPos, command.instantCmdVel,
         scalarAcceleration, position, velocity, acceleration))
     {
         p.failed = true; p.reason = EDM114::Reason::Geometry; PublishEDM114Feedback();
-        TripEDM94(EDM94::Reason::Identity); TriggerGroupMappingIntegrityEmergencyStop(-1, true); return false;
+        TripEDM94(EDM94::Reason::Identity); TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_EDM114_GEOMETRY); return false;
     }
     if (!m_safetyControlledStopInProgress && !m_edm94.ForceZero())
     {
@@ -8290,7 +8355,7 @@ bool MotionCore::MapEDM109Line(AxisCommand& command) noexcept
         !m_edm109Mapping.MapPulse(command.instantCmdPos, command.instantCmdVel, position, velocity))
     {
         TripEDM94(EDM94::Reason::Identity);
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true); return false;
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_EDM109_GEOMETRY); return false;
     }
     if (IsFixedPlanarLineEndpointScope() && m_Group.virtualAxis.state == MotionState::MotionState_IDLE)
     {
@@ -9795,7 +9860,7 @@ void MotionCore::LatchEDMZFixtureFrameIntegrityFailure() noexcept
     StopEDMZFixtureFromRuntime();
     m_edmZObservation.pdoValid = false;
     ApplyEDMZFixtureDecision(m_edmZPolicy.RefreshFacts(m_edmZObservation));
-    TriggerGroupMappingIntegrityEmergencyStop(2, true);
+    TriggerGroupMappingIntegrityEmergencyStop(2, true, AlarmManager::GROUP_EDM_Z_FRAME);
 }
 
 void MotionCore::ObserveEDMZFixtureRuntimeClock(
@@ -10305,7 +10370,7 @@ bool MotionCore::SealEDMZFixtureSerializedImage(ServoOutputFrameReservation& res
 
 void MotionCore::ObserveNCSettleRuntimeCycle(
     std::uint64_t runtimeCycleTick,
-    bool pdoCycleValid, bool cleanReceiveDeadline, bool confirmedCombinedReturn) noexcept
+    bool pdoCycleValid, bool cleanReceiveDeadline, bool confirmedCombinedReturn, bool transientPdoMiss) noexcept
 {
     const bool hadPreviousObservation = m_ncSettleRuntimeObserved;
     const bool adjacentToPrevious =
@@ -10344,7 +10409,7 @@ void MotionCore::ObserveNCSettleRuntimeCycle(
     ObserveEDMZFixtureRuntimeClock(runtimeCycleTick, pdoCycleValid, adjacentToPrevious);
     ObserveCollisionProtectionRuntime(); // Always physical, including HOLD/Reset/invalid-PDO callbacks.
     ObserveG80RuntimeInput();
-    ObserveG76SphereRuntimeInput(cleanReceiveDeadline, confirmedCombinedReturn);
+    ObserveG76SphereRuntimeInput(cleanReceiveDeadline, confirmedCombinedReturn, transientPdoMiss);
     ObserveRotarySpindleRuntimeInput(); // EDM289: includes invalid-PDO cancellation.
 
     // TUNE01: this source hook runs even when an invalid PDO skips Motion.
@@ -15094,47 +15159,14 @@ void MotionCore::RequestEmergencyStopAllAxes() noexcept
 }
 
 bool MotionCore::TryPublishGroupMappingIntegrityAlarmRequest(
-    MotionExecutionEpoch executionEpoch) noexcept
+    MotionExecutionEpoch executionEpoch, int code, int axisIndex, MotionMappingAlarmMailbox::Writer writer) noexcept
 {
-    // AlarmManager remains NC single-writer.  Motion publishes only this
-    // coherent request; the 10 ms NC task materializes Alarm 3021 before it
-    // drains any causal/retirement terminal feedback.
-    if (executionEpoch == MOTION_EXECUTION_EPOCH_INVALID ||
-        AlarmManager::GetInstance().HasAlarm())
-    {
-        return false;
-    }
-
-    std::uint64_t observed =
-        m_p1MappingIntegrityAlarmRequestPublication.load(
-            std::memory_order_acquire);
-    if ((observed & P1_MAPPING_ALARM_PENDING) != 0ULL)
-    {
-        return false;
-    }
-
-    const std::uint64_t previousSequence =
-        (observed & P1_MAPPING_ALARM_SEQUENCE_MASK) >>
-        P1_MAPPING_ALARM_SEQUENCE_SHIFT;
-    const std::uint64_t nextSequence =
-        previousSequence >= P1_MAPPING_ALARM_SEQUENCE_MAX
-        ? 1ULL
-        : previousSequence + 1ULL;
-    const std::uint64_t desired =
-        P1_MAPPING_ALARM_PENDING |
-        (nextSequence << P1_MAPPING_ALARM_SEQUENCE_SHIFT) |
-        static_cast<std::uint64_t>(executionEpoch);
-
-    return m_p1MappingIntegrityAlarmRequestPublication.compare_exchange_strong(
-        observed,
-        desired,
-        std::memory_order_acq_rel,
-        std::memory_order_acquire);
+    if (AlarmManager::GetInstance().HasAlarm()) return false;
+    return m_p1MappingIntegrityAlarmRequestPublication.Publish(executionEpoch, code, axisIndex, writer);
 }
 
 void MotionCore::TriggerGroupMappingIntegrityEmergencyStop(
-    int axisIndex,
-    bool forceExecutionInvalidation) noexcept
+    int axisIndex, bool forceExecutionInvalidation, int alarmCode) noexcept
 {
     // AL3021 is an Alarm/E-stop containment path, never a continuation of an
     // operator RESET controlled stop.
@@ -15151,7 +15183,7 @@ void MotionCore::TriggerGroupMappingIntegrityEmergencyStop(
     // formal Alarm first so J.6.3.2 can correlate the pre-latched E-stop and
     // SAFETY ownership is released only through the normal Reset lifecycle.
     TryPublishGroupMappingIntegrityAlarmRequest(
-        causalEpoch);
+        causalEpoch, alarmCode, axisIndex, MotionMappingAlarmMailbox::Writer::RT);
 
     // This is already the RT consumer.  When the ticket-bound SAFETY
     // takeover completes now, apply and retire the action directly without
@@ -17612,12 +17644,12 @@ bool MotionCore::RejectFrontCommandForPathModeAuthority(
         1ULL,
         std::memory_order_relaxed);
     m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
-    TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+    TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_PATH_AUTHORITY);
     RejectMotionCommand(
         rejectedCommand,
         MotionRejectReason::INVALID_GEOMETRY,
         static_cast<std::uint32_t>(
-            AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
+            AlarmManager::GROUP_PATH_AUTHORITY));
     return true;
 }
 
@@ -17681,7 +17713,7 @@ void MotionCore::RejectInvalidProducerMotionCommand(
     MotionCommandSource commandSource,
     const MotionOwnerLease& ownerLease,
     MotionExecutionIdentity* producedIdentity,
-    MotionOwnerLease* producedOwnerLease) noexcept
+    MotionOwnerLease* producedOwnerLease, int alarmCode, int alarmAxis) noexcept
 {
     m_p1InvalidProducerRejectCount.fetch_add(
         1ULL,
@@ -17710,7 +17742,7 @@ void MotionCore::RejectInvalidProducerMotionCommand(
     // producer terminal notice. NC owns the AlarmManager write and opens the
     // old-Epoch lifecycle boundary before draining that notice.
     m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
-    TryPublishGroupMappingIntegrityAlarmRequest(executionEpoch);
+    TryPublishGroupMappingIntegrityAlarmRequest(executionEpoch, alarmCode, alarmAxis);
 
     // This API is called from the NC producer. Publish an RT-owned request;
     // never mutate AxisContext directly from the 10 ms side.
@@ -17721,7 +17753,7 @@ void MotionCore::RejectInvalidProducerMotionCommand(
         MotionFeedbackType::REJECTED,
         MotionRejectReason::INVALID_GEOMETRY,
         static_cast<std::uint32_t>(
-            AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY),
+            alarmCode),
         0.0);
 
     ObserveCommandPathModeProducer(command, false);
@@ -18639,9 +18671,8 @@ bool MotionCore::TryDequeueNextMotionCommand(
 
         if (authorizationFailure == MotionRejectReason::NONE)
         {
-            if(ContainCollisionPositioningRuntime(command)){
-                RejectMotionCommand(command,MotionRejectReason::NOT_READY,
-                    m_collisionCurrent.valid?AlarmManager::SHORT_CIRCUIT:AlarmManager::SHORT_PROTECTION_INPUT_INVALID);
+            if (const int alarm = ContainCollisionPositioningRuntime(command)) {
+                RejectMotionCommand(command, MotionRejectReason::NOT_READY, alarm);
                 return false;
             }
             return true;
@@ -20810,6 +20841,13 @@ bool MotionCore::PreparePbcXControl(const AxisContext& axis, const AxisCommand& 
     const bool disabledIdentity = !(axis.enablePitch || axis.enableBacklash) &&
         IsPbcCoordinateIdentity(axis);
     if (axis.axisIndex != 0) return disabledIdentity;
+    // A transport pause serializes a separate, verified all-zero image.
+    // Keep monitoring physical following error without issuing an offset
+    // proposal that the wire fence cannot carry.
+    if (m_g76SphereRunning && m_g76Dropout.active) {
+        return !m_pbcXRetainRecoveryRequired.load(std::memory_order_acquire) &&
+            !HasPbcXUnresolvedActiveOutput() && m_CompEngine.ReadFrozenGroupX(axis, command, control);
+    }
     const MotionOwnerLease owner = GetMotionOwnerLease();
     // Only a current HOME owner may use the exact-zero numerical transform
     // while HOME is frozen or the first reference has not yet been committed.
@@ -25470,7 +25508,7 @@ bool MotionCore::TryCompleteFixedPlanarLineEndpoint(AxisCommand& command) noexce
     if (!valid)
     {
         endpointCommit.Release();
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_FEED_ENDPOINT);
         return false;
     }
     // All axes and the complete lifecycle tuple passed before the first write.
@@ -27536,6 +27574,16 @@ void MotionCore::Run_Servo_Loop(DriveType& servo, AxisContext& axis, const AxisC
     pbc::ControlFrame control{};
     if (!PreparePbcXControl(axis, cmd, control))
     {
+        // A rejected live X correction invalidates this whole machining
+        // image, including already-computed peers. The dedicated transport
+        // pause and the safety owner retain their independent zero fences.
+        if (axis.axisIndex == 0 && (axis.enablePitch || axis.enableBacklash) &&
+            m_g76SphereRunning && !m_g76Dropout.active && m_ncSettleRuntimeCycleValid &&
+            m_ncSettleRuntimeCycleContiguous && !m_safetyControlledStopInProgress &&
+            !HasPendingSafetyOrRecoveryRequests() && !IsG76SphereResetOutputHeld()) {
+            m_g76SphereFinalGuard.faultedTick = m_ncSettleRuntimeCycleTick;
+            FailG76SphereRuntime(3U, true);
+        }
         WriteServoTargetVelocityCommand(servo.pOutput, axis.axisIndex, 0);
         return;
     }
@@ -28501,7 +28549,7 @@ void MotionCore::UpdateMotionObserved(
                 axis.axisIndex,
                 std::memory_order_release);
             TriggerGroupMappingIntegrityEmergencyStop(
-                axis.axisIndex);
+                axis.axisIndex, false, AlarmManager::GROUP_ORPHAN);
             cmd.instantCmdPos = axis.currentCmdPos;
             cmd.instantCmdVel = 0.0;
         }
@@ -28982,7 +29030,7 @@ bool MotionCore::TryLineMove(
             commandSource,
             entryOwnerLease,
             producedIdentity,
-            producedOwnerLease);
+            producedOwnerLease, AlarmManager::GROUP_PRODUCER_LINE);
         return false;
     }
 
@@ -29005,7 +29053,7 @@ bool MotionCore::TryLineMove(
             commandSource,
             commandOwnerLease,
             producedIdentity,
-            producedOwnerLease);
+            producedOwnerLease, AlarmManager::GROUP_PRODUCER_TIMING);
         return false;
     }
 
@@ -29037,7 +29085,7 @@ bool MotionCore::TryLineMove(
                 commandSource,
                 commandOwnerLease,
                 producedIdentity,
-                producedOwnerLease);
+                producedOwnerLease, AlarmManager::GROUP_PRODUCER_AXIS);
             return false;
         }
         seenAxis[static_cast<std::size_t>(axisIndex)] = true;
@@ -29205,7 +29253,7 @@ bool MotionCore::TryLineMove(
             targetPos[0] != cncCorner->endPulse[0] || targetPos[1] != cncCorner->endPulse[1])
         {
             RejectInvalidProducerMotionCommand(invalidCommand, commandEpoch, commandSource,
-                commandOwnerLease, producedIdentity, producedOwnerLease);
+                commandOwnerLease, producedIdentity, producedOwnerLease, AlarmManager::GROUP_PRODUCER_CORNER);
             return false;
         }
         // DK producer validates its extra speed permission before an aborting
@@ -29223,7 +29271,7 @@ bool MotionCore::TryLineMove(
                         (1.0 + 16.0 * std::numeric_limits<double>::epsilon()))
                 {
                     RejectInvalidProducerMotionCommand(invalidCommand, commandEpoch, commandSource,
-                        commandOwnerLease, producedIdentity, producedOwnerLease);
+                        commandOwnerLease, producedIdentity, producedOwnerLease, AlarmManager::GROUP_PREFIX_SPEED);
                     return false;
                 }
                 ppm = next;
@@ -29282,7 +29330,7 @@ bool MotionCore::TryLineMove(
         if (!geometryValid)
         {
             RejectInvalidProducerMotionCommand(invalidCommand, commandEpoch, commandSource,
-                commandOwnerLease, producedIdentity, producedOwnerLease);
+                commandOwnerLease, producedIdentity, producedOwnerLease, AlarmManager::GROUP_PRODUCER_REBUILD);
             return false;
         }
     }
@@ -30463,10 +30511,13 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
                         slot == 0U ? frontCommand.mem_startPos[6] : frontCommand.mem_ratio[6]));
         }
     }
-    if (!IsMotionCommandConsumerGeometryValid(
-        frontCommand,
-        m_pContexts) || !zcStartAndTravelValid || !xyzcStartAndTravelValid || !xyzcuvStartAndTravelValid ||
-        (frontCommand.pathCoreRotaryFeedExactStop &&
+    const int preflightAlarm = [&]() noexcept -> int {
+        if (!IsMotionCommandConsumerGeometryValid(frontCommand, m_pContexts)) return AlarmManager::GROUP_COMMAND_GEOMETRY;
+        if (!IsOrdinaryCalibratedXCommandAllowed(frontCommand)) return AlarmManager::GROUP_X_CALIBRATION;
+        if (!zcStartAndTravelValid) return AlarmManager::GROUP_ZC_START;
+        if (!xyzcStartAndTravelValid) return AlarmManager::GROUP_XYZC_START;
+        if (!xyzcuvStartAndTravelValid) return AlarmManager::GROUP_XYZCUV_START;
+        if (frontCommand.pathCoreRotaryFeedExactStop &&
             (m_Group.enableHistory || m_Group.enableTransform ||
                 m_Group.jumpManager.state != JumpState::IDLE || m_pathHold.sourceSeen ||
                 !std::isfinite(m_Group.feedrateOverride) || m_Group.feedrateOverride < 0.0 ||
@@ -30475,7 +30526,10 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
                 !m_pCoordMgr->IsTargetWithinSoftwareTravelLimit((*m_pContexts)[frontCommand.axisIndices[0]],
                     frontCommand.mem_startPos[0] / frontCommand.mem_ratio[0]) ||
                 !m_pCoordMgr->IsTargetWithinSoftwareTravelLimit((*m_pContexts)[frontCommand.axisIndices[0]],
-                    frontCommand.targetPos[0] / frontCommand.mem_ratio[0]))))
+                    frontCommand.targetPos[0] / frontCommand.mem_ratio[0]))) return AlarmManager::GROUP_ROTARY_START;
+        return 0;
+    }();
+    if (preflightAlarm)
     {
         MotionCommand invalidCommand{};
         // The lifecycle tuple may win after the peek. Never overwrite a
@@ -30524,12 +30578,12 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
                 m_p1LastOrphanAxisIndex.store(
                     -1,
                     std::memory_order_release);
-                TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+                TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_QUEUE_ID);
                 RejectMotionCommand(
                     invalidCommand,
                     MotionRejectReason::INVALID_GEOMETRY,
                     static_cast<std::uint32_t>(
-                        AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
+                        AlarmManager::GROUP_QUEUE_ID));
             }
             return;
         }
@@ -30546,12 +30600,12 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
             1ULL,
             std::memory_order_relaxed);
         m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, preflightAlarm);
         RejectMotionCommand(
             invalidCommand,
             MotionRejectReason::INVALID_GEOMETRY,
             static_cast<std::uint32_t>(
-                AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
+                preflightAlarm));
         return;
     }
 
@@ -30657,7 +30711,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
             1ULL,
             std::memory_order_relaxed);
         m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
-        TriggerGroupMappingIntegrityEmergencyStop(-1);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, false, AlarmManager::GROUP_CRUISE_SPEED);
         return;
     }
 
@@ -30684,7 +30738,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
             1ULL,
             std::memory_order_relaxed);
         m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
-        TriggerGroupMappingIntegrityEmergencyStop(-1);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, false, AlarmManager::GROUP_END_SPEED);
         return;
     }
 
@@ -30723,7 +30777,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
                 1ULL,
                 std::memory_order_relaxed);
             m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
-            TriggerGroupMappingIntegrityEmergencyStop(-1);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, false, AlarmManager::GROUP_MODE_SWITCH);
             return;
         }
 
@@ -30742,7 +30796,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
                 1ULL,
                 std::memory_order_relaxed);
             m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
-            TriggerGroupMappingIntegrityEmergencyStop(-1);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, false, AlarmManager::GROUP_SWITCH_MOVING);
             return;
         }
     }
@@ -30832,7 +30886,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
                 std::memory_order_relaxed);
             TriggerGroupMappingIntegrityEmergencyStop(
                 m_p1LastOrphanAxisIndex.load(
-                    std::memory_order_acquire));
+                    std::memory_order_acquire), false, AlarmManager::GROUP_RETIRE);
             return;
         }
 
@@ -31015,17 +31069,19 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
         return true;
     };
 
-    if (!exactPeekedIdentity || cmd.pathCoreEccentricCFeedExactStop ||
-        commandPathModeAuthorityDecision !=
-        frontPathModeAuthorityDecision ||
-        !IsMotionCommandConsumerGeometryValid(cmd, m_pContexts) ||
-        (cmd.pathCorePlanarCircle && cmd.sourceTranslation.cutterMode != 40 &&
-            !CutterCircleStartMatches(cmd, m_pContexts)) ||
-        (hasOutgoingCommand &&
-            mappingChanged !=
-            (!MotionCommandsHaveIdenticalAxisMapping(
-                m_Group.currentCmd,
-                cmd))))
+    const int dequeueAlarm = [&]() noexcept -> int {
+        if (!exactPeekedIdentity) return AlarmManager::GROUP_QUEUE_ID;
+        if (cmd.pathCoreEccentricCFeedExactStop) return AlarmManager::GROUP_ECCENTRIC_LOADER;
+        if (commandPathModeAuthorityDecision != frontPathModeAuthorityDecision) return AlarmManager::GROUP_PATH_MODE_CHANGED;
+        if (!IsMotionCommandConsumerGeometryValid(cmd, m_pContexts)) return AlarmManager::GROUP_COMMAND_GEOMETRY;
+        if (!IsOrdinaryCalibratedXCommandAllowed(cmd)) return AlarmManager::GROUP_X_CALIBRATION;
+        if (cmd.pathCorePlanarCircle && cmd.sourceTranslation.cutterMode != 40 &&
+            !CutterCircleStartMatches(cmd, m_pContexts)) return AlarmManager::GROUP_CUTTER_ARC_START;
+        if (hasOutgoingCommand && mappingChanged != !MotionCommandsHaveIdenticalAxisMapping(m_Group.currentCmd, cmd))
+            return AlarmManager::GROUP_HANDOVER_CHANGED;
+        return 0;
+    }();
+    if (dequeueAlarm)
     {
         if (RejectPoppedCommandIfLifecycleSuperseded())
         {
@@ -31035,12 +31091,12 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
             1ULL,
             std::memory_order_relaxed);
         m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, dequeueAlarm);
         RejectMotionCommand(
             cmd,
             MotionRejectReason::INVALID_GEOMETRY,
             static_cast<std::uint32_t>(
-                AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
+                dequeueAlarm));
         return;
     }
 
@@ -31059,7 +31115,8 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
         }
 
         const AxisContext& incomingAxis = (*m_pContexts)[axisIndex];
-        if (!IsIncomingPhysicalAxisReadyForGroup(incomingAxis))
+        const int incomingAlarm = IncomingAxisReadinessAlarm(incomingAxis);
+        if (incomingAlarm != 0)
         {
             if (RejectPoppedCommandIfLifecycleSuperseded())
             {
@@ -31071,12 +31128,12 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
             m_p1LastOrphanAxisIndex.store(
                 axisIndex,
                 std::memory_order_release);
-            TriggerGroupMappingIntegrityEmergencyStop(axisIndex, true);
+            TriggerGroupMappingIntegrityEmergencyStop(axisIndex, true, incomingAlarm);
             RejectMotionCommand(
                 cmd,
                 MotionRejectReason::NOT_READY,
                 static_cast<std::uint32_t>(
-                    AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
+                    incomingAlarm));
             return;
         }
     }
@@ -31120,12 +31177,12 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
                 std::memory_order_relaxed);
             TriggerGroupMappingIntegrityEmergencyStop(
                 m_p1LastOrphanAxisIndex.load(
-                    std::memory_order_acquire));
+                    std::memory_order_acquire), false, AlarmManager::GROUP_RETIRE);
             RejectMotionCommand(
                 cmd,
                 MotionRejectReason::NOT_READY,
                 static_cast<std::uint32_t>(
-                    AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
+                    AlarmManager::GROUP_RETIRE));
             return;
         }
     }
@@ -31184,12 +31241,12 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
                 axisIndex,
                 std::memory_order_release);
             lifecycleCommit.Release();
-            TriggerGroupMappingIntegrityEmergencyStop(axisIndex, true);
+            TriggerGroupMappingIntegrityEmergencyStop(axisIndex, true, AlarmManager::GROUP_INCOMING);
             RejectMotionCommand(
                 cmd,
                 MotionRejectReason::NOT_READY,
                 static_cast<std::uint32_t>(
-                    AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
+                    AlarmManager::GROUP_INCOMING));
             return;
         }
     }
@@ -31219,12 +31276,12 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
                     axisIndex,
                     std::memory_order_release);
                 lifecycleCommit.Release();
-                TriggerGroupMappingIntegrityEmergencyStop(axisIndex, true);
+                TriggerGroupMappingIntegrityEmergencyStop(axisIndex, true, AlarmManager::GROUP_IDLE_IMAGE);
                 RejectMotionCommand(
                     cmd,
                     MotionRejectReason::NOT_READY,
                     static_cast<std::uint32_t>(
-                        AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
+                        AlarmManager::GROUP_IDLE_IMAGE));
                 return;
             }
             ++retiredAxisCount;
@@ -31507,12 +31564,12 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
             std::memory_order_relaxed);
         m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
         lifecycleCommit.Release();
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_SPEED_FLOOR);
         RejectMotionCommand(
             m_Group.currentCmd,
             MotionRejectReason::INVALID_GEOMETRY,
             static_cast<std::uint32_t>(
-                AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
+                AlarmManager::GROUP_SPEED_FLOOR));
 
         return true;
     };
@@ -31539,12 +31596,12 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
             std::memory_order_relaxed);
         m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
         lifecycleCommit.Release();
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_DERIVED_GEOMETRY);
         RejectMotionCommand(
             cmd,
             MotionRejectReason::INVALID_GEOMETRY,
             static_cast<std::uint32_t>(
-                AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
+                AlarmManager::GROUP_DERIVED_GEOMETRY));
     };
 
 
@@ -32576,7 +32633,7 @@ void MotionCore::ArcMove(const std::vector<int>& axes, const std::vector<double>
             invalidCommand,
             commandEpoch,
             commandSource,
-            commandOwnerLease);
+            commandOwnerLease, nullptr, nullptr, AlarmManager::GROUP_PRODUCER_ARC);
         return;
     }
 
@@ -32598,7 +32655,7 @@ void MotionCore::ArcMove(const std::vector<int>& axes, const std::vector<double>
                 invalidCommand,
                 commandEpoch,
                 commandSource,
-                commandOwnerLease);
+                commandOwnerLease, nullptr, nullptr, AlarmManager::GROUP_PRODUCER_ARC_AXIS);
             return;
         }
         seenAxis[static_cast<std::size_t>(axisIndex)] = true;
@@ -33786,6 +33843,7 @@ void MotionCore::Process_Forward_Crossing()
 
     if(ContainCollisionPositioningRuntime(frontCommand))return;
     const bool forwardMappingSafe =
+        IsCalibratedPositioningXCommandAllowed(frontCommand) &&
         IsMotionCommandConsumerGeometryValid(
             m_Group.currentCmd,
             m_pContexts) &&
@@ -33811,7 +33869,7 @@ void MotionCore::Process_Forward_Crossing()
         m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
         if (!HasPendingExecutionEpochChange())
         {
-            TriggerGroupMappingIntegrityEmergencyStop(-1);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, false, AlarmManager::GROUP_HISTORY_MAP);
         }
         return;
     }
@@ -33879,6 +33937,7 @@ void MotionCore::Process_Forward_Crossing()
 
     if (!exactPeekedIdentity ||
         !IsMotionCommandConsumerGeometryValid(nextCommand, m_pContexts) ||
+        !IsCalibratedPositioningXCommandAllowed(nextCommand) ||
         !IsMotionCommandHistorySnapshotValid(nextCommand) ||
         !MotionCommandsHaveIdenticalAxisMapping(
             m_Group.currentCmd,
@@ -33896,13 +33955,13 @@ void MotionCore::Process_Forward_Crossing()
         m_p1LastOrphanAxisIndex.store(-1, std::memory_order_release);
         if (!HasPendingExecutionEpochChange())
         {
-            TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_HISTORY_MAP);
         }
         RejectMotionCommand(
             nextCommand,
             MotionRejectReason::INVALID_GEOMETRY,
             static_cast<std::uint32_t>(
-                AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
+                AlarmManager::GROUP_HISTORY_MAP));
         return;
     }
 
@@ -34176,7 +34235,8 @@ double MotionCore::PlanTrapezoidal_B2(double currentPos, double targetPos, doubl
 
     return currentPos + (currentVel * dt);
 }
-bool MotionCore::ArePhysicalGroupAxesReadyForTerminal() const noexcept
+bool MotionCore::ArePhysicalGroupAxesReadyForTerminal(bool transportPause,
+    const NCG76SphereCycle::Point8* recoveryReference) const noexcept
 {
     // A paused compound child retains its callback and queue position. No
     // terminal publication may cross HOLD, even if a generic axis endpoint
@@ -34203,8 +34263,29 @@ bool MotionCore::ArePhysicalGroupAxesReadyForTerminal() const noexcept
         int idx = m_Group.axisIndices[i];
         const AxisContext& realAxis = (*m_pContexts)[idx];
 
-        // 計算大腦完美位置與實體馬達位置的落差
+        // A transport pause proves standstill independently of endpoint
+        // completion. An unfinished ramp stays parked at its last accepted
+        // frame until normal scheduling resumes after the wire-zero dwell.
+        bool frozenCorrection = false;
+        if (transportPause && idx == 0 && (realAxis.enablePitch || realAxis.enableBacklash)) {
+            if (!G76DropoutOutputScopeCurrent() || HasPbcXUnresolvedActiveOutput() ||
+                m_pbcXRetainRecoveryRequired.load(std::memory_order_acquire)) return false;
+            AxisCommand frozen{};
+            frozen.instantCmdPos = realAxis.currentCmdPos;
+            frozen.instantCmdVel = realAxis.currentCmdVel;
+            pbc::ControlFrame control{};
+            frozenCorrection = m_CompEngine.ReadFrozenGroupX(realAxis, frozen, control);
+            if (!frozenCorrection) return false;
+        }
         double currentLag = std::abs(realAxis.GetMechanicalFollowingErrorPulse());
+        if (transportPause && recoveryReference && idx < 3) {
+            const double ppu=m_g76SphereFrozen.pulsePerNative[idx];
+            const double pulse=(*recoveryReference)[idx]*ppu;
+            if (!std::isfinite(ppu) || ppu <= 0.0 || !std::isfinite(pulse)) return false;
+            currentLag=std::abs(pbc::FollowingErrorPulse(realAxis.enablePitch||realAxis.enableBacklash,
+                realAxis.currentCompOffset_unit,pulse,realAxis.currentActPos,realAxis.resolution_PPR,
+                realAxis.finalLead,realAxis.mechanicalCompensationFrame));
+        }
 
         // 只要有一軸還沒擠進到位視窗，就判定尚未結束！
         if (!std::isfinite(realAxis.currentCmdPos) ||
@@ -34226,7 +34307,7 @@ bool MotionCore::ArePhysicalGroupAxesReadyForTerminal() const noexcept
             currentLag > realAxis.inPositionWindow_Pulse ||
             !(m_safetyControlledStopInProgress ?
                 IsMechanicalCompensationReadyForStop(realAxis) :
-                realAxis.IsMechanicalCompensationReadyForCompletion()))
+                (frozenCorrection || realAxis.IsMechanicalCompensationReadyForCompletion())))
         {
             allPhysicalInPos = false;
             break; // 退堂！繼續等！
@@ -34339,7 +34420,7 @@ void MotionCore::UpdateInterpolation()
         !m_safetyControlledStopInProgress && !HasPendingExecutionEpochChange() &&
         GetCommandAuthorizationFailure(m_Group.currentCmd) == MotionRejectReason::NOT_READY)
     {
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_ECCENTRIC_AUTH);
         return;
     }
     if (m_Group.isActive &&
@@ -34380,7 +34461,7 @@ void MotionCore::UpdateInterpolation()
             !std::isfinite(m_Group.feedrateOverride) ||
             (m_Group.feedrateOverride != 0.0 && m_Group.feedrateOverride != 1.0)))
     {
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_ECCENTRIC_MODE);
         return;
     }
 
@@ -34390,7 +34471,7 @@ void MotionCore::UpdateInterpolation()
             m_Group.jumpManager.state != JumpState::IDLE ||
             m_Group.pathMode != PathMode::EXACT_STOP))
     {
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_REPLAY_MODE);
         return;
     }
 
@@ -34406,7 +34487,7 @@ void MotionCore::UpdateInterpolation()
             !std::isfinite(m_Group.feedrateOverride) || m_Group.feedrateOverride < 0.0 ||
             m_Group.feedrateOverride > 1.0))
     {
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_AUX_MODE);
         return;
     }
 
@@ -34418,7 +34499,7 @@ void MotionCore::UpdateInterpolation()
             m_Group.pathMode != PathMode::CONTINUOUS || !std::isfinite(m_Group.feedrateOverride) ||
             m_Group.feedrateOverride < 0.0 || m_Group.feedrateOverride > 1.0))
     {
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_CORNER_MODE);
         return;
     }
 
@@ -34427,7 +34508,7 @@ void MotionCore::UpdateInterpolation()
         (m_Group.enableHistory || m_Group.enableTransform ||
             m_Group.jumpManager.state != JumpState::IDLE || m_Group.pathMode != PathMode::EXACT_STOP))
     {
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_HOLD_MODE);
         return;
     }
 
@@ -34445,6 +34526,8 @@ void MotionCore::UpdateInterpolation()
     // =====================================================================
     std::array<bool, MAX_AXES> currentGroupMembership{};
     bool currentGroupMappingValid = true;
+    int groupMapAlarm = AlarmManager::GROUP_ORPHAN;
+    int groupMapAxis = -1;
     if (m_Group.isActive)
     {
         const int safeGroupAxisCount =
@@ -34457,30 +34540,36 @@ void MotionCore::UpdateInterpolation()
             safeGroupAxisCount == m_Group.axisCount &&
             !m_pathHold.unionActive &&
             (IsEDM115ParticipationCurrent() || IsEDM126ParticipationCurrent() || IsEDM173PendingHandoffMembershipCurrent());
-        currentGroupMappingValid =
-            safeGroupAxisCount > 0 &&
-            safeGroupAxisCount == m_Group.axisCount &&
-            (m_pathHold.unionActive ? IsPathCoreHoldEffectiveMappingValid() :
-                (generatedParticipationCurrent || m_Group.currentCmd.axisCount == m_Group.axisCount));
-
-        for (int slot = 0;
-            currentGroupMappingValid && slot < safeGroupAxisCount;
-            ++slot)
+        if (safeGroupAxisCount <= 0 || safeGroupAxisCount != m_Group.axisCount) {
+            groupMapAlarm = AlarmManager::GROUP_COUNT;
+            currentGroupMappingValid = false;
+        } else if (m_pathHold.unionActive) {
+            currentGroupMappingValid = IsPathCoreHoldEffectiveMappingValid();
+            if (!currentGroupMappingValid) groupMapAlarm = AlarmManager::GROUP_HOLD_MAP;
+        } else if (!generatedParticipationCurrent && m_Group.currentCmd.axisCount != m_Group.axisCount) {
+            groupMapAlarm = AlarmManager::GROUP_COMMAND_COUNT;
+            currentGroupMappingValid = false;
+        }
+        for (int slot = 0; currentGroupMappingValid && slot < safeGroupAxisCount; ++slot)
         {
             const int axisIndex = m_Group.axisIndices[slot];
-            if (axisIndex < 0 ||
-                axisIndex >= static_cast<int>(m_pContexts->size()) ||
-                axisIndex >= MAX_AXES ||
-                (!m_pathHold.unionActive && !generatedParticipationCurrent && m_Group.currentCmd.axisIndices[slot] != axisIndex) ||
-                currentGroupMembership[
-                    static_cast<std::size_t>(axisIndex)] ||
-                !(*m_pContexts)[axisIndex].isExist)
-            {
+            if (axisIndex < 0 || axisIndex >= static_cast<int>(m_pContexts->size()) || axisIndex >= MAX_AXES) {
+                groupMapAlarm = AlarmManager::GROUP_SLOT;
                 currentGroupMappingValid = false;
                 break;
             }
-                    currentGroupMembership[
-                        static_cast<std::size_t>(axisIndex)] = true;
+            if (!m_pathHold.unionActive && !generatedParticipationCurrent && m_Group.currentCmd.axisIndices[slot] != axisIndex)
+                groupMapAlarm = AlarmManager::GROUP_ORDER;
+            else if (currentGroupMembership[static_cast<std::size_t>(axisIndex)])
+                groupMapAlarm = AlarmManager::GROUP_DUPLICATE;
+            else if (!(*m_pContexts)[axisIndex].isExist)
+                groupMapAlarm = AlarmManager::GROUP_ABSENT;
+            else {
+                currentGroupMembership[static_cast<std::size_t>(axisIndex)] = true;
+                continue;
+            }
+            groupMapAxis = axisIndex;
+            currentGroupMappingValid = false;
         }
     }
 
@@ -34512,6 +34601,7 @@ void MotionCore::UpdateInterpolation()
 
     if (!currentGroupMappingValid || orphanAxisIndex >= 0)
     {
+        if (orphanAxisIndex >= 0) groupMapAxis = orphanAxisIndex;
         CaptureEDM133FirstCause(EDM126::FirstCauseSite::GroupPrescan,orphanAxisIndex,
             EDM126::FirstCauseMapping|(currentGroupMappingValid?EDM126::FirstCauseOrphan:0U),
             currentGroupMappingValid?EDM126::FirstCauseOrphan:EDM126::FirstCauseMapping);
@@ -34521,8 +34611,7 @@ void MotionCore::UpdateInterpolation()
         m_p1LastOrphanAxisIndex.store(
             orphanAxisIndex,
             std::memory_order_release);
-        TriggerGroupMappingIntegrityEmergencyStop(
-            orphanAxisIndex);
+        TriggerGroupMappingIntegrityEmergencyStop(groupMapAxis, false, groupMapAlarm);
         return;
     }
 
@@ -34538,7 +34627,7 @@ void MotionCore::UpdateInterpolation()
             {
                 // Contain every generated member in the same pass; a cleared
                 // cursor must never leave INTERPOLATING orphan velocities.
-                TriggerGroupMappingIntegrityEmergencyStop(axisIdx, true);
+                TriggerGroupMappingIntegrityEmergencyStop(axisIdx, true, AlarmManager::GROUP_ECCENTRIC_SERVO);
                 return;
             }
             FaultTrackedMotionCommand(
@@ -35082,7 +35171,7 @@ void MotionCore::UpdateInterpolation()
     // =========================================================
     if (m_pathHold.unionActive && (!std::isfinite(vAxis.currentCmdPos) || vAxis.currentCmdPos < 0.0))
     {
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_HOLD_STATION);
         return;
     }
     if (!m_safetyControlledStopInProgress &&
@@ -35109,6 +35198,7 @@ void MotionCore::UpdateInterpolation()
                     m_pContexts) ||
                 !IsMotionCommandHistorySnapshotValid(
                     m_Group.currentCmd) ||
+                !IsCalibratedPositioningXCommandAllowed(historyCandidate) ||
                 !IsMotionCommandHistorySnapshotValid(
                     historyCandidate) ||
                 !MotionCommandsHaveIdenticalAxisMapping(
@@ -35135,7 +35225,7 @@ void MotionCore::UpdateInterpolation()
                 m_p1LastOrphanAxisIndex.store(
                     -1,
                     std::memory_order_release);
-                TriggerGroupMappingIntegrityEmergencyStop(-1);
+                TriggerGroupMappingIntegrityEmergencyStop(-1, false, AlarmManager::GROUP_HISTORY_MAP);
                 return;
             }
 
@@ -35255,7 +35345,7 @@ void MotionCore::UpdateInterpolation()
         // common physical pass-through and downstream PBC exactly once.
         if (!eccentricPoint.valid)
         {
-            TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_ECCENTRIC_POINT);
             return;
         }
     }
@@ -35263,13 +35353,13 @@ void MotionCore::UpdateInterpolation()
     {
         if (!MapPathCoreHoldExcursionGeometry(vCmd))
         {
-            TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_HOLD_EVALUATION);
             return;
         }
     }
     else if (m_Group.currentCmd.edm173G76Gap)
     {
-        if(!IsEDM173Profile()){TriggerGroupMappingIntegrityEmergencyStop(-1,true);return;}
+        if(!IsEDM173Profile()){TriggerGroupMappingIntegrityEmergencyStop(-1,true, AlarmManager::GROUP_EDM173_PROFILE);return;}
         // The loader exposes the genuine canonical child before the next
         // fresh RT frame can bind its common GAP curve. Preserve the already
         // stopped six-axis reference; no scalar step or traversal map exists
@@ -35285,14 +35375,14 @@ void MotionCore::UpdateInterpolation()
         // otherwise turn NaN into a plausible endpoint parameter.
         if (!std::isfinite(vCmd.instantCmdPos) || !std::isfinite(vCmd.instantCmdVel))
         {
-            TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_REPLAY_NAN);
             return;
         }
         const MotionCommand& retained = m_Group.currentCmd;
         double startU = 0.0, endU = 0.0, intervalDistance = 0.0;
         if (!GetMotionRetainedInterval(retained, startU, endU, intervalDistance))
         {
-            TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_REPLAY_SPAN);
             return;
         }
         if (vAxis.state == MotionState::MotionState_IDLE &&
@@ -35344,7 +35434,7 @@ void MotionCore::UpdateInterpolation()
             if (!endpointValid)
             {
                 endpointCommit.Release();
-                TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+                TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_REPLAY_END);
                 return;
             }
             vAxis.currentCmdPos = distance;
@@ -35369,7 +35459,7 @@ void MotionCore::UpdateInterpolation()
             double evaluatedPulse = 0.0;
             if (!EvaluateMotionRetainedPulseCanonical(retained, static_cast<std::size_t>(axis), u, evaluatedPulse))
             {
-                TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+                TriggerGroupMappingIntegrityEmergencyStop(axis, true, AlarmManager::GROUP_REPLAY_PULSE);
                 return;
             }
             realAxis.logicalCmdPos = evaluatedPulse;
@@ -35399,7 +35489,7 @@ void MotionCore::UpdateInterpolation()
             if (distance == c.mem_totalDist) position = c.targetPos[i];
             if (!std::isfinite(position) || !std::isfinite(tangent) || !std::isfinite(vCmd.instantCmdVel))
             {
-                TriggerGroupMappingIntegrityEmergencyStop(-1, true); return;
+                TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_CORNER_OUTPUT); return;
             }
             axis.logicalCmdPos = position; axis.logicalCmdVel = tangent * vCmd.instantCmdVel;
         }
@@ -35444,7 +35534,7 @@ void MotionCore::UpdateInterpolation()
         if (!MapEDM115Excursion())
         {
             if (!HasPendingSafetyOrRecoveryRequests() && !m_edm94.ForceZero())
-            { TripEDM94(EDM94::Reason::Identity); TriggerGroupMappingIntegrityEmergencyStop(-1,true); }
+            { TripEDM94(EDM94::Reason::Identity); TriggerGroupMappingIntegrityEmergencyStop(-1,true, AlarmManager::GROUP_EDM115_GEOMETRY); }
             return;
         }
     }
@@ -35456,7 +35546,7 @@ void MotionCore::UpdateInterpolation()
     else if (m_edm114Profile && m_edm94.Active() && !m_edm94.HandoffZero() && !m_edm94.ForceZero())
     {
         TripEDM94(EDM94::Reason::Identity);
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true); return;
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_EDM114_IDENTITY); return;
     }
     else if (m_Group.mode == InterpolationMode::LINEAR)
     {
@@ -35475,7 +35565,7 @@ void MotionCore::UpdateInterpolation()
         else if (m_edm109Profile && m_edm94.Active() && !m_edm94.HandoffZero() && !m_edm94.ForceZero())
         {
             TripEDM94(EDM94::Reason::Identity);
-            TriggerGroupMappingIntegrityEmergencyStop(-1, true); return;
+            TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_EDM109_IDENTITY); return;
         }
         else if (IsFixedPlanarLineEndpointScope() && vAxis.state == MotionState::MotionState_IDLE)
         {
@@ -35627,7 +35717,7 @@ void MotionCore::UpdateInterpolation()
             if (!endpointValid)
             {
                 endpointCommit.Release();
-                TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+                TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_ARC_ENDPOINT);
                 return;
             }
             vAxis.currentCmdPos = distance;
@@ -36401,7 +36491,7 @@ void MotionCore::UpdateInterpolation()
                     if (!TryCanonicalizeInactivePhysicalAxisCommandState(
                         (*m_pContexts)[idx]))
                     {
-                        TriggerGroupMappingIntegrityEmergencyStop(idx, true);
+                        TriggerGroupMappingIntegrityEmergencyStop(idx, true, AlarmManager::GROUP_IDLE_IMAGE);
                         return;
                     }
                 }
@@ -36510,7 +36600,7 @@ void MotionCore::UpdateInterpolation()
                         idx,
                         std::memory_order_release);
                     lifecycleCommit.Release();
-                    TriggerGroupMappingIntegrityEmergencyStop(idx, true);
+                    TriggerGroupMappingIntegrityEmergencyStop(idx, true, AlarmManager::GROUP_IDLE_IMAGE);
                     return;
                 }
                 if (droppedFromNext)
@@ -38860,9 +38950,7 @@ MotionP1HandoverSafetySnapshot
 MotionCore::GetP1HandoverSafetySnapshot() const noexcept
 {
     MotionP1HandoverSafetySnapshot snapshot{};
-    const std::uint64_t alarmRequestPublication =
-        m_p1MappingIntegrityAlarmRequestPublication.load(
-            std::memory_order_acquire);
+    const auto alarmRequest = m_p1MappingIntegrityAlarmRequestPublication.Read();
     snapshot.mappingBoundaryStops =
         m_p1MappingBoundaryStopCount.load(std::memory_order_acquire);
     snapshot.droppedAxisRetirements =
@@ -38874,18 +38962,15 @@ MotionCore::GetP1HandoverSafetySnapshot() const noexcept
         m_p1OrphanAxisContainmentCount.load(std::memory_order_acquire);
     snapshot.invalidProducerRejects =
         m_p1InvalidProducerRejectCount.load(std::memory_order_acquire);
-    snapshot.mappingIntegrityAlarmRequests =
-        (alarmRequestPublication & P1_MAPPING_ALARM_SEQUENCE_MASK) >>
-        P1_MAPPING_ALARM_SEQUENCE_SHIFT;
-    snapshot.mappingIntegrityAlarmPending =
-        (alarmRequestPublication & P1_MAPPING_ALARM_PENDING) != 0ULL;
+    snapshot.mappingIntegrityAlarmRequests = alarmRequest.sequence;
+    snapshot.mappingIntegrityAlarmPending = alarmRequest.pending;
+    snapshot.mappingAlarmCode = static_cast<std::uint16_t>(alarmRequest.code);
+    snapshot.mappingAlarmAxis = static_cast<std::int8_t>(alarmRequest.axis);
     snapshot.lastPreviousAxisMask =
         m_p1LastPreviousAxisMask.load(std::memory_order_acquire);
     snapshot.lastNextAxisMask =
         m_p1LastNextAxisMask.load(std::memory_order_acquire);
-    snapshot.lastMappingIntegrityAlarmExecutionEpoch =
-        static_cast<MotionExecutionEpoch>(
-            alarmRequestPublication & P1_MAPPING_ALARM_EPOCH_MASK);
+    snapshot.lastMappingIntegrityAlarmExecutionEpoch = alarmRequest.epoch;
     snapshot.lastOrphanAxisIndex =
         m_p1LastOrphanAxisIndex.load(std::memory_order_acquire);
     return snapshot;
@@ -39220,31 +39305,7 @@ MotionCore::GetLifecycleCommitReservationSnapshot() const noexcept
 bool MotionCore::AcknowledgeP1MappingIntegrityAlarmRequest(
     std::uint64_t requestSequence) noexcept
 {
-    if (requestSequence == 0ULL ||
-        requestSequence > P1_MAPPING_ALARM_SEQUENCE_MAX)
-    {
-        return false;
-    }
-
-    std::uint64_t observed =
-        m_p1MappingIntegrityAlarmRequestPublication.load(
-            std::memory_order_acquire);
-    const std::uint64_t observedSequence =
-        (observed & P1_MAPPING_ALARM_SEQUENCE_MASK) >>
-        P1_MAPPING_ALARM_SEQUENCE_SHIFT;
-    if ((observed & P1_MAPPING_ALARM_PENDING) == 0ULL ||
-        observedSequence != requestSequence)
-    {
-        return false;
-    }
-
-    const std::uint64_t acknowledged =
-        observed & ~P1_MAPPING_ALARM_PENDING;
-    return m_p1MappingIntegrityAlarmRequestPublication.compare_exchange_strong(
-        observed,
-        acknowledged,
-        std::memory_order_acq_rel,
-        std::memory_order_acquire);
+    return m_p1MappingIntegrityAlarmRequestPublication.Acknowledge(requestSequence);
 }
 
 
@@ -40076,7 +40137,7 @@ bool MotionCore::RetireEccentricCCommand() noexcept
     if (!m_Group.isActive || !m_Group.currentCmd.pathCoreEccentricCFeedExactStop ||
         !m_eccentricCConsumer || !m_eccentricCConsumer->transaction.IsValid())
     {
-        TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_ECCENTRIC_TX);
         return false;
     }
     const bool safety = m_safetyControlledStopInProgress;
@@ -40126,7 +40187,7 @@ bool MotionCore::RetireEccentricCCommand() noexcept
         const bool released = ReleaseEccentricCCommitReservation(reservation);
         if (!released) EmergencyStopAllAxesImpl(false);
         else if (!imageValid && sourceCurrent && authorityCurrent)
-            TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+            TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_ECCENTRIC_EXIT);
         return false;
     }
 
@@ -40136,7 +40197,7 @@ bool MotionCore::RetireEccentricCCommand() noexcept
     {
         const bool released = ReleaseEccentricCCommitReservation(reservation);
         if (!released) EmergencyStopAllAxesImpl(false);
-        else TriggerGroupMappingIntegrityEmergencyStop(-1, true);
+        else TriggerGroupMappingIntegrityEmergencyStop(-1, true, AlarmManager::GROUP_VIRTUAL_IDLE);
         return false;
     }
     std::uint64_t retiredAxisCount = 0ULL;
@@ -40147,7 +40208,7 @@ bool MotionCore::RetireEccentricCCommand() noexcept
         {
             const bool released = ReleaseEccentricCCommitReservation(reservation);
             if (!released) EmergencyStopAllAxesImpl(false);
-            else TriggerGroupMappingIntegrityEmergencyStop(index, true);
+            else TriggerGroupMappingIntegrityEmergencyStop(index, true, AlarmManager::GROUP_IDLE_IMAGE);
             return false;
         }
         if (mappingChanged && !MotionCommandHasAxis(nextCommand, index)) ++retiredAxisCount;
@@ -40198,12 +40259,108 @@ bool MotionCore::RetireEccentricCCommand() noexcept
 namespace {
 bool CollisionManualOwner(const MotionOwnerLease& owner) noexcept
 { return owner.owner==MotionOwner::JOG||owner.owner==MotionOwner::MPG; }
+using CollisionCause = EDMShortCircuitProtection::Cause;
+
+CollisionCause CollisionADStatus(EDMAnalogInput::Reason status) noexcept
+{
+    using Status = EDMAnalogInput::Reason;
+    switch (status) {
+    case Status::NotConfigured: return CollisionCause::COLLISION_AD_NOT_CONFIGURED;
+    case Status::BindingMissing: return CollisionCause::COLLISION_AD_BINDING;
+    case Status::UnsupportedLayout: return CollisionCause::COLLISION_AD_LAYOUT;
+    case Status::IdentityMismatch: return CollisionCause::COLLISION_AD_IDENTITY;
+    case Status::AwaitSample: return CollisionCause::COLLISION_WAIT_PRODUCER;
+    case Status::TransportInvalid: return CollisionCause::COLLISION_AD_TRANSPORT;
+    case Status::ClockInvalid: return CollisionCause::COLLISION_AD_CLOCK;
+    case Status::SnapshotBusy: return CollisionCause::COLLISION_AD_BUSY;
+    case Status::ReadError: return CollisionCause::COLLISION_AD_READ;
+    case Status::ContractInvalid: return CollisionCause::COLLISION_AD_CONTRACT;
+    default: return CollisionCause::Unspecified;
+    }
+}
+
+CollisionCause CollisionPhysicalReason(EDM63::Reason reason) noexcept
+{
+    using Reason = EDM63::Reason;
+    switch (reason) {
+    case Reason::AwaitBegin: case Reason::AwaitProducer: return CollisionCause::COLLISION_WAIT_PRODUCER;
+    case Reason::AwaitFresh: return CollisionCause::COLLISION_WAIT_FRESH;
+    case Reason::Configuration: return CollisionCause::COLLISION_PROFILE_ROUTE;
+    case Reason::CalibrationRequired: return CollisionCause::COLLISION_CALIBRATION;
+    case Reason::Generation: return CollisionCause::COLLISION_GENERATION;
+    case Reason::ReadFailure: return CollisionCause::COLLISION_AD_READ;
+    case Reason::TransportInvalid: return CollisionCause::COLLISION_AD_TRANSPORT;
+    case Reason::ProducerClock: return CollisionCause::COLLISION_AD_CLOCK;
+    case Reason::ObserverClock: return CollisionCause::COLLISION_OBSERVER_CLOCK;
+    case Reason::FrequencyMismatch: return CollisionCause::COLLISION_FREQUENCY;
+    case Reason::ProducerChanged: return CollisionCause::COLLISION_PRODUCER_CHANGED;
+    case Reason::RouteChanged: return CollisionCause::COLLISION_ROUTE_CHANGED;
+    case Reason::Sequence: return CollisionCause::COLLISION_SEQUENCE;
+    case Reason::SourceClock: return CollisionCause::COLLISION_SAMPLE_CLOCK;
+    case Reason::RawRange: return CollisionCause::COLLISION_RAW_RANGE;
+    case Reason::Conversion: return CollisionCause::COLLISION_CONVERSION;
+    case Reason::Stale: return CollisionCause::COLLISION_STALE;
+    default: return CollisionCause::Unspecified;
+    }
+}
+
+CollisionCause CollisionSampleFailure(const EDMAnalogInput::Snapshot& sample,EDM63::Reason reason) noexcept
+{
+    if (reason != EDM63::Reason::AwaitProducer && reason != EDM63::Reason::SourceStatus)
+        return CollisionPhysicalReason(reason);
+    // A binding error can also leave configured and hasSample clear.
+    const auto detail = CollisionADStatus(sample.reason);
+    return detail != CollisionCause::Unspecified ? detail : CollisionPhysicalReason(reason);
+}
+
+// Diagnose an already rejected admission using the same validated profile and
+// acquired sample. Healthy cycles and the controller's admission policy stay unchanged.
+CollisionCause CollisionAdmissionFailure(const EDMGapInput::Profile& profile,
+    const EDMAnalogInput::Snapshot& sample, EDM63::Reason reason) noexcept
+{
+    if (reason != EDM63::Reason::Configuration) return CollisionSampleFailure(sample, reason);
+    if (!EDM63::ValidProfile(profile)) return CollisionCause::COLLISION_PROFILE_INVALID;
+    if (sample.adIndex != profile.adIndex) return CollisionCause::COLLISION_AD_INDEX_MISMATCH;
+    if (sample.channelId != sample.adIndex) return CollisionCause::COLLISION_CHANNEL_ID;
+    if (!sample.deviceId || sample.deviceId > 65535U) return CollisionCause::COLLISION_DEVICE_ID;
+    if (profile.expectedDeviceId && profile.expectedDeviceId != sample.deviceId)
+        return CollisionCause::COLLISION_AD_IDENTITY;
+    if (sample.channelCount < sample.adIndex) return CollisionCause::COLLISION_CHANNEL_COUNT;
+    if (sample.slaveIndex < 0) return CollisionCause::COLLISION_STATION_UNRESOLVED;
+    if (sample.inputBitOffset < 0) return CollisionCause::COLLISION_BIT_OFFSET;
+    if (profile.stationNumber && sample.slaveIndex != static_cast<std::int32_t>(profile.stationNumber-1U))
+        return CollisionCause::COLLISION_STATION_MISMATCH;
+    if (!sample.producerGeneration) return CollisionCause::COLLISION_GENERATION;
+    if (!sample.qpcFrequency || sample.qpcFrequency > (std::numeric_limits<std::uint64_t>::max)()/1000000ULL)
+        return CollisionCause::COLLISION_AD_CLOCK;
+    if (sample.unsignedRaw ? profile.rawMin < 0 || profile.rawMax > 65535 :
+        profile.rawMin < -32768 || profile.rawMax > 32767)
+        return CollisionCause::COLLISION_RAW_FORMAT;
+    return CollisionCause::COLLISION_PROFILE_ROUTE;
+}
+
+CollisionCause CollisionFreshnessReason(const EDM63::Receipt& receipt,std::uint64_t nowUs,
+    std::uint64_t frequency,bool clockValid) noexcept
+{
+    if (!receipt.Usable()) return CollisionPhysicalReason(receipt.reason);
+    if (!receipt.conversion.boardVoltageValid) return CollisionCause::COLLISION_CONVERSION;
+    if (!receipt.conversion.gapInRange) return CollisionCause::COLLISION_GAP_RANGE;
+    if (!receipt.sample.sequence) return CollisionCause::COLLISION_SEQUENCE;
+    if (!clockValid || !frequency) return CollisionCause::COLLISION_OBSERVER_CLOCK;
+    if (receipt.sample.qpcFrequency != frequency) return CollisionCause::COLLISION_FREQUENCY;
+    if (receipt.sample.capturedAtUs > nowUs) return CollisionCause::COLLISION_SAMPLE_CLOCK;
+    if (nowUs - receipt.sample.capturedAtUs > EDM63::MaxReceiptAgeUs) return CollisionCause::COLLISION_STALE;
+    return CollisionCause::Unspecified;
+}
+
 int CollisionPositioningAlarm(std::uint8_t operation,const EDMShortCircuitProtection::Snapshot& state) noexcept
 {
     const auto action=EDMShortCircuitProtection::Evaluate(
         static_cast<EDMShortCircuitProtection::Operation>(operation),state,false);
     if(action==EDMShortCircuitProtection::Response::EmergencyStopAlarm)return AlarmManager::SHORT_CIRCUIT;
-    if(action==EDMShortCircuitProtection::Response::InvalidSource)return AlarmManager::SHORT_PROTECTION_INPUT_INVALID;
+    if(action==EDMShortCircuitProtection::Response::InvalidSource)
+        return state.invalidCause==CollisionCause::Unspecified ? static_cast<int>(AlarmManager::SHORT_PROTECTION_INPUT_INVALID) :
+            static_cast<int>(state.invalidCause);
     return 0;
 }
 bool CollisionSamePhysicalReceipt(const EDM63::Receipt& a,const EDM63::Receipt& b) noexcept
@@ -40238,16 +40395,26 @@ void MotionCore::SetManualShortBypass(bool bypass) noexcept
 bool MotionCore::ReadCollisionProtection(EDMShortCircuitProtection::Snapshot& out) const noexcept
 {
     CollisionProtectionFeedback report{};
-    if(!m_collisionFeedback.Read(report).Ready()){
+    const auto feedback = m_collisionFeedback.Read(report);
+    if(!feedback.Ready()){
         out=EDMShortCircuitProtection::Snapshot{};
+        switch(feedback.status){
+        case EDM53::Status::Empty: out.invalidCause=CollisionCause::COLLISION_FEEDBACK_EMPTY; break;
+        case EDM53::Status::Busy: out.invalidCause=CollisionCause::COLLISION_FEEDBACK_BUSY; break;
+        case EDM53::Status::Closed: out.invalidCause=CollisionCause::COLLISION_FEEDBACK_CLOSED; break;
+        default: break;
+        }
         out.shortActive=m_collisionAcceptedShort.load(std::memory_order_acquire);
         out.manualStopSequence=m_collisionManualStopSequence.load(std::memory_order_acquire);
         return false;
     }
     out=report.protection;
-    if(!report.configurationGeneration||report.configurationGeneration!=
-        m_collisionConfigurationRequested.load(std::memory_order_acquire)){
+    const auto requested = m_collisionConfigurationRequested.load(std::memory_order_acquire);
+    if(!report.configurationGeneration||report.configurationGeneration!=requested){
         out.valid=false;out.blocked=true;
+        // Only use an RT-side cause evaluated against this same generation.
+        if (report.requestedGeneration!=requested || out.invalidCause==CollisionCause::Unspecified)
+            out.invalidCause=requested ? CollisionCause::COLLISION_CONFIG_PENDING : CollisionCause::COLLISION_CONFIG_NOT_REQUESTED;
     }
     return true;
 }
@@ -40284,16 +40451,16 @@ bool MotionCore::RejectCollisionPositioningProducer(MotionCommand command,Motion
     return true;
 }
 
-bool MotionCore::ContainCollisionPositioningRuntime(const MotionCommand& command) noexcept
+int MotionCore::ContainCollisionPositioningRuntime(const MotionCommand& command) noexcept
 {
-    if(command.g80EdgeFind||!IsCommandFromCurrentEpoch(command)||!IsCommandOwnerLeaseCurrent(command))return false;
+    if(command.g80EdgeFind||!IsCommandFromCurrentEpoch(command)||!IsCommandOwnerLeaseCurrent(command))return 0;
     const int alarm=CollisionPositioningAlarm(command.positioningOperation,m_collisionCurrent);
-    if(!alarm)return false;
+    if(!alarm)return 0;
     if(IsTrackedMotionCommand(command)&&m_feedbackTrackedStarted)
         FaultTrackedMotionCommand(static_cast<std::uint32_t>(alarm),MotionRejectReason::NOT_READY);
     AlarmManager::GetInstance().Trigger(alarm,command.sourceLinePC);
     EmergencyStopAllAxes();
-    return true;
+    return alarm;
 }
 
 // The PDO owner supplies the same acquired raw sample and clock as EDM64.
@@ -40302,22 +40469,41 @@ bool MotionCore::ContainCollisionPositioningRuntime(const MotionCommand& command
 void MotionCore::ObserveCollisionPhysicalInputFromPdo(const EDMAnalogInput::Snapshot& sample,
     std::uint64_t nowUs, bool clockValid, std::uint64_t frequency) noexcept
 {
-    if (!m_g76SpherePhysicalProfileConfigured || m_collisionPhysicalClosed) return;
+    if (m_collisionPhysicalClosed) return;
+    if (!m_g76SpherePhysicalProfileConfigured) {
+        m_collisionPhysicalCause = CollisionCause::COLLISION_PROFILE_MISSING;
+        return;
+    }
     const auto& profile = m_g76SpherePhysicalProfile; // Boot-installed calibrated physical input.
     const auto& receipt = m_collisionPhysicalInput.Snapshot();
     const auto limits = EDM64::DiagnosticConfig(); // Preserve the established voltage and time bounds.
     const auto generation = m_collisionPhysicalInput.GenerationHighWater();
+    // Preserve the evidence for a sticky revoke. Cancel clears its original reason.
+    const auto priorCause = m_collisionPhysicalCause;
+    m_collisionPhysicalCause = CollisionCause::Unspecified;
     if (generation) {
         const auto& route = m_collisionPhysicalInput.FrozenAdmission().route;
         const std::uint64_t profileAgeUs = profile.gap.maxAgeMs * 1000ULL;
         const auto maxGapUs = (std::min)(profileAgeUs, limits.maxTickGapUs);
         const auto maxAgeUs = (std::min)(profileAgeUs, EDM63::MaxReceiptAgeUs);
-        if (!clockValid || !nowUs || nowUs <= m_collisionPhysicalLastUs ||
-            nowUs - m_collisionPhysicalLastUs > maxGapUs ||
-            (receipt.state == EDM63::State::AwaitFresh && nowUs - receipt.admittedUs > maxGapUs) ||
-            (receipt.state == EDM63::State::Valid && nowUs - receipt.sample.capturedAtUs > maxAgeUs) ||
-            frequency != route.qpcFrequency ||
-            !EDM63::SameRoute(EDM63::ProducerRoute(sample), route)) {
+        if (!clockValid || !nowUs || nowUs <= m_collisionPhysicalLastUs)
+            m_collisionPhysicalCause = CollisionCause::COLLISION_OBSERVER_CLOCK;
+        else if (nowUs - m_collisionPhysicalLastUs > maxGapUs)
+            m_collisionPhysicalCause = CollisionCause::COLLISION_OBSERVER_INTERVAL;
+        else if (receipt.state == EDM63::State::AwaitFresh && nowUs - receipt.admittedUs > maxGapUs)
+            m_collisionPhysicalCause = CollisionCause::COLLISION_FRESH_TIMEOUT;
+        else if (receipt.state == EDM63::State::Valid && nowUs - receipt.sample.capturedAtUs > maxAgeUs)
+            m_collisionPhysicalCause = receipt.sample.capturedAtUs>nowUs ?
+                CollisionCause::COLLISION_SAMPLE_CLOCK : CollisionCause::COLLISION_STALE;
+        else if (frequency != route.qpcFrequency)
+            m_collisionPhysicalCause = CollisionCause::COLLISION_FREQUENCY;
+        else if (!EDM63::SameRoute(EDM63::ProducerRoute(sample), route))
+            m_collisionPhysicalCause = sample.producerGeneration!=route.producerGeneration ?
+                CollisionCause::COLLISION_PRODUCER_CHANGED : CollisionCause::COLLISION_ROUTE_CHANGED;
+        if (m_collisionPhysicalCause != CollisionCause::Unspecified) {
+            if (receipt.state == EDM63::State::Revoked && receipt.reason != EDM63::Reason::TransportInvalid &&
+                priorCause != CollisionCause::Unspecified)
+                m_collisionPhysicalCause = priorCause;
             m_collisionPhysicalInput.Cancel();
             m_collisionPhysicalClosed = true;
             return;
@@ -40327,9 +40513,13 @@ void MotionCore::ObserveCollisionPhysicalInputFromPdo(const EDMAnalogInput::Snap
     const bool lostTransport = receipt.state == EDM63::State::Revoked &&
         receipt.reason == EDM63::Reason::TransportInvalid;
     if (receipt.state == EDM63::State::AwaitBegin || lostTransport) {
-        if (!clockValid || !nowUs || !frequency) return;
+        if (!clockValid || !nowUs || !frequency) {
+            m_collisionPhysicalCause = CollisionCause::COLLISION_OBSERVER_CLOCK;
+            return;
+        }
         const auto status = EDM63::SampleStatus(sample, true);
         if (status != EDM63::Reason::None) {
+            m_collisionPhysicalCause = CollisionSampleFailure(sample,status);
             if (lostTransport && status != EDM63::Reason::TransportInvalid)
                 m_collisionPhysicalClosed = true;
             return;
@@ -40337,17 +40527,31 @@ void MotionCore::ObserveCollisionPhysicalInputFromPdo(const EDMAnalogInput::Snap
         // Re-admission starts on the first newly acquired, same-route sample.
         // Begin publishes an unusable baseline until another newer sample arrives.
         if (lostTransport && (sample.sequence <= receipt.sample.sequence ||
-            sample.capturedAtUs <= receipt.sample.observedAtUs)) return;
-        if (generation == (std::numeric_limits<std::uint64_t>::max)()) return;
-        m_collisionPhysicalInput.Begin(EDM63::MakeAdmission(profile, sample,
-            generation + 1ULL, nowUs, frequency));
+            sample.capturedAtUs <= receipt.sample.observedAtUs)) {
+            m_collisionPhysicalCause = CollisionCause::COLLISION_WAIT_FRESH;
+            return;
+        }
+        if (generation == (std::numeric_limits<std::uint64_t>::max)()) {
+            m_collisionPhysicalCause = CollisionCause::COLLISION_GENERATION;
+            return;
+        }
+        if (!m_collisionPhysicalInput.Begin(EDM63::MakeAdmission(profile, sample,
+            generation + 1ULL, nowUs, frequency)))
+            m_collisionPhysicalCause = CollisionAdmissionFailure(profile, sample, receipt.reason);
         return;
     }
-    if (receipt.state == EDM63::State::Revoked) return;
+    if (receipt.state == EDM63::State::Revoked) {
+        m_collisionPhysicalCause = priorCause;
+        return;
+    }
     m_collisionPhysicalInput.Observe(sample, true, nowUs, clockValid, frequency);
+    if (receipt.state==EDM63::State::Revoked)
+        m_collisionPhysicalCause = CollisionSampleFailure(sample,receipt.reason);
     const double voltageV = static_cast<double>(receipt.conversion.voltageMv) / 1000.0;
     if (receipt.state == EDM63::State::Stale ||
         (receipt.Usable() && (voltageV < limits.minVoltageV || voltageV > limits.maxVoltageV))) {
+        m_collisionPhysicalCause = receipt.state==EDM63::State::Stale ?
+            CollisionCause::COLLISION_STALE : CollisionCause::COLLISION_GAP_RANGE;
         m_collisionPhysicalInput.Cancel();
         m_collisionPhysicalClosed = true;
     }
@@ -40356,7 +40560,8 @@ void MotionCore::ObserveCollisionPhysicalInputFromPdo(const EDMAnalogInput::Snap
 void MotionCore::ObserveCollisionProtectionRuntime() noexcept
 {
     CollisionProtectionConfiguration configured{};
-    const bool readConfiguration=m_collisionConfiguration.Read(configured).Ready();
+    const auto configStamp=m_collisionConfiguration.Read(configured);
+    const bool readConfiguration=configStamp.Ready();
     const auto requested=m_collisionConfigurationRequested.load(std::memory_order_acquire);
     if(readConfiguration&&configured.generation==requested&&configured.generation!=m_collisionRuntimeConfiguration){
         m_collisionRuntimeConfiguration=configured.generation;
@@ -40388,13 +40593,43 @@ void MotionCore::ObserveCollisionProtectionRuntime() noexcept
         input.sourceIdentity==m_collisionLastSource&&input.sourceRevision==m_collisionLastRevision;
     const bool mutatedDuplicate=sameIdentity&&!CollisionSamePhysicalReceipt(m_collisionLastReceipt,receipt);
     if(mutatedDuplicate)input.valid=false;
+    if (!input.valid) {
+        if (!readConfiguration) {
+            switch(configStamp.status) {
+            case EDM53::Status::Closed: input.invalidCause=CollisionCause::COLLISION_CONFIG_CHANNEL_CLOSED; break;
+            case EDM53::Status::Empty: input.invalidCause=CollisionCause::COLLISION_CONFIG_EMPTY; break;
+            case EDM53::Status::Busy: input.invalidCause=CollisionCause::COLLISION_CONFIG_UNREAD; break;
+            default: break;
+            }
+        }
+        else if (!requested) input.invalidCause=CollisionCause::COLLISION_CONFIG_NOT_REQUESTED;
+        else if (configured.generation!=requested || m_collisionRuntimeConfiguration!=requested)
+            input.invalidCause=CollisionCause::COLLISION_CONFIG_PENDING;
+        else if (!m_collisionConfigurationValid) input.invalidCause=CollisionCause::COLLISION_CONFIG_INVALID;
+        else if (!m_ncSettleRuntimeCycleValid) input.invalidCause=CollisionCause::COLLISION_PDO_INVALID;
+        else if (!m_ncSettleRuntimeCycleContiguous) input.invalidCause=CollisionCause::COLLISION_PDO_DISCONTINUOUS;
+        // Revocation can clear the computed conversion while retaining the last raw sample.
+        // That is evidence of its original fault, not a producer rewriting a sample.
+        else if (mutatedDuplicate && (receipt.Usable() ||
+            (m_collisionPhysicalCause==CollisionCause::COLLISION_SEQUENCE &&
+                !EDM63::SameSample(m_collisionLastReceipt.sample, receipt.sample))))
+            input.invalidCause=CollisionCause::COLLISION_MUTATED_DUPLICATE;
+        else if (!m_g76SpherePhysicalProfileConfigured) input.invalidCause=CollisionCause::COLLISION_PROFILE_MISSING;
+        else if (m_collisionPhysicalCause!=CollisionCause::Unspecified) input.invalidCause=m_collisionPhysicalCause;
+        else input.invalidCause=CollisionFreshnessReason(receipt,m_edmZMonotonicUs,m_edmZClockFrequency,m_edmZClockValid);
+    }
     if(!input.valid||!sameIdentity){
         m_collisionCurrent=m_collisionDetector.Step(input);
         if(!sameIdentity){
             m_collisionLastReceipt=receipt;m_collisionHaveReceipt=true;
             m_collisionLastSequence=input.sequence;m_collisionLastSource=input.sourceIdentity;m_collisionLastRevision=input.sourceRevision;
         }
-    }else m_collisionCurrent=m_collisionDetector.Current();
+    }else {
+        m_collisionCurrent=m_collisionDetector.Current();
+        if(!m_collisionCurrent.valid && m_collisionCurrent.invalidCause!=CollisionCause::COLLISION_ENTER_DWELL &&
+            m_collisionCurrent.invalidCause!=CollisionCause::COLLISION_HYSTERESIS)
+            m_collisionCurrent.invalidCause=CollisionCause::COLLISION_WAIT_FRESH;
+    }
     m_collisionAcceptedShort.store(m_collisionCurrent.shortActive,std::memory_order_release);
     const bool plcBypass = m_collisionManualBypass.load(std::memory_order_acquire);
     const bool hmiEnded = m_hmiManualShortWindow.UpdateRT(m_edmZClockCounter,
@@ -40408,7 +40643,8 @@ void MotionCore::ObserveCollisionProtectionRuntime() noexcept
         (void)ContainCollisionPositioningRuntime(m_Group.currentCmd);
     m_collisionCurrent.manualStopSequence=m_collisionManualStopSequence.load(std::memory_order_acquire);
     CollisionProtectionFeedback feedback{};feedback.protection=m_collisionCurrent;
-    feedback.configurationGeneration=m_collisionRuntimeConfiguration;feedback.tick=m_ncSettleRuntimeCycleTick;
+    feedback.configurationGeneration=m_collisionRuntimeConfiguration;feedback.requestedGeneration=requested;
+    feedback.tick=m_ncSettleRuntimeCycleTick;
     (void)m_collisionFeedback.Publish(feedback);
 }
 
@@ -40434,7 +40670,7 @@ void MotionCore::TripManualCollisionRuntime(const MotionOwnerLease& owner) noexc
            axis.state==MotionState::MotionState_ERROR||axis.state==MotionState::MotionState_ESTOP)continue;
         if(!std::isfinite(axis.currentCmdPos)||!std::isfinite(axis.planningPos)||
            !std::isfinite(axis.currentCmdVel)||!std::isfinite(axis.logicalCmdVel)||!std::isfinite(axis.targetVelocity)){
-            TriggerGroupMappingIntegrityEmergencyStop(static_cast<int>(i),true);return; // A hard numeric fault is never bypassed.
+            TriggerGroupMappingIntegrityEmergencyStop(static_cast<int>(i),true, AlarmManager::GROUP_MANUAL_NAN);return; // A hard numeric fault is never bypassed.
         }
         if(axis.state!=MotionState::MotionState_IDLE&&axis.state!=MotionState::MotionState_STOPPING){
             const double dec=std::isfinite(axis.Stop_dec_time)&&axis.Stop_dec_time>=0.001?axis.Stop_dec_time:0.2;

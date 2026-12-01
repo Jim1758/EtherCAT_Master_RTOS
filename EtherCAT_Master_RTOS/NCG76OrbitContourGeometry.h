@@ -28,7 +28,7 @@ inline TaperDepthStatus EvaluateTaperDepth(unsigned modeP,const Point3& start,co
 {
     axialDepth=growDepth=leadFraction=0.0;
     if(!NCG76Mode::IsTaper(modeP)||!NCG76TaperPolicy::ValidOptions(taperMode,angle)||
-       !std::isfinite(radius)||radius<=0.0||radius>NCG76::MaximumRadiusMm)return TaperDepthStatus::Invalid;
+       !std::isfinite(radius)||radius<=0.0||(!NCG76Mode::IsVector(modeP)&&radius>NCG76::MaximumRadiusMm))return TaperDepthStatus::Invalid;
     Point3 delta{};
     for(unsigned a=0U;a<3U;++a){delta[a]=end[a]-start[a];if(!std::isfinite(delta[a]))return TaperDepthStatus::Invalid;}
     axialDepth=modeP==11U?std::fabs(delta[2]):std::hypot(std::hypot(delta[0],delta[1]),delta[2]);
@@ -87,7 +87,7 @@ inline bool SameDescriptor(const Descriptor& a,const Descriptor& b) noexcept
 }
 inline bool BuildTimedContour(unsigned modeP,const NCG76SphereCoordinates::FrozenFrame&,const Point3&,
     double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,Geometry&,unsigned polygonSides,
-    unsigned taperMode,double taperAngleDeg) noexcept;
+    unsigned taperMode,double taperAngleDeg,double radialLayerStepMm) noexcept;
 inline bool BuildTimedFixedRadius(unsigned modeP,const NCG76SphereCoordinates::FrozenFrame&,const Point3&,
     double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,Geometry&,unsigned polygonSides=0U) noexcept;
 inline bool BuildTimedTaper(unsigned modeP,const NCG76SphereCoordinates::FrozenFrame&,const Point3&,
@@ -121,8 +121,13 @@ inline bool BuildTimedP26(const NCG76SphereCoordinates::FrozenFrame&,const Point
     double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,unsigned polygonSides,Geometry&) noexcept;
 inline bool BuildTimedP27(const NCG76SphereCoordinates::FrozenFrame&,const Point3&,
     double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,unsigned polygonSides,Geometry&) noexcept;
+inline bool IsRadial(const Geometry&) noexcept;
+inline bool DeriveRadial(Geometry&,double axialLength,unsigned mask,const char** reason) noexcept;
+inline unsigned RadialDirectionCount(const Geometry&) noexcept;
+inline double RadialNominalStation(const Geometry&,unsigned vertex) noexcept;
+inline double RadialFinishStation(const Geometry&,unsigned vertex) noexcept;
 inline unsigned ModeP(const Geometry&) noexcept;
-// P21/P22/P23/P24/P25/P26/P27 add the initial target-center approach to the released 25-leg contour.
+// Native contour leg count includes the programmed approaches and radial strokes.
 inline unsigned NominalLegCountFor(const Geometry&) noexcept;
 inline unsigned NominalCoarseStride(const Geometry&) noexcept;
 inline bool IsExpansionContour(const Geometry&) noexcept;
@@ -145,10 +150,9 @@ inline bool NominalLegAt(const Geometry&,unsigned index,Point8& begin,Point8& en
     Point8& center,double& length,double& prefix) noexcept;
 inline double NominalLength(const Geometry&) noexcept;
 inline bool FinishEnabled(const Geometry&) noexcept;
-// P12/P13/P14/P15/P22/P23/P24/P25 have four straight sides; P16/P17/P26/P27 have their authored Q sides.
-// These are exact straight legs, not a synthetic circle or a P50 layer.
-// The closed vertex FinishLegCount preserves
-// vertex 0's exact bits, also equal to the final nominal grow vertex.
+// Outer polygons finish one leg per side. Radial families finish two legs per
+// selected ray through the machining hub. Both finish at their original seam
+// so the same endpoint proof and terminal center return can be used.
 inline unsigned FinishLegCount(const Geometry&) noexcept;
 inline bool FinishVertexAt(const Geometry&,unsigned vertex,Point8&) noexcept;
 inline bool FinishLegAt(const Geometry&,unsigned side,Point8& begin,Point8& end,

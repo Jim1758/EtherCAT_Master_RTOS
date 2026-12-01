@@ -26,7 +26,8 @@ namespace GCodeHandlers {
         const int t = toolRequest ? static_cast<int>(block.val('T')) : -1;
         if (m < 0 || !nc->BeginAuxiliaryHandshakeSameThread(t, m))
         {
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(m<0?AlarmManager::NCP_M_NUMBER:
+                t< -1?AlarmManager::NCP_M_TOOL:AlarmManager::NCP_M_PENDING);
             nc->ChangeState(NCState::ALARM);
         }
         return NCManager::WaitForAuxiliaryHandshakeCallback;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GCodeParser.h"
+#include "NCExecutionRangeMarker.h"
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -62,6 +63,8 @@ struct NCProgramCacheLine
 {
     std::string rawLine;
     NCParsedBlock parsedBlock{};
+    NCExecutionRangeMarker rangeMarker{};
+    int firstNonMarkerPC = -1;
     int sourceLineNumber = 0;
 };
 
@@ -109,6 +112,14 @@ public:
     }
 
     const NCProgramCacheLine* TryGetLine(int pc) const noexcept;
+
+    // Constant-time geometric lookahead across passive G182/G183 rows.
+    // Execution and branching still visit the original PCs.
+    int FirstNonMarkerPC(int pc) const noexcept
+    {
+        const auto* row = TryGetLine(pc);
+        return row ? row->firstNonMarkerPC : pc;
+    }
 
     bool TryFindSequence(
         int sequenceNumber,

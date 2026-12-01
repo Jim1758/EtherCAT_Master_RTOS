@@ -1,5 +1,6 @@
 #include "NCManager.h"
 #include "NCG80Results.h"
+#include "G80AlarmDetail.h"
 #include "MotionCore_G80.h"
 #include "NCGCodeSemantics.h"
 #include "GlobalConfig.h"
@@ -111,18 +112,6 @@ void G80PointDiagnostic(std::uint64_t session,const char* view,const char* frame
         static_cast<unsigned long long>(frame.generation),static_cast<unsigned long long>(frame.revision),sysFirst,
         point[0],point[1],point[2],point[3],point[4],point[5]);
 }
-int AlarmFor(G80::Fault f) noexcept {
-    switch(f){
-    case G80::Fault::SourceLost:case G80::Fault::PdoLost:
-    case G80::Fault::NonMonotonicTick:case G80::Fault::SourceSequenceRegression:return AlarmManager::G80_SIGNAL_INVALID;
-    case G80::Fault::InitialContact:case G80::Fault::ApproachContact:return AlarmManager::G80_CONTACT_AT_START;
-    case G80::Fault::SearchDistanceExceeded:case G80::Fault::CycleTimeout:return AlarmManager::G80_EDGE_NOT_FOUND;
-    case G80::Fault::ReleaseTimeout:return AlarmManager::G80_CONTACT_NOT_RELEASED;
-    case G80::Fault::MeanErrorExceeded:return AlarmManager::G80_REPEAT_ERROR;
-    case G80::Fault::SettleTimeout:return AlarmManager::G80_SETTLE_TIMEOUT;
-    default:return AlarmManager::G80_RUNTIME_FAULT;
-    }
-}
 int AlarmForRuntime(std::uint32_t fault) noexcept {
     if(fault>=4000U&&fault<=static_cast<std::uint32_t>((std::numeric_limits<int>::max)()))
         return static_cast<int>(fault);
@@ -137,19 +126,22 @@ bool NCManager::ValidateG80BlockSameThread(const NCBlock& block,int pc,int line,
 {
     const auto* authored=GetBaseProgramCache().TryGetLine(pc);
     NCG80::Program decoded{};NCG80::Error error{};
-    const bool valid=authored&&(!line||authored->sourceLineNumber==line)&&
-        authored->parsedBlock.error==NCParseError::NONE&&
-        authored->parsedBlock.controlType==NCParsedControlType::NONE&&
-        m_macroStack.empty()&&!m_isG66Active&&
-        NCG80::Decode(block,authored->parsedBlock.duplicateAddressMask,decoded,error)&&
-        (!m_g80.active||IsG80CompoundContinuationSameThread(block,pc,authored->sourceLineNumber));
-    if(valid)return true;
+    int alarm=0;
+    if(!authored || (line && authored->sourceLineNumber!=line)) alarm=AlarmManager::G80_SOURCE_LINE;
+    else if(authored->parsedBlock.error!=NCParseError::NONE) alarm=AlarmManager::G80_PARSE_SOURCE;
+    else if(authored->parsedBlock.controlType!=NCParsedControlType::NONE) alarm=AlarmManager::G80_CONTROL_FLOW;
+    else if(!m_macroStack.empty() || m_isG66Active) alarm=AlarmManager::G80_MACRO_SCOPE;
+    else if(!NCG80::Decode(block,authored->parsedBlock.duplicateAddressMask,decoded,error))
+        alarm=G80AlarmDetail::Syntax(error);
+    else if(m_g80.active && !IsG80CompoundContinuationSameThread(block,pc,authored->sourceLineNumber))
+        alarm=AlarmManager::G80_DUPLICATE_CYCLE;
+    if(!alarm)return true;
     if(report){
         // Diagnostic failure publication is the only admission-side mutation.
         if(!m_g80.active){m_g80=G80NCSession{};m_g80.program=decoded;m_g80.ncFault=NCAdmission;
-            m_g80.alarmCode=AlarmManager::G_Code_Invalid_parameter;PublishG80SameThread();}
-        PrintG80DiagnosticLine("[G80] build=EDM279 event=REJECT pc=%d line=%d syntax=%u motion=0 coordinateWrite=0\n",pc,line,static_cast<unsigned>(error));
-        AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter,line);
+            m_g80.alarmCode=alarm;PublishG80SameThread();}
+        PrintG80DiagnosticLine("[G80] build=EDM279 event=REJECT pc=%d line=%d syntax=%u alarm=%d motion=0 coordinateWrite=0\n",pc,line,static_cast<unsigned>(error),alarm);
+        AlarmManager::GetInstance().Trigger(alarm,line);
         m_state=NCState::ALARM;
     }
     return false;
@@ -160,26 +152,31 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
 {
     if(!ValidateG80BlockSameThread(block,pc,line))return false;
     if(m_g80.active)return IsG80CompoundContinuationSameThread(block,pc,line);
-    const auto reject=[this,line](const char* reason,int alarm) noexcept {
+    const auto reject=[this,line](const char* reason,int alarm,int axisIndex=-1) noexcept {
         m_g80.active=m_g80.staged=false;m_g80.success=false;m_g80.ncFault=NCAdmission;m_g80.alarmCode=alarm;
         PublishG80SameThread();
-        PrintG80DiagnosticLine("[G80] build=EDM279 event=ADMISSION_REJECT line=%d reason=%s motion=0 coordinateWrite=0\n",line,reason);
-        AlarmManager::GetInstance().Trigger(alarm,line);m_state=NCState::ALARM;return false;
+        PrintG80DiagnosticLine("[G80] build=EDM279 event=ADMISSION_REJECT line=%d reason=%s alarm=%d axis=%d motion=0 coordinateWrite=0\n",line,reason,alarm,axisIndex);
+        AlarmManager::GetInstance().Trigger(alarm,line,axisIndex);m_state=NCState::ALARM;return false;
     };
     G80NCSession candidate{};NCG80::Error syntax{};
     if(!NCG80::Decode(block,GetBaseProgramCache().TryGetLine(pc)->parsedBlock.duplicateAddressMask,
-        candidate.program,syntax))return reject("SYNTAX",AlarmManager::G_Code_Invalid_parameter);
+        candidate.program,syntax))return reject("SYNTAX",G80AlarmDetail::Syntax(syntax));
     // Retire the previous report immediately; a later admission failure cannot
     // expose an older successful measurement as the new request's result.
     m_g80=candidate;
     std::string configError;
     try {
         const char* file=candidate.program.simulation?"EdgeFindSimulationConfig.txt":"EdgeFindConfig.txt";
+        G80::ConfigFailure failure{};
         const auto loaded=G80::LoadConfig(GlobalConfig::GetInstance().ParameterDir+file,
-            candidate.request.config,configError);
-        if(loaded!=G80::ConfigLoadStatus::Loaded||!candidate.request.config.enabled)
-            return reject("CONFIG_DISABLED_OR_INVALID",AlarmManager::G80_CONFIG_INVALID);
-    }catch(...){return reject("CONFIG_READ",AlarmManager::G80_CONFIG_INVALID);}
+            candidate.request.config,configError,failure);
+        if (loaded == G80::ConfigLoadStatus::MissingDisabled) return reject("CONFIG_MISSING",AlarmManager::G80_CONFIG_MISSING);
+        if (loaded != G80::ConfigLoadStatus::Loaded) {
+            PrintG80DiagnosticLine("[G80] event=CONFIG_REJECT file=%s detail=%.160s\n",file,configError.c_str());
+            return reject("CONFIG_INVALID",G80AlarmDetail::Config(failure));
+        }
+        if (!candidate.request.config.enabled) return reject("CONFIG_DISABLED",AlarmManager::G80_CONFIG_DISABLED);
+    }catch(...){return reject("CONFIG_READ",AlarmManager::G80_CONFIG_EXCEPTION);}
     if((m_mode!=NCOperationMode::MEMORY&&m_mode!=NCOperationMode::MDI)||m_state!=NCState::RUN||
        Close_System_Com_flag||Homing.IsActive()||IsFeedHoldActive()||
        AlarmManager::GetInstance().HasAlarm()||m_motion.HasPendingSafetyOrRecoveryRequests()||
@@ -199,19 +196,19 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
     // does not reinterpret its axis words through the ordinary endpoint path.
     if(!CoordSys.IsTranslationRunBound()&&
        (m_mode!=NCOperationMode::MDI||!CoordSys.BeginTranslationRun(candidate.run,this)))
-        return reject("FRAME_BIND",AlarmManager::G80_FRAME_CHANGED);
+        return reject("FRAME_BIND",AlarmManager::G80_FRAME_BIND);
     candidate.frame=CoordSys.GetTranslationSnapshot();
     if(!IsNCTranslationSnapshotValid(candidate.frame)||!CoordSys.IsTranslationRunCurrent())
         return reject("FRAME",AlarmManager::G80_FRAME_CHANGED);
     for(unsigned i=0;i<6U;++i){
         candidate.request.startMCS[i]=CoordSys.commandedMCS[i];
-        if(!std::isfinite(candidate.request.startMCS[i]))return reject("COMMAND_POSITION",AlarmManager::G80_FRAME_CHANGED);
+        if(!std::isfinite(candidate.request.startMCS[i]))return reject("COMMAND_POSITION",AlarmManager::G80_COMMAND_POSITION,i);
     }
     G80::CoordinateError geometry{};
     const G80::Point6& directionStart=approachEnd?*approachEnd:candidate.request.startMCS;
     if(!G80::ResolveDirection(candidate.frame,directionStart,candidate.program.direction,
         candidate.program.p==1U,candidate.request.direction,geometry))
-        return reject("DIRECTION_FRAME",AlarmManager::G_Code_Invalid_parameter);
+        return reject("DIRECTION_FRAME",AlarmManager::G80_DIRECTION_FRAME);
     for(unsigned i=0;i<6U;++i)if(candidate.request.direction[i]!=0.0)candidate.machineMask|=1U<<i;
     for(unsigned i=0;i<6U;++i){
         const auto& axis=m_motion.GetAxisContext(static_cast<int>(i));
@@ -220,7 +217,7 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
         if(!axis.isExist){
             if((candidate.machineMask&(1U<<i))||
                (approachEnd&&(*approachEnd)[i]!=candidate.request.startMCS[i]))
-                return reject("PARTICIPATING_AXIS_ABSENT",AlarmManager::G80_FRAME_CHANGED);
+                return reject("PARTICIPATING_AXIS_ABSENT",AlarmManager::G80_PARTICIPATING_AXIS_ABSENT,i);
             candidate.request.velocityCapsNative[i]=candidate.request.accelerationCapsNative[i]=
                 candidate.request.decelerationCapsNative[i]=1.0;
             continue;
@@ -229,42 +226,42 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
         const double velocity=axis.maxVel_PPS/ppu;
         if(axis.axisIndex!=static_cast<int>(i)||!std::isfinite(ppu)||ppu<=0.0||
            !std::isfinite(velocity)||velocity<=0.0)
-            return reject("AXIS_CAPS",AlarmManager::G80_FRAME_CHANGED);
+            return reject("AXIS_CAPS",AlarmManager::G80_AXIS_CAPS,i);
         candidate.request.velocityCapsNative[i]=velocity;
         // The G80 parameter file owns this parent's ramps. The installed native
         // velocity limit remains authoritative; ordinary G00 ramp settings do not.
         if(!G80::BuildNativeRampCaps(candidate.request.config,velocity,
             candidate.request.accelerationCapsNative[i],candidate.request.decelerationCapsNative[i]))
-            return reject("G80_RAMP_CAPS",AlarmManager::G80_FRAME_CHANGED);
+            return reject("G80_RAMP_CAPS",AlarmManager::G80_RAMP_CAPS,i);
         const bool enabled[3]={axis.travelLimit1Enable&&CoordSys.IsProgrammableTravelLimitEnabled(),axis.travelLimit2Enable,axis.travelLimit3Enable};
         const double low[3]={axis.travelLimit1Negative_unit,axis.travelLimit2Negative_unit,axis.travelLimit3Negative_unit};
         const double high[3]={axis.travelLimit1Positive_unit,axis.travelLimit2Positive_unit,axis.travelLimit3Positive_unit};
         for(unsigned n=0;n<3U;++n)if(enabled[n]){
-            if(!std::isfinite(low[n])||!std::isfinite(high[n])||low[n]>high[n])return reject("TRAVEL_CONFIG",AlarmManager::G80_FRAME_CHANGED);
+            if(!std::isfinite(low[n])||!std::isfinite(high[n])||low[n]>high[n])return reject("TRAVEL_CONFIG",AlarmManager::G80_TRAVEL_CONFIG,i);
             candidate.request.travelMask|=1U<<i;
             candidate.request.travelMin[i]=(std::max)(candidate.request.travelMin[i],low[n]);
             candidate.request.travelMax[i]=(std::min)(candidate.request.travelMax[i],high[n]);
         }
         if(candidate.request.travelMin[i]>candidate.request.travelMax[i]||
            !CoordSys.IsTargetWithinSoftwareTravelLimit(axis,candidate.request.startMCS[i]))
-            return reject("START_TRAVEL",AlarmManager::PROGRAMMED_OVER_TRAVEL);
+            return reject("START_TRAVEL",AlarmManager::PROGRAMMED_OVER_TRAVEL,i);
     }
     candidate.request.slowPercent=candidate.program.feedPercent;
     candidate.request.inputSource=candidate.program.simulation?1U:0U;
     candidate.request.fastFirst=candidate.program.j==1U;candidate.request.finalRetreat=candidate.program.k==1U;
     if(approachEnd){
         if(!std::isfinite(rapidOverride)||rapidOverride<=0.0||rapidOverride>1.0)
-            return reject("RAPID_PERCENT",AlarmManager::G_Code_Invalid_parameter);
+            return reject("RAPID_PERCENT",AlarmManager::G80_RAPID_OVERRIDE);
         candidate.request.hasApproach=true;candidate.request.approachEndMCS=*approachEnd;
         for(unsigned i=0;i<6U;++i)candidate.request.rapidVelocityNative[i]=candidate.request.velocityCapsNative[i]*rapidOverride;
     }
     if(m_g80NextSession==0ULL||m_g80NextSession==(std::numeric_limits<std::uint64_t>::max)())
-        return reject("SESSION_EXHAUSTED",AlarmManager::G80_RUNTIME_FAULT);
+        return reject("SESSION_EXHAUSTED",AlarmManager::G80_SESSION_EXHAUSTED);
     // The complete authored row and frozen config/direction are now valid.
     if(!CoordSys.FreezeTranslationRun()||!SameNCTranslationSnapshot(candidate.frame,CoordSys.GetTranslationSnapshot()))
-        return reject("FRAME_FREEZE",AlarmManager::G80_FRAME_CHANGED);
+        return reject("FRAME_FREEZE",AlarmManager::G80_FRAME_FREEZE);
     if(!m_motion.MatchesNCTranslation(candidate.frame)&&!m_motion.PublishNCTranslation(candidate.frame))
-        return reject("FRAME_PUBLISH",AlarmManager::G80_FRAME_CHANGED);
+        return reject("FRAME_PUBLISH",AlarmManager::G80_FRAME_PUBLISH);
     for(unsigned i=0;i<8U;++i){
         const auto& axis=m_motion.GetAxisContext(static_cast<int>(i));auto& captured=m_fixedTranslationTravel[i];
         captured.minimum[0]=axis.travelLimit1Negative_unit;captured.minimum[1]=axis.travelLimit2Negative_unit;captured.minimum[2]=axis.travelLimit3Negative_unit;
@@ -277,7 +274,7 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
     m_fixedTranslationTravelGeneration=candidate.frame.generation;
     candidate.session=m_g80NextSession++;candidate.request.session=candidate.session;
     candidate.measurementFrame=candidate.frame;
-    candidate.sourcePC=pc;candidate.sourceLine=line;candidate.staged=true;
+    candidate.sourcePC=pc;candidate.sourceLine=line;candidate.request.sourceLine=line;candidate.staged=true;
     candidate.feedback.session=candidate.session;candidate.feedback.targetCount=candidate.request.config.slowTouches;
     m_g80=candidate;PublishG80SameThread();
     PrintG80DiagnosticLine("[G80] build=EDM279 event=PROFILE session=%llu source=%s accelerationSeconds=%.9f decelerationSeconds=%.9f scope=G80_PARENT frozen=1 G00RampShared=0\n",
@@ -301,8 +298,8 @@ WaitConditionFunc NCManager::StartG80SameThread(const NCBlock& block)
     if(!m_g80.staged&&!PrepareG80TranslationSameThread(block))return nullptr;
     auto& s=m_g80;
     if(!m_motion.TryG80Move(s.request,s.frame,s.epoch,s.owner,s.sourcePC,s.identity)){
-        s.ncFault=NCRuntime;s.success=false;s.staged=false;s.alarmCode=AlarmManager::G80_RUNTIME_FAULT;PublishG80SameThread();
-        AlarmManager::GetInstance().Trigger(AlarmManager::G80_RUNTIME_FAULT,s.sourceLine);m_state=NCState::ALARM;return nullptr;
+        s.ncFault=NCRuntime;s.success=false;s.staged=false;s.alarmCode=AlarmManager::G80_SUBMISSION;PublishG80SameThread();
+        AlarmManager::GetInstance().Trigger(s.alarmCode,s.sourceLine);m_state=NCState::ALARM;return nullptr;
     }
     s.submitted=s.active=s.claimed=true;s.staged=false;
     PublishG80SameThread();return &NCManager::WaitG80Callback;
@@ -377,8 +374,8 @@ bool NCManager::TryStartG80ApproachSameThread(const NCBlock& rapid,const double*
     }
     auto& s=m_g80;s.compound=true;s.approachPC=pc;s.claimed=false;
     if(!m_motion.TryG80Move(s.request,s.frame,s.epoch,s.owner,pc,s.identity)){
-        s.ncFault=NCRuntime;s.staged=false;s.alarmCode=AlarmManager::G80_RUNTIME_FAULT;PublishG80SameThread();handled=true;
-        AlarmManager::GetInstance().Trigger(AlarmManager::G80_RUNTIME_FAULT,next->sourceLineNumber);
+        s.ncFault=NCRuntime;s.staged=false;s.alarmCode=AlarmManager::G80_PAIR_SUBMISSION;PublishG80SameThread();handled=true;
+        AlarmManager::GetInstance().Trigger(s.alarmCode,next->sourceLineNumber);
         m_state=NCState::ALARM;return false;
     }
     // This is the queued nominal tail. Actual completion replaces it with the
@@ -483,8 +480,16 @@ void NCManager::ServiceG80SameThread()
        GetBaseProgramCache().GetGeneration()!=s.cache||m_pathCoreLiveBookkeeping.currentRunToken!=s.run||
        !m_motion.IsMotionOwnerLeaseCurrent(s.owner)||m_motion.GetCurrentExecutionEpoch()!=s.epoch||
        !SameNCTranslationSnapshot(s.frame,CoordSys.GetTranslationSnapshot())){
-        s.ncFault=NCFrame;s.success=false;s.alarmCode=AlarmManager::G80_FRAME_CHANGED;PublishG80SameThread();
-        AlarmManager::GetInstance().Trigger(AlarmManager::G80_FRAME_CHANGED,s.sourceLine);
+        s.ncFault=NCFrame;s.success=false;s.alarmCode=AlarmManager::G80_FRAME_CHANGED;
+        MotionG80Feedback terminal{};
+        int axisIndex=-1;
+        if(m_motion.ReadG80Feedback(terminal)&&terminal.terminal&&terminal.session==s.session&&
+            terminal.identity.Matches(s.identity)&&terminal.alarmCode) {
+            s.alarmCode=terminal.alarmCode;axisIndex=terminal.alarmAxis;
+        }
+        PublishG80SameThread();
+        if(!terminal.ReportedAlarmFor(s.session,s.identity,s.owner,s.alarmCode))
+            AlarmManager::GetInstance().Trigger(s.alarmCode,s.sourceLine,axisIndex);
         m_state=NCState::ALARM;CancelG80SameThread("FRAME");return;
     }
     MotionG80Feedback observed{};
@@ -498,9 +503,12 @@ void NCManager::ServiceG80SameThread()
         if(s.feedback.statisticsValid&&G80::MachineToWork(s.measurementFrame,s.feedback.meanMCS,mean,error))s.meanWCS=mean;
         if(observed.runtimeFault||s.feedback.fault!=G80::Fault::None){
             s.ncFault=s.feedback.fault==G80::Fault::None?NCRuntime:0U;s.success=false;
-            s.alarmCode=s.feedback.fault!=G80::Fault::None?AlarmFor(s.feedback.fault):AlarmForRuntime(observed.runtimeFault);
+            if(observed.alarmCode) s.alarmCode=observed.alarmCode;
+            else if(s.feedback.fault!=G80::Fault::None) s.alarmCode=G80AlarmDetail::Cycle(s.feedback);
+            else s.alarmCode=AlarmForRuntime(observed.runtimeFault);
             s.active=false;PublishG80SameThread();
-            AlarmManager::GetInstance().Trigger(s.alarmCode,s.sourceLine);
+            if(!observed.ReportedAlarmFor(s.session,s.identity,s.owner,s.alarmCode))
+                AlarmManager::GetInstance().Trigger(s.alarmCode,s.sourceLine,observed.alarmAxis);
             m_state=NCState::ALARM;
             // Active was cleared and the alarm/S206 publication completed first.
             // This terminal branch executes once for the admitted NC session.
@@ -536,13 +544,15 @@ bool NCManager::PollG80SameThread()
             s.reportSource,static_cast<unsigned long long>(s.inputSequence),s.feedback.slowCount,s.originCommitted?1U:0U);
         return true;
     };
-    if(observed.source!=(s.program.simulation?2U:1U))return fail(AlarmManager::G80_SIGNAL_INVALID);
-    if(!observed.completed||s.feedback.phase!=G80::Phase::Complete||s.feedback.fault!=G80::Fault::None||
-       !s.feedback.statisticsValid||
-       s.feedback.slowCount!=s.request.config.slowTouches||
-       !std::isfinite(s.feedback.linearMeanError)||!std::isfinite(s.feedback.rotaryMeanError)||
-       s.feedback.linearMeanError>s.request.config.maxMeanErrorMm||
-       s.feedback.rotaryMeanError>s.request.config.maxMeanErrorDeg)return fail(AlarmManager::G80_REPEAT_ERROR);
+    if(observed.source!=(s.program.simulation?2U:1U))return fail(AlarmManager::G80_INPUT_SOURCE_CHANGED);
+    if(!observed.completed || s.feedback.phase!=G80::Phase::Complete)return fail(AlarmManager::G80_TERMINAL_INCOMPLETE);
+    if(s.feedback.fault!=G80::Fault::None)return fail(observed.alarmCode ? observed.alarmCode : G80AlarmDetail::Cycle(s.feedback));
+    if(!s.feedback.statisticsValid)return fail(AlarmManager::G80_STATISTICS);
+    if(s.feedback.slowCount!=s.request.config.slowTouches)return fail(AlarmManager::G80_TOUCH_COUNT);
+    if(!std::isfinite(s.feedback.linearMeanError))return fail(AlarmManager::G80_LINEAR_ERROR_INVALID);
+    if(!std::isfinite(s.feedback.rotaryMeanError))return fail(AlarmManager::G80_ROTARY_ERROR_INVALID);
+    if(s.feedback.linearMeanError>s.request.config.maxMeanErrorMm)return fail(AlarmManager::G80_LINEAR_REPEAT);
+    if(s.feedback.rotaryMeanError>s.request.config.maxMeanErrorDeg)return fail(AlarmManager::G80_ROTARY_REPEAT);
     if(!s.endpointCommitted){
         if(!m_motion.CommitG80CompletedEndpoint(s.session,s.identity,s.owner,s.endpoint))return false;
         for(unsigned i=0;i<6U;++i)CoordSys.commandedMCS[i]=s.endpoint[i];
@@ -553,12 +563,12 @@ bool NCManager::PollG80SameThread()
         if(!s.originPrepared){
             G80::Point6 desired{};
             if(!CoordSys.PrepareG80OriginTransition(s.feedback.meanMCS,s.program.authoredMask,s.program.a,
-                s.program.l,s.originCandidate,s.meanWCS,desired))return fail(AlarmManager::G80_FRAME_CHANGED);
+                s.program.l,s.originCandidate,s.meanWCS,desired))return fail(AlarmManager::G80_ORIGIN_PREPARE);
             s.originPrepared=true;
         }
         const auto commit=m_motion.TryCommitG80OriginTranslation(s.frame,s.originCandidate,s.epoch,s.owner,s.session);
         if(commit==MotionNCTranslationTransitionResult::DEFERRED)return false;
-        if(commit!=MotionNCTranslationTransitionResult::ACCEPTED)return fail(AlarmManager::G80_FRAME_CHANGED);
+        if(commit!=MotionNCTranslationTransitionResult::ACCEPTED)return fail(AlarmManager::G80_ORIGIN_COMMIT);
         // Motion committed both the descriptor and CoordinateManager row under
         // one lifecycle reservation. Calling the coordinate setter twice would
         // invalidate the completed generation and is deliberately forbidden.

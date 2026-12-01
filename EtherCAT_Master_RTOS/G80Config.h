@@ -87,6 +87,10 @@ bool ValidateConfig(const Config& config, std::string& error) noexcept;
 // never a G00 profile time. Failure leaves both output values unchanged.
 bool BuildNativeRampCaps(const Config& config, double maximumVelocityNative,
     double& accelerationNative, double& decelerationNative) noexcept;
+enum class ConfigFailure { None, Open, Read, FileSize, LineLength, Assignment, NameOrValue,
+    Duplicate, Unknown, InvalidValue, MissingKey, Validation, Exception };
 ConfigLoadStatus LoadConfig(const std::string& path, Config& config,
     std::string& error) noexcept;
+ConfigLoadStatus LoadConfig(const std::string& path, Config& config,
+    std::string& error, ConfigFailure& failure) noexcept;
 }

@@ -2573,8 +2573,9 @@ void CoordinateManager::GetCommandedWCS(double* outWCS) const {
 // G92 preserves commanded machine position and changes only the selected
 // work-coordinate row. Decode and prepare are pure, including every rejection.
 bool CoordinateManager::TryDecodeG92Origin(const NCBlock& block, NCManager* nc,
-    bool* fields, double* nativeTargets) const noexcept
+    bool* fields, double* nativeTargets,int* alarm) const noexcept
 {
+    if(alarm)*alarm=AlarmManager::NCP_G92_FORMAT;
     const int count = block.gCount > 0 ? block.gCount : (block.hasG ? 1 : 0);
     if (nc == nullptr || &nc->CoordSys != this || fields == nullptr || nativeTargets == nullptr ||
         block.gCount < 0 || !block.hasG || count != 1 || block.gCode != 92 ||
@@ -2613,27 +2614,33 @@ bool CoordinateManager::TryDecodeG92Origin(const NCBlock& block, NCManager* nc,
     }
     double proposed[8] = {};
     bool changed = false;
-    if (!TryPrepareG92Origin(selected, targets, nc, proposed, changed)) return false;
+    if (!TryPrepareG92Origin(selected, targets, nc, proposed, changed,alarm)) return false;
     std::memcpy(fields, selected, sizeof(selected));
     std::memcpy(nativeTargets, targets, sizeof(targets));
     return true;
 }
 
 bool CoordinateManager::TryPrepareG92Origin(const bool* fields, const double* nativeTargets,
-    NCManager* nc, double* proposed, bool& changed) const noexcept
+    NCManager* nc, double* proposed, bool& changed,int* alarm) const noexcept
 {
-    if (nc == nullptr || &nc->CoordSys != this || fields == nullptr || nativeTargets == nullptr ||
-        proposed == nullptr || m_translationFrozen || m_translationResetBypass ||
-        (m_translationAxisSource != nullptr && m_translationAxisSource != nc) ||
-        (IsTranslationRunBound() && !IsTranslationAxisIdentityCurrent()) ||
-        !isAbsoluteMode || !IsTranslationModeSupported() || isG68Active || IsScaleMirrorActive() ||
-        isPolarCoordinateActive || toolRadiusMode != 40 || currentDCode != 0 ||
-        IsElectrodeOffsetRotationRequested()) return false;
+    if(alarm)*alarm=AlarmManager::NCP_G92_SCOPE;
+    const auto reject=[alarm](int code){if(alarm)*alarm=code;return false;};
+    if(nc==nullptr||&nc->CoordSys!=this||fields==nullptr||nativeTargets==nullptr||proposed==nullptr)return false;
+    if(m_translationFrozen)return reject(AlarmManager::NCP_G92_FROZEN);
+    if(m_translationResetBypass||(m_translationAxisSource!=nullptr&&m_translationAxisSource!=nc)||
+       (IsTranslationRunBound()&&!IsTranslationAxisIdentityCurrent()))return false;
+    if(!isAbsoluteMode)return reject(AlarmManager::NCP_G92_ABSOLUTE);
+    if(!IsTranslationModeSupported())return false;
+    if(isG68Active)return reject(AlarmManager::NCP_G92_ROTATION);
+    if(IsScaleMirrorActive())return reject(AlarmManager::NCP_G92_AFFINE);
+    if(isPolarCoordinateActive)return reject(AlarmManager::NCP_G92_POLAR);
+    if(toolRadiusMode!=40||currentDCode!=0)return reject(AlarmManager::NCP_G92_CUTTER);
+    if(IsElectrodeOffsetRotationRequested())return reject(AlarmManager::NCP_G92_ECCENTRIC);
     NCAxisIdentitySnapshot identity{};
     if (!TryBuildAxisIdentity(nc, identity)) return false;
     if (isWorkpieceRotationActive)
         for (unsigned field = WO_ANGLE_XY_YAW; field <= WO_ANGLE_YZ_ROLL; ++field)
-            if (m_WorkOffset[currentWCode - 1][field] != 0.0) return false;
+            if (m_WorkOffset[currentWCode - 1][field] != 0.0) return reject(AlarmManager::NCP_G92_WORK_ROTATION);
 
     // Check configured owners again for direct array callers, including a
     // no-op. Dormant slots never acquire a coordinate-table write implicitly.
@@ -2658,7 +2665,7 @@ bool CoordinateManager::TryPrepareG92Origin(const bool* fields, const double* na
         if (!std::isfinite(commandedMCS[axis]) || !std::isfinite(extOffset[axis]) ||
             !std::isfinite(m_WCSTable[currentWCSIndex][axis])) return false;
     }
-    if (!any) return false;
+    if (!any) return reject(AlarmManager::NCP_G92_FORMAT);
     double current[8] = {};
     GetCommandedWCS(current);
     double candidate[8] = {};
@@ -2670,24 +2677,25 @@ bool CoordinateManager::TryPrepareG92Origin(const bool* fields, const double* na
         // Equal commanded coordinates preserve the exact old field, even -0.
         candidate[axis] = fields[axis] && current[axis] != nativeTargets[axis] ?
             oldValue + (current[axis] - nativeTargets[axis]) : oldValue;
-        if (!std::isfinite(candidate[axis])) return false;
+        if (!std::isfinite(candidate[axis])) return reject(AlarmManager::NCP_G92_NUMERIC);
         // Recompose the actual unrotated inverse path in its evaluation order.
         // Finite row fields alone do not prove a finite coordinate frame.
         const double offset = extOffset[axis] + candidate[axis] +
             GetActiveToolOffset(static_cast<int>(axis), GetElectrodeRotationAngleMCS(commandedMCS)) +
             GetActiveWorkOffset(static_cast<int>(axis));
         const double readback = commandedMCS[axis] - offset;
-        if (!std::isfinite(offset) || !std::isfinite(readback)) return false;
+        if (!std::isfinite(offset) || !std::isfinite(readback)) return reject(AlarmManager::NCP_G92_NUMERIC);
         const bool fieldChanged = std::memcmp(&candidate[axis], &oldValue, sizeof(double)) != 0;
         // A nonzero requested shift must survive both storage and readback.
         // General rounded coordinates need not equal their decimal input bits.
         if (fields[axis] && current[axis] != nativeTargets[axis] &&
-            (!fieldChanged || readback == current[axis])) return false;
+            (!fieldChanged || readback == current[axis])) return reject(AlarmManager::NCP_G92_PRECISION);
         candidateChanged = candidateChanged || fieldChanged;
     }
     if (candidateChanged && m_translationRevision ==
-        (std::numeric_limits<std::uint64_t>::max)()) return false;
+        (std::numeric_limits<std::uint64_t>::max)()) return reject(AlarmManager::NCP_G92_REVISION);
     std::memcpy(proposed, candidate, sizeof(candidate));
+    if(alarm)*alarm=AlarmManager::NONE;
     changed = candidateChanged;
     return true;
 }

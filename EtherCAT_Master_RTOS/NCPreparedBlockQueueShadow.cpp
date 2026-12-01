@@ -1070,6 +1070,16 @@ NCPreparedBlockQueueShadow::ClassifyLiteralBlock(
         return result;
     }
 
+    // A syntactically valid record marker has no modal, coordinate, or output
+    // effects even when optional skip is enabled. Preserve its source/PC
+    // entry so its actual dispatch and commit are still matched in order.
+    if ((block.gCode == 182 || block.gCode == 183) &&
+        NCExecutionRangeMarker::Decode(parsedBlock).IsValid())
+    {
+        result.blockClass = NCPreparedBlockClass::EMPTY;
+        return result;
+    }
+
     if (block.isBlockSkip && panel.blockSkipEnabled)
     {
         result.blockClass = NCPreparedBlockClass::BLOCK_SKIP;
@@ -1522,8 +1532,8 @@ bool NCPreparedBlockQueueShadow::PrepareParsedLine(
         entry.classification.barrierFlags = NC_PREPARED_BARRIER_FLAG_PARSE;
         entry.classification.planningStopsHere = true;
     }
-    else if (parsedBlock.isBlockSkip &&
-        m_source.panel.blockSkipEnabled)
+    else if (parsedBlock.isBlockSkip && m_source.panel.blockSkipEnabled &&
+        !NCExecutionRangeMarker::Decode(parsedBlock).IsValid())
     {
         // Runtime skips the entire line before Resolve/control evaluation.
         // Preserve that priority even for /G00 X#1 or /IF...GOTO.

@@ -10,11 +10,14 @@
 // R > 0 selects the minor arc; R < 0 selects the major arc. A coincident
 // endpoint cannot distinguish the centre of an R-format full circle.
 // Failure leaves both caller-owned offsets unchanged.
+enum class NCPathRadiusArcFailure { Numerical, CoincidentEndpoints, ChordExceedsDiameter };
+
 inline bool TryResolveNCPathRadiusArcCenter(
     const double sx, const double sy, const double ex, const double ey,
     const double signedRadiusMM, const int direction,
-    double& offsetX, double& offsetY) noexcept
+    double& offsetX, double& offsetY, NCPathRadiusArcFailure* failure = nullptr) noexcept
 {
+    if (failure) *failure = NCPathRadiusArcFailure::Numerical;
     constexpr double RoundoffFactor = 64.0 * std::numeric_limits<double>::epsilon();
     constexpr double MaximumBudgetMM = 1.0e-7;
     constexpr double Pi = 3.141592653589793238462643383279502884;
@@ -38,7 +41,11 @@ inline bool TryResolveNCPathRadiusArcCenter(
     const double dx = ex - sx, dy = ey - sy;
     if (!std::isfinite(dx) || !std::isfinite(dy)) return false;
     const double chord = std::hypot(dx, dy);
-    if (!std::isfinite(chord) || chord <= budget) return false;
+    if (!std::isfinite(chord) || chord <= budget)
+    {
+        if (failure && sx == ex && sy == ey) *failure = NCPathRadiusArcFailure::CoincidentEndpoints;
+        return false;
+    }
     const double half = 0.5 * chord;
     if (half <= 0.0) return false;
 
@@ -48,7 +55,11 @@ inline bool TryResolveNCPathRadiusArcCenter(
     if (half > radius)
     {
         const double excess = 2.0 * (half - radius);
-        if (!std::isfinite(excess) || excess > budget) return false;
+        if (!std::isfinite(excess) || excess > budget)
+        {
+            if (failure && std::isfinite(excess)) *failure = NCPathRadiusArcFailure::ChordExceedsDiameter;
+            return false;
+        }
     }
     else
     {

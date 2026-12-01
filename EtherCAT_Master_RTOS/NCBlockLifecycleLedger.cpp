@@ -163,6 +163,13 @@ void NCBlockLifecycleLedger::ClearSegmentBindings(
     }
 }
 
+bool NCBlockLifecycleLedger::IsNextBlockSlotAvailable() const noexcept
+{
+    const auto next = m_nextDispatchId == NC_BLOCK_DISPATCH_ID_INVALID ? 1U : m_nextDispatchId;
+    const auto& slot = m_storage->blocks[BlockSlotIndex(next)];
+    return !slot.IsValid() || slot.terminal;
+}
+
 NCBlockDispatchId NCBlockLifecycleLedger::BeginBlock(
     const NCProgramCommitSnapshot& programTarget,
     int sourceLineNumber) noexcept

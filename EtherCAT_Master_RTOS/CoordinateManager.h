@@ -2,6 +2,7 @@
 #include "NC_Types.h"
 #include "NCTranslationSnapshot.h"
 #include "G80Coordinates.h"
+#include <atomic>
 #include <vector>
 #include <string>
 
@@ -320,7 +321,7 @@ public:
 
     // 🌟 新增：G92 相關 API
     bool TryDecodeG92Origin(const NCBlock& block, NCManager* nc,
-        bool* fields, double* nativeTargets) const noexcept;
+        bool* fields, double* nativeTargets,int* alarm=nullptr) const noexcept;
     bool ApplyG92(const bool* axisProgrammed, const double* targetPos, NCManager* nc);
 
     void GetActualMCS(double* outMCS) const; // 取出當前的真實機械座標
@@ -612,7 +613,7 @@ public:
 // 後續再接 Parameter 決定開機是否直接進入 G22。
 // ==========================================================
 
-    bool m_programmableTravelLimitEnabled = false;
+    std::atomic<bool> m_programmableTravelLimitEnabled{false};
 private:
     // Retain the vector object, never an element/data pointer. Lifetime is the
     // machine/NC lifetime; startup configuration finishes before RT threads.
@@ -650,7 +651,7 @@ private:
     void BuildLiveTranslationSnapshotInto(NCTranslationSnapshot& output) const noexcept;
     bool IsTranslationModeSupported() const noexcept;
     bool TryPrepareG92Origin(const bool* fields, const double* nativeTargets,
-        NCManager* nc, double* proposed, bool& changed) const noexcept;
+        NCManager* nc, double* proposed, bool& changed,int* alarm=nullptr) const noexcept;
     bool BuildScaleMirrorSelection(int code, const double* values, const bool* hasAxis,
         double factor, const NCTranslationSnapshot& source, NCTranslationSnapshot& candidate) const noexcept;
     bool IsToolOffsetRowValid(int hCode, bool xyzOnly) const noexcept;

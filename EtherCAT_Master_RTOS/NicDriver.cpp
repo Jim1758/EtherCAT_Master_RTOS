@@ -565,8 +565,9 @@ void CNicDriver::Close()
 }
 
 bool CNicDriver::SendPacket(unsigned char* pData, unsigned int length,
-    NicTxReceipt* receipt, const NicTxCallContext* context)
+    NicTxReceipt* receipt, const NicTxCallContext* context, bool* retryableOwnershipWait)
 {
+    if (retryableOwnershipWait) *retryableOwnershipWait = false;
     NicTxReceipt call{};
     call.callSequence = static_cast<std::uint64_t>(
         InterlockedIncrement64(&g_nicTxCalls));
@@ -761,6 +762,28 @@ bool CNicDriver::SendPacket(unsigned char* pData, unsigned int length,
         }
         else if (!protocolFence) observedSlot = 0U;
         const DWORD error = ownershipError[observedSlot];
+        // A validated response does not return the buffer. When response trust
+        // is tainted, the order fence still holds until NAL returns ownership.
+        // Count this unsent cycle only when all busy slots have known provenance.
+        if (retryableOwnershipWait && currentIsRuntimeCyclic &&
+            ownershipFaultSlot == NicTxFrameLifecycle::NoSlot && error == ERROR_NOT_OWNER &&
+            (!protocolFence || m_TxLifecycle.SlotState(observedSlot) ==
+                NicTxFrameLifecycle::State::AcceptedResponseObserved))
+        {
+            bool allAccounted = true;
+            for (std::size_t i = 0; i < NicTxFrameLifecycle::SlotCount; ++i)
+            {
+                if (owned[i]) continue;
+                if (ownershipError[i] != ERROR_NOT_OWNER ||
+                    (m_TxLifecycle.SlotState(i) != NicTxFrameLifecycle::State::AcceptedResponseObserved &&
+                     !m_TxLifecycle.IsReadOnlyEscSlot(i)))
+                {
+                    allAccounted = false;
+                    break;
+                }
+            }
+            *retryableOwnershipWait = allAccounted;
+        }
         call.error = static_cast<std::uint32_t>(error);
         call.errorValid = 1U;
         InterlockedIncrement64(&g_nicTxFrameBusy);

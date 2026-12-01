@@ -18,12 +18,24 @@ struct MotionG80Feedback
     std::uint64_t session=0;
     double voltageV=0.0;
     std::uint32_t runtimeFault=0;
+    bool alarmReported=false; // Set by RT only after it submitted this event to AlarmManager.
+    int alarmAxis=-1;
+    int alarmCode=0; // First RT alarm coupled to this exact session/identity.
     // Source is evidence, not a physical-test claim: Unknown=0, Physical=1, SIM=2.
     std::uint32_t source=0,simScenario=0;
     std::uint64_t inputSequence=0;
     double simProjectedDistance=0.0,simPlaneDistance=0.0;
     bool simContact=false;
     bool accepted=false,started=false,terminal=false,completed=false,endpointCommitted=false;
+
+    bool ReportedAlarmFor(std::uint64_t expectedSession,const MotionExecutionIdentity& expectedIdentity,
+        const MotionOwnerLease& expectedOwner,int expectedCode) const noexcept
+    {
+        return terminal && alarmReported && expectedCode!=0 && alarmCode==expectedCode &&
+            expectedSession!=0 && session==expectedSession && expectedIdentity.IsAssigned() && identity.Matches(expectedIdentity) &&
+            identity.sourceBlockId==expectedIdentity.sourceBlockId && identity.source==expectedIdentity.source &&
+            expectedOwner.IsValid() && owner.Matches(expectedOwner);
+    }
 };
 
 // Pure predicates also used by the live RT integration. None grants ownership;

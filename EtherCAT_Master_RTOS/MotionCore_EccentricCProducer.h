@@ -427,6 +427,15 @@ BASE79G_PRODUCER_NOINLINE bool MotionCore::TryG01EccentricXYZCMoveTransactionalT
         return false;
     }
     const auto& runtime = workspace.runtime;
+    if (!IsOrdinaryCalibratedXTravelAllowed(runtime.ExtendedPath().minMCS[0],
+            runtime.ExtendedPath().maxMCS[0], m_pendingTranslation.storedStrokeMode) ||
+        !IsOrdinaryCalibratedXTravelAllowed(runtime.MinimumPulse()[0] / runtime.PulsePerNative()[0],
+            runtime.MaximumPulse()[0] / runtime.PulsePerNative()[0], m_pendingTranslation.storedStrokeMode))
+    {
+        result.travelLimitRejected = true;
+        result.code = MotionFeedLineCode::GEOMETRY_REJECTED;
+        return false;
+    }
     if (!Same(runtime.AuthoredPath().endMCS[role], target.endMCS) ||
         !Same(runtime.EndPulse()[role], target.endPulse) ||
         (authoredZ && (!Same(runtime.AuthoredPath().endMCS[2], zTarget.endMCS) ||
@@ -539,7 +548,8 @@ BASE79G_PRODUCER_NOINLINE bool MotionCore::TryG01EccentricXYZCMoveTransactionalT
         m_g00ProducerQueueTailEpoch = MOTION_EXECUTION_EPOCH_INVALID;
         m_g00ProducerQueueTailOwnerLease = MotionOwnerLease{};
         m_g00ProducerQueueTailValidMask = 0U;
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch());
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(),
+            code == MotionFeedLineCode::CAPTURE_MISMATCH ? AlarmManager::GROUP_POST_ACCEPT_CAPTURE : AlarmManager::GROUP_POST_ACCEPT_STALE);
         RequestEmergencyStopAllAxes();
         return false;
     };

@@ -588,7 +588,10 @@ Output Cycle::Step(const Input& in) noexcept
     feedback_.held = held;
     if (!in.pdoValid) SetFault(Fault::PdoLost, true);
     else if (!in.sourceValid || !Finite(in.actualMCS) || !std::isfinite(in.voltageV)) SetFault(Fault::SourceLost, true);
-    else if (in.tick <= lastTick_ || in.nowUs < lastNowUs_) SetFault(Fault::NonMonotonicTick, true);
+    else if (in.tick <= lastTick_ || in.nowUs < lastNowUs_) {
+        feedback_.clockRegressed = in.tick > lastTick_ && in.nowUs < lastNowUs_;
+        SetFault(Fault::NonMonotonicTick, true);
+    }
     else if (in.sourceSequence < lastSource_) SetFault(Fault::SourceSequenceRegression, true);
     if (!output_.active) return output_;
     const bool fresh = in.sourceSequence > lastSource_;

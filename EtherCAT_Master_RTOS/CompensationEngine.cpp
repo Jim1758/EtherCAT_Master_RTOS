@@ -337,15 +337,90 @@ bool CompensationEngine::FinalizeConfiguration(
     // Publish a validated numerical zero transform before pre-RT WCS/NC/HMI
     // reads. This does not send motion, increment referenceGeneration or HOME.
     if (zeroOnlyXCandidate || pitchOnlyXCandidate || backlashOnlyXCandidate || combinedXCandidate || asymmetricCombinedXCandidate || directionalPitchOnlyXCandidate || directionalCombinedXCandidate) axes[0].mechanicalCompensationFrame = zeroBootstrap;
+    for (std::size_t i = 0; i < axes.size(); ++i) m_configuredAxes[i] = &axes[i];
     m_configuredXAxis = &axes[0];
     m_xConfiguredResolution = axes[0].resolution_PPR;
     m_xConfiguredLead = axes[0].finalLead;
     m_xConfiguredReverse = axes[0].isReverse;
     m_xConfiguredAxisReverse = axes[0].Axis_Reverse;
+    const auto& x = m_pending[0];
+    // A reversal may ramp pitch and backlash at different rates. Bound their
+    // components separately, including the zero state after the first HOME.
+    if (x.config.pitch) {
+        for (const auto* table : { &x.positive, &x.negative }) {
+            for (double correction : *table) {
+                m_xOffsetLow = (std::min)(m_xOffsetLow, correction);
+                m_xOffsetHigh = (std::max)(m_xOffsetHigh, correction);
+            }
+        }
+    }
+    if (x.config.backlash) {
+        m_xOffsetLow -= x.config.backlashNegative;
+        m_xOffsetHigh += x.config.backlashPositive;
+    }
     m_xConfiguredPitch = axes[0].enablePitch;
     m_xConfiguredBacklash = axes[0].enableBacklash;
     m_sealed.store(true, std::memory_order_release);
     return true;
+}
+
+bool CompensationEngine::MatchesConfiguredAxis(int index, const AxisContext& axis) const noexcept
+{
+    return IsSealed() && index >= 0 && index < static_cast<int>(pbc::AxisCount) &&
+        axis.axisIndex == index && m_configuredAxes[static_cast<std::size_t>(index)] == &axis;
+}
+
+bool CompensationEngine::AllowsGroupAxis(int index, const AxisContext& axis) const noexcept
+{
+    if (!MatchesConfiguredAxis(index, axis)) return false;
+    if (index != 0) return !axis.enablePitch && !axis.enableBacklash;
+    // Even with calibration OFF, physical slot X uses the motor-encoder
+    // source in PreparePbcXControl. Do not start a group with an inert member.
+    if (!axis.isExist || axis.isVirtualAxis || axis.axisType != AxisType::LINEAR ||
+        axis.fbMode != FeedbackSource::MOTOR_ENCODER || axis.enablePitch != m_xConfiguredPitch ||
+        axis.enableBacklash != m_xConfiguredBacklash) return false;
+    if (!axis.enablePitch && !axis.enableBacklash) return true;
+    return axis.isHomed && (IsXZeroOnlyAdmitted() ||
+        (IsXStagedProfileAdmitted() && IsXPhysicalHomeEstablished()));
+}
+
+bool CompensationEngine::HasGroupAxisReference(const AxisContext& axis) const noexcept
+{
+    if (!AllowsGroupAxis(axis.axisIndex, axis)) return false;
+    if (axis.axisIndex == 0)
+        return (axis.enablePitch || axis.enableBacklash) ? HasKnownXAppliedFrame(axis) :
+            IsXConfiguredDisabledIdentity(axis);
+    return pbc::HasDisabledCoordinateIdentity(false, axis.currentCompOffset_unit,
+        axis.mechanicalCompensationFrame);
+}
+
+bool CompensationEngine::ReadFrozenGroupX(const AxisContext& axis, const AxisCommand& command,
+    pbc::ControlFrame& control) const noexcept
+{
+    if (axis.axisIndex != 0 || &axis != m_configuredXAxis || command.instantCmdVel != 0.0 ||
+        command.instantCmdPos != axis.currentCmdPos || !std::isfinite(axis.currentActPos) ||
+        m_xCyclePending.prepared || m_xReferencePending.prepared || m_models[0].HasPending() ||
+        !HasGroupAxisReference(axis)) return false;
+    // OFF uses its original arithmetic; enabled X must still match the exact
+    // committed target at which group commands were frozen.
+    const bool enabled = axis.enablePitch || axis.enableBacklash;
+    const auto& retained = axis.mechanicalCompensationFrame;
+    if (enabled && retained.nominalCommandPulse != command.instantCmdPos) return false;
+    pbc::ControlFrame candidate{};
+    candidate.servoCommandPulse = enabled ? retained.servoCommandPulse : command.instantCmdPos;
+    candidate.followingErrorPulse = candidate.servoCommandPulse - axis.currentActPos;
+    if (!std::isfinite(candidate.followingErrorPulse)) return false;
+    control = candidate;
+    return true;
+}
+
+bool CompensationEngine::RestrictGroupTravel(int index, double& low, double& high) const noexcept
+{
+    if (index == 0 && IsXStagedProfileAdmitted()) {
+        low -= m_xOffsetLow;
+        high -= m_xOffsetHigh;
+    }
+    return std::isfinite(low) && std::isfinite(high) && low <= high;
 }
 
 bool CompensationEngine::ApplyCompensation(
@@ -359,7 +434,7 @@ bool CompensationEngine::ApplyCompensation(
     if (axisIndex == 0 && (IsXHomeControlCoordinateIdentity(axis) ||
         (IsXStagedProfileConfiguration(axis) && HasKnownXAppliedFrame(axis)))) return true;
     if (!(sealed && (m_xZeroOnlyAdmitted || m_xPitchOnlyAdmitted || m_xBacklashOnlyAdmitted || m_xCombinedAdmitted || m_xAsymmetricCombinedAdmitted || m_xDirectionalPitchOnlyAdmitted || m_xDirectionalCombinedAdmitted) && &axis == m_configuredXAxis) &&
-        indexValid && sealed && !axis.enablePitch && !axis.enableBacklash &&
+        MatchesConfiguredAxis(axisIndex, axis) && !axis.enablePitch && !axis.enableBacklash &&
         pbc::HasDisabledCoordinateIdentity(false, axis.currentCompOffset_unit,
             axis.mechanicalCompensationFrame) &&
         m_models[static_cast<std::size_t>(axisIndex)].IsConfigured() &&
@@ -746,8 +821,7 @@ bool CompensationEngine::TryNominalSnapPulse(int axisIndex, const AxisContext& a
     { nominalPulse = axis.currentActPos; return true; }
     if (IsSealed() && (m_xZeroOnlyAdmitted || m_xPitchOnlyAdmitted || m_xBacklashOnlyAdmitted || m_xCombinedAdmitted || m_xAsymmetricCombinedAdmitted || m_xDirectionalPitchOnlyAdmitted || m_xDirectionalCombinedAdmitted) &&
         &axis == m_configuredXAxis) return false;
-    if (!IsSealed() || axisIndex < 0 || axisIndex >= static_cast<int>(pbc::AxisCount) ||
-        axis.axisIndex != axisIndex || !axis.isExist || axis.isVirtualAxis ||
+    if (!MatchesConfiguredAxis(axisIndex, axis) || !axis.isExist || axis.isVirtualAxis ||
         !m_models[static_cast<std::size_t>(axisIndex)].IsConfigured() ||
         m_models[static_cast<std::size_t>(axisIndex)].IsEnabled() ||
         axis.enablePitch || axis.enableBacklash ||

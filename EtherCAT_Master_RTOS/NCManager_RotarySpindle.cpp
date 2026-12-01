@@ -398,6 +398,7 @@ bool NCManager::ValidateRotarySpindleBlockSameThread(const NCBlock& block,int so
     if(program.Size()>256U){RejectRotarySpindleSameThread("SPINDLE_PROGRAM_LIMIT_256",sourceLineNumber);return false;}
     bool concurrentXYZ=false,executionStarted=false;
     for(std::size_t i=0;i<program.Size();++i){const auto* row=program.TryGetLine(static_cast<int>(i));
+        if (row && row->rangeMarker.IsValid()) continue;
         if(!row||!SpindleProgramRow(row->parsedBlock)){
             RejectRotarySpindleSameThread("SPINDLE_XYZ_PROGRAM_SCOPE",row?row->sourceLineNumber:sourceLineNumber);return false;}
         const auto kind=NCSpindleSource::ClassifyProgramRow(row->parsedBlock);

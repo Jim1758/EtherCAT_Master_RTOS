@@ -1,5 +1,6 @@
 #pragma once
 #include <cmath>
+#include "NCG76OscillationMode.h"
 
 // Block-local G76 J selects quadrants of the frozen local orbit plane.
 // Public decimal digits are ordered quadrant numbers, not a binary mask:
@@ -19,7 +20,7 @@ inline bool Resolve(double modeP,bool physicalInput,bool hasJ,double word,unsign
 {
     mask=FullMask;
     if(!hasJ)return true;
-    if(!physicalInput||!Applies(modeP)||!std::isfinite(word)||std::signbit(word)||
+    if((!physicalInput&&!NCG76Mode::IsVectorLiteral(modeP))||!Applies(modeP)||!std::isfinite(word)||std::signbit(word)||
        word<0.0||word>1234.0||std::floor(word)!=word)return false;
     unsigned digits=static_cast<unsigned>(word);
     if(!digits)return true;

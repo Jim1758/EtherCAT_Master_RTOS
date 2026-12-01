@@ -479,6 +479,16 @@ bool MotionCore::TryG02G03MoveTransactionalCncTail(
         return false;
     }
 
+    const unsigned xComponent = plane.u == 0U ? 0U : 1U;
+    const double xMinimum = plane.normal == 0U ? result.arc.startMCS[0] : result.arc.boundsMinMCS[xComponent];
+    const double xMaximum = plane.normal == 0U ? result.arc.startMCS[0] : result.arc.boundsMaxMCS[xComponent];
+    if (!IsOrdinaryCalibratedXTravelAllowed(xMinimum, xMaximum, m_pendingTranslation.storedStrokeMode))
+    {
+        result.travelLimitRejected = true;
+        result.code = MotionFeedArcCode::GEOMETRY_REJECTED;
+        return false;
+    }
+
     MotionCommand& cmd = commandWorkspace;
     ClearFeedArcCommand(cmd);
     cmd.mode = direction == 1 ? InterpolationMode::CIRCULAR_CCW : InterpolationMode::CIRCULAR_CW;
@@ -612,7 +622,8 @@ bool MotionCore::TryG02G03MoveTransactionalCncTail(
         m_g00ProducerQueueTailEpoch = MOTION_EXECUTION_EPOCH_INVALID;
         m_g00ProducerQueueTailOwnerLease = MotionOwnerLease{};
         m_g00ProducerQueueTailValidMask = 0U;
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch());
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(),
+            code == MotionFeedArcCode::CAPTURE_MISMATCH ? AlarmManager::GROUP_POST_ACCEPT_CAPTURE : AlarmManager::GROUP_POST_ACCEPT_STALE);
         RequestEmergencyStopAllAxes();
         return false;
     };

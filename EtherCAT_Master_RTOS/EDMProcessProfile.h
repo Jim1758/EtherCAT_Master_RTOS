@@ -36,6 +36,8 @@ namespace EDM20
         std::uint32_t shortRetreatBoundaryTimeoutMs = 3000U;
         std::uint32_t maxMissedPdoCycles = DefaultMaxMissedPdoCycles;
         AxisGainProfiles axisGains{};
+        // Distance along the programmed machining axis between P04/P05/P07 layers (mm).
+        double vectorAxialLayerStepMm = 0.05;
     };
 
     inline bool ValidateProcessProfile(const ProcessProfile& profile) noexcept
@@ -48,6 +50,7 @@ namespace EDM20
             ValidateFlushProfile(profile.flush) && EDM386E5::Valid(profile.e5WorkTimer) &&
             profile.shortRetreatBoundaryTimeoutMs <= 600000U &&
             profile.maxMissedPdoCycles <= MaximumMissedPdoCycles &&
+            std::isfinite(profile.vectorAxialLayerStepMm) && profile.vectorAxialLayerStepMm > 0.0 &&
             ValidateAxisGainProfiles(profile.axisGains);
     }
 }

@@ -2,6 +2,7 @@
 #include "SHMManager.h"
 #include "NCHoldTelemetry.h"
 #include "NCMachiningTelemetry.h"
+#include "NCExecutionRecordRuntime.inl"
 #include "PositionAutoTuneJob.h"
 #include "EDMProcessTuningService.h"
 
@@ -1700,6 +1701,8 @@ bool SHMManager::Initialize(
         InitializeEDMDiagnosticSharedMemory();
         (void)NCHoldTelemetry::Initialize();
         (void)NCMachiningTelemetry::Initialize();
+        if (!NCExecutionRecordWire::Initialize())
+            DEBUG_PRINT("[NC-RECORD] Cannot open execution record mapping.\n");
         InitializeEDMProcessTuningService();
         InitializePositionPidService();
         InitializeEDMConditionService((GlobalConfig::GetInstance().BaseDataDir + "Data\\EDM\\").c_str());
@@ -1797,6 +1800,8 @@ bool SHMManager::Initialize(
     InitializeEDMDiagnosticSharedMemory();
     (void)NCHoldTelemetry::Initialize();
         (void)NCMachiningTelemetry::Initialize();
+    if (!NCExecutionRecordWire::Initialize())
+        DEBUG_PRINT("[NC-RECORD] Cannot open execution record mapping.\n");
     InitializeEDMProcessTuningService();
         InitializePositionPidService();
     InitializeEDMConditionService((GlobalConfig::GetInstance().BaseDataDir + "Data\\EDM\\").c_str());
@@ -1812,6 +1817,7 @@ void SHMManager::Shutdown()
     ShutdownEDMProcessTuningService();
     PositionAutoTune::ShutdownJobs(); // TUNE01: join analysis before storage teardown.
     ShutdownEDMConditionService();
+    NCExecutionRecordWire::Shutdown();
     NCMachiningTelemetry::Shutdown();
     NCHoldTelemetry::Shutdown();
     ShutdownEDMDiagnosticSharedMemory();

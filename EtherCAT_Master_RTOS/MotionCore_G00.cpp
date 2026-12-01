@@ -57,6 +57,44 @@ namespace
 } // namespace
 
 
+// Native positioning, including unfrozen G53 and the two private reference
+// legs. A drained frozen selector must match the installed G22/G23 selector.
+bool MotionCore::IsCalibratedPositioningXTravelAllowed(const NCTranslationSnapshot& frame,
+    double startPulse, double endPulse) const noexcept
+{
+    if (!m_CompEngine.IsXStagedProfileAdmitted()) return true;
+    if (!m_pContexts || m_pContexts->empty() || !m_pCoordMgr ||
+        !std::isfinite(startPulse) || !std::isfinite(endPulse)) return false;
+    const auto& x = (*m_pContexts)[0];
+    if (!std::isfinite(x.resolution_PPR) || x.resolution_PPR <= 0.0 ||
+        !std::isfinite(x.finalLead) || x.finalLead <= 0.0) return false;
+    const double ppu = x.resolution_PPR / x.finalLead;
+    if (!std::isfinite(ppu) || ppu <= 0.0) return false;
+    const int stroke = m_pCoordMgr->IsProgrammableTravelLimitEnabled() ? 22 : 23;
+    if (!IsNCTranslationSnapshotEmpty(frame) &&
+        (!IsNCTranslationSnapshotValid(frame) || frame.storedStrokeMode != stroke)) return false;
+    return IsOrdinaryCalibratedXTravelAllowed((std::min)(startPulse,endPulse) / ppu,
+        (std::max)(startPulse,endPulse) / ppu, stroke);
+}
+
+bool MotionCore::IsCalibratedPositioningXCommandAllowed(const MotionCommand& command) const noexcept
+{
+    if (!command.positioningOperation || !m_CompEngine.IsXStagedProfileAdmitted()) return true;
+    if (!m_pContexts || m_pContexts->empty() || command.mode != InterpolationMode::LINEAR ||
+        command.axisCount <= 0 || command.axisCount > MAX_AXES || command.mem_enableTransform ||
+        m_Group.enableTransform || m_Group.enableHistory || m_Group.jumpManager.state != JumpState::IDLE)
+        return false;
+    const auto& x = (*m_pContexts)[0];
+    if (!m_CompEngine.HasGroupAxisReference(x) || !IsPbcControlScope(x)) return false;
+    const double start = x.logicalCmdPos.Load();
+    double target = start;
+    for (int slot = 0; slot < command.axisCount; ++slot)
+        if (command.axisIndices[slot] == 0) target = command.targetPos[slot];
+    if (!std::isfinite(start) || !std::isfinite(target) || !std::isfinite(x.currentCmdPos)) return false;
+    return IsCalibratedPositioningXTravelAllowed(command.sourceTranslation,
+        (std::min)({start, x.currentCmdPos, target}), (std::max)({start, x.currentCmdPos, target}));
+}
+
 void MotionCore::G00_Move(
     const std::vector<int>& axes,
     const std::vector<double>& targetPos_mm,
@@ -283,7 +321,9 @@ bool MotionCore::TryG00MoveInternal(
                     commandSource,
                     GetMotionOwnerLease(),
                     &receipt.identity,
-                    &receipt.ownerLease);
+                    &receipt.ownerLease,
+                    !useG53Profile && positioningProfile == 0 ? static_cast<int>(AlarmManager::GROUP_RAPID_COMMIT) :
+                        static_cast<int>(AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY));
             }
             else
             {
@@ -626,6 +666,7 @@ bool MotionCore::TryG00MoveInternal(
             axis.axisType == (slot < 3U ? AxisType::LINEAR : AxisType::ROTARY);
     }
 
+    const double rapidStartXPulse = stagedQueueTailPulse[0];
     std::vector<double> targetPosPulse(axes.size(), 0.0);
     std::uint32_t stagedAxisMask = 0U;
 
@@ -892,6 +933,13 @@ bool MotionCore::TryG00MoveInternal(
             true, true, MotionRejectReason::INVALID_GEOMETRY);
     }
 
+    // Both bounds come from this transaction's native queue-tail snapshot.
+    if (m_CompEngine.IsXStagedProfileAdmitted() && ((stagedValidMask & 1U) == 0U ||
+        !IsCalibratedPositioningXTravelAllowed(m_pendingTranslation, rapidStartXPulse, stagedQueueTailPulse[0])))
+    {
+        AlarmManager::GetInstance().Trigger(AlarmManager::PROGRAMMED_OVER_TRAVEL, m_pendingSourcePC, 0);
+        return rejectWithoutTailMutation(true, true, MotionRejectReason::INVALID_GEOMETRY);
+    }
     const std::uint64_t stagedCommittedFingerprint =
         transactionalTail
         ? BuildQueueTailFingerprint(
@@ -970,7 +1018,7 @@ bool MotionCore::TryG00MoveInternal(
     };
 
     const auto failAcceptedCommit =
-        [&](bool assignmentCommitted) -> bool
+        [&](bool assignmentCommitted, int alarmCode) -> bool
     {
         // BQ: post-enqueue tuple failures keep the data export unpublished.
         if (commandedEndpointReceipt != nullptr)
@@ -994,8 +1042,7 @@ bool MotionCore::TryG00MoveInternal(
             PublishQueueTailTransactionReceipt(receipt, false);
         }
 
-        (void)TryPublishGroupMappingIntegrityAlarmRequest(
-            GetCurrentExecutionEpoch());
+        (void)TryPublishGroupMappingIntegrityAlarmRequest(GetCurrentExecutionEpoch(), alarmCode);
         RequestEmergencyStopAllAxes();
         return false;
     };
@@ -1004,7 +1051,7 @@ bool MotionCore::TryG00MoveInternal(
         producedIdentity,
         producedOwnerLease))
     {
-        return failAcceptedCommit(false);
+        return failAcceptedCommit(false, AlarmManager::GROUP_POST_ACCEPT_STALE);
     }
 
     if (positionBoundary && commandSource == MotionCommandSource::NC_MEMORY)
@@ -1031,7 +1078,7 @@ bool MotionCore::TryG00MoveInternal(
             m_g00ProducerQueueTailEpoch = MOTION_EXECUTION_EPOCH_INVALID;
             m_g00ProducerQueueTailOwnerLease = MotionOwnerLease{};
             m_g00ProducerQueueTailValidMask = 0U;
-            return failAcceptedCommit(false);
+            return failAcceptedCommit(false, AlarmManager::GROUP_POST_ACCEPT_CAPTURE);
         }
     }
 
@@ -1081,7 +1128,7 @@ bool MotionCore::TryG00MoveInternal(
         producedIdentity,
         producedOwnerLease))
     {
-        return failAcceptedCommit(true);
+        return failAcceptedCommit(true, AlarmManager::GROUP_POST_COMMIT_STALE);
     }
 
     // Publish the tuple last. No fallible endpoint readback follows this seal.
@@ -1098,7 +1145,7 @@ bool MotionCore::TryG00MoveInternal(
         m_g00ProducerQueueTailEpoch = MOTION_EXECUTION_EPOCH_INVALID;
         m_g00ProducerQueueTailOwnerLease = MotionOwnerLease{};
         m_g00ProducerQueueTailValidMask = 0U;
-        return failAcceptedCommit(true);
+        return failAcceptedCommit(true, AlarmManager::GROUP_POST_COMMIT_STALE);
     }
 
     if (!transactionalTail)

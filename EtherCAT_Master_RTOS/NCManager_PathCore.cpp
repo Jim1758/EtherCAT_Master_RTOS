@@ -7,6 +7,7 @@
 // Compile this file exactly once together with the matching NCManager.cpp.
 #include "NCManager.h"
 #include "GMCodeHandlers.h"
+#include "NCProgramControlAlarm.h"
 #include "NCXYZFeedScope.h"
 #include "NCRotaryFeedScope.h"
 #include "NCZCFeedScope.h"
@@ -3218,7 +3219,7 @@ bool NCManager::PreparePositioningHandoffSameThread(int profileCode)
     }
     RtPrintf("[G%d][REJECT] alarm=%d reason=HANDOFF beforeCommit=1\n", profileCode, alarm);
     AlarmManager::GetInstance().Trigger(alarm);
-    ChangeState(alarm == AlarmManager::G_Code_Invalid_parameter ? NCState::HOLD : NCState::ALARM);
+    ChangeState(AlarmManager::ParentCode(alarm) == AlarmManager::G_Code_Invalid_parameter ? NCState::HOLD : NCState::ALARM);
     return false;
 }
 
@@ -3603,34 +3604,72 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         RejectG76SphereSameThread("NEXT_BLOCK_BEFORE_P50_COMPLETION",AlarmManager::PATH_EXECUTION_NOT_READY);
         return false;
     }
-    // EDM307: a completed analytic EDM path can end in the exact frozen
-    // WORK/compensated frame. The terminal proves its original parent and
-    // full drain; it does not inherit generic neutral-frame permission.
-    if(block.mCount==1&&block.mCode[0]==30&&m_g76Sphere->completed&&
-       ((m_g76Sphere->sourceG>=1&&m_g76Sphere->sourceG<=3)||
-        (m_g76Sphere->sourceG==76&&(m_g76Sphere->sourceP==11U||m_g76Sphere->sourceP==12U||m_g76Sphere->sourceP==13U||m_g76Sphere->sourceP==14U||m_g76Sphere->sourceP==15U||m_g76Sphere->sourceP==16U||m_g76Sphere->sourceP==17U||m_g76Sphere->sourceP==21U||m_g76Sphere->sourceP==22U||m_g76Sphere->sourceP==23U||m_g76Sphere->sourceP==24U||m_g76Sphere->sourceP==25U||m_g76Sphere->sourceP==26U||m_g76Sphere->sourceP==27U||
-            (m_g76Sphere->sourceP==50U&&m_g76Sphere->request.orbitInspectionRounds!=0U))))&&
-       m_g76Sphere->run==m_pathCoreLiveBookkeeping.currentRunToken&&
-       m_g76Sphere->cache==GetBaseProgramCache().GetGeneration()){
-        if(IsCompletedEDMProcessPathTerminalAllowedSameThread(block))return true;
-        RejectG76SphereSameThread("PROCESS_PATH_M30_COMPLETION_SCOPE",AlarmManager::PATH_EXECUTION_NOT_READY);
-        return false;
-    }
-    // EDM340 FIX3: the completed compensated six-axis parent may reach a
-    // pure authored M00. Reuse its exact endpoint/ledger/frame/drain proof;
-    // no generic neutral-frame exception or new motion grant is introduced.
-    if(block.mCount==1&&block.mCode[0]==0&&m_g76Sphere->completed&&
-       ((m_g76Sphere->sourceG>=1&&m_g76Sphere->sourceG<=3)||m_g76Sphere->sourceG==76)&&
-       m_g76Sphere->run==m_pathCoreLiveBookkeeping.currentRunToken&&
-       m_g76Sphere->cache==GetBaseProgramCache().GetGeneration()){
-        if(IsCompletedEDMProcessPathTerminalAllowedSameThread(block,0)){
-            RtPrintf("[EDM340_FIX3] event=COMPLETED_PARENT_M00_ACCEPTED session=%llu parentPC=%d pc=%d sourceG=%d evidence=EXACT_COMPLETED_PARENT_FRAME_LEDGER_DRAIN motionSubmitted=0 discharge=0\n",
-                static_cast<unsigned long long>(m_g76Sphere->session),m_g76Sphere->pc,
-                GetActiveDispatchPC(),m_g76Sphere->sourceG);
+    // EDM307: a completed EDM path can reach a literal M00 or M30 in
+    // its exact frozen frame. A newer proven motion owns subsequent stops.
+    const auto& parent = *m_g76Sphere;
+    const int checkpointM = block.mCount == 1 ? block.mCode[0] : -1;
+    const bool analytic = parent.sourceG >= 1 && parent.sourceG <= 3;
+    const bool g76Checkpoint = parent.sourceG == 76 &&
+        (checkpointM == 0 || NCG76Mode::IsImplemented(parent.sourceP) ||
+         (parent.sourceP == 50U && parent.request.orbitInspectionRounds != 0U));
+    if ((checkpointM == 0 || checkpointM == 30) && parent.completed &&
+        (analytic || g76Checkpoint) &&
+        parent.run == m_pathCoreLiveBookkeeping.currentRunToken &&
+        parent.cache == GetBaseProgramCache().GetGeneration())
+    {
+        const auto completedLaterMotion = [&]() noexcept
+        {
+            // Keep the original EDM check when the epoch changed without an
+            // intervening successful, program-committed motion (e.g. a stop).
+            auto& last = m_edm171Air->ledger;
+            if (!m_blockLifecycleLedger.GetLastMotionCompletedSnapshot(last) ||
+                last.dispatchId <= parent.dispatch ||
+                last.dispatchId >= m_currentExecutingBlockDispatchId ||
+                !last.programCommitted || !last.programCommit.IsValid() ||
+                last.programCommit.scope != NCProgramScope::MEMORY ||
+                last.programCommit.cacheGeneration != parent.cache ||
+                last.programCommit.sequence <= parent.commit ||
+                !last.terminalSuccess || last.terminalFailure || last.motionCaptureOverflow ||
+                !last.motionSegmentCount || last.motionSegmentCount > last.motionSegments.size() ||
+                last.motionFailedCount ||
+                last.motionCompletedCount != last.motionSegmentCount ||
+                last.motionTerminalCount != last.motionSegmentCount ||
+                parent.owner.owner != MotionOwner::AUTO ||
+                !parent.owner.Matches(m_programMotionLease) ||
+                !m_motion.IsMotionOwnerLeaseCurrent(parent.owner) ||
+                m_motion.HasPendingSafetyOrRecoveryRequests() ||
+                !m_motion.IsGroupNCDrained() || !m_motion.IsGroupDone())
+                return false;
+
+            const auto epoch = m_motion.GetCurrentExecutionEpoch();
+            for (unsigned i = 0U; i < last.motionSegmentCount; ++i)
+            {
+                const auto& segment = last.motionSegments[i];
+                if (!segment.completed || !segment.terminal || !segment.identity.IsAssigned() ||
+                    segment.identity.source != MotionCommandSource::NC_MEMORY ||
+                    segment.identity.sourceBlockId != static_cast<MotionSourceBlockId>(last.programCommit.sourcePC) ||
+                    segment.identity.epoch != epoch || segment.owner != parent.owner.owner ||
+                    segment.ownerGeneration != parent.owner.generation)
+                    return false;
+            }
+            return true;
+        };
+        if (!completedLaterMotion())
+        {
+            if (!IsCompletedEDMProcessPathTerminalAllowedSameThread(block, checkpointM))
+            {
+                RejectG76SphereSameThread(checkpointM == 0 ? "COMPLETED_PARENT_M00_SCOPE" :
+                    "PROCESS_PATH_M30_COMPLETION_SCOPE", AlarmManager::PATH_EXECUTION_NOT_READY);
+                return false;
+            }
+            if (checkpointM == 0)
+                RtPrintf("[EDM340_FIX3] event=COMPLETED_PARENT_M00_ACCEPTED session=%llu parentPC=%d pc=%d sourceG=%d evidence=EXACT_COMPLETED_PARENT_FRAME_LEDGER_DRAIN motionSubmitted=0 discharge=0\n",
+                    static_cast<unsigned long long>(parent.session), parent.pc, GetActiveDispatchPC(), parent.sourceG);
             return true;
         }
-        RejectG76SphereSameThread("COMPLETED_PARENT_M00_SCOPE",AlarmManager::PATH_EXECUTION_NOT_READY);
-        return false;
+        RtPrintf("[EDM340] event=CHECKPOINT_AFTER_LATER_MOTION M=%d parentPC=%d motionPC=%d pc=%d epoch=%llu\n",
+            checkpointM, parent.pc, m_edm171Air->ledger.programCommit.sourcePC, GetActiveDispatchPC(),
+            static_cast<unsigned long long>(m_motion.GetCurrentExecutionEpoch()));
     }
     if(IsG76SphereBlock(block))return ValidateG76SphereBlockSameThread(block,GetActiveDispatchPC(),0);
     if(IsEDMProcessPathCandidateSameThread(block))
@@ -4285,10 +4324,11 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
     {
         bool fields[8] = {};
         double targets[8] = {};
-        if (!CoordSys.TryDecodeG92Origin(block, this, fields, targets))
+        int alarm=AlarmManager::NONE;
+        if (!CoordSys.TryDecodeG92Origin(block, this, fields, targets,&alarm))
         {
             RtPrintf("[ORIGIN][REJECT] g=92 reason=INPUT_OR_FRAME beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(alarm);
             ChangeState(NCState::HOLD);
             return false;
         }
@@ -4304,7 +4344,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         if (!CoordSys.TryDecodeToolTableWrite(block, this, row, fields, values))
         {
             RtPrintf("[TOOL][REJECT] g=10 reason=TABLE_INPUT beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::ToolTable(block,CoordSys));
             ChangeState(NCState::HOLD);
             return false;
         }
@@ -4396,7 +4436,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         if (!PathCoreDecodeCutterTableWrite(block, CoordSys, dCode, radiusMM))
         {
             RtPrintf("[CUTTER][REJECT] reason=TABLE_SYNTAX beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::RadiusTable(block,CoordSys));
             ChangeState(NCState::HOLD);
             return false;
         }
@@ -4417,7 +4457,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         if (!valid)
         {
             RtPrintf("[CUTTER][REJECT] reason=SELECTION_SHAPE beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::Cutter(NCGCodeSemantics::Contains(block,40)?40:NCGCodeSemantics::Contains(block,41)?41:42,block));
             ChangeState(NCState::HOLD);
             return false;
         }
@@ -4456,7 +4496,8 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
     if (polarSelection)
     {
         int mode = 15;
-        bool valid = PathCoreDecodePolarSelection(block, CoordSys, mode);
+        const bool selectionValid=PathCoreDecodePolarSelection(block,CoordSys,mode);
+        bool valid=selectionValid;
         if (mode == 16)
             valid = valid && m_mode == NCOperationMode::MEMORY && CoordSys.IsTranslationRunBound() &&
                 !m_pathHold.armed && !m_pathHold.bound && !m_pathReplay.pending && !m_gapDryRun.active &&
@@ -4464,7 +4505,8 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         if (!valid)
         {
             RtPrintf("[POLAR][REJECT] reason=BLOCK_SHAPE beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(selectionValid?AlarmManager::NCP_POLAR_BUSY:
+                NCGCodeSemantics::Contains(block,16)?AlarmManager::NCP_POLAR_ENABLE:AlarmManager::NCP_POLAR_CANCEL);
             ChangeState(NCState::HOLD);
             return false;
         }
@@ -4533,12 +4575,15 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
     if (CoordSys.IsTranslationRunBound() && affineSelection)
     {
         int code = 0; double values[8] = {}; bool axes[8] = {}; double factor = 1.0;
-        if (!PathCoreDecodeScaleMirrorSelection(block, CoordSys, code, values, axes, factor) ||
+        const bool selectionValid=PathCoreDecodeScaleMirrorSelection(block,CoordSys,code,values,axes,factor);
+        if (!selectionValid ||
             ((code == 51 || code == 151) && (m_pathHold.armed || m_pathHold.bound ||
                 m_pathReplay.pending || m_gapDryRun.active || m_gapPath.active || m_gapWindow.active)))
         {
             RtPrintf("[SCALE-MIRROR][REJECT] reason=BLOCK_SHAPE beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(selectionValid?AlarmManager::NCP_AFFINE_SCOPE:
+                NCProgramControlAlarm::Affine(NCGCodeSemantics::Contains(block,51)?51:NCGCodeSemantics::Contains(block,151)?151:
+                    NCGCodeSemantics::Contains(block,50)?50:150,block,true));
             ChangeState(NCState::HOLD);
             return false;
         }
@@ -4798,7 +4843,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         if (!rotationShapeValid)
         {
             RtPrintf("[ROTATION][REJECT] reason=BLOCK_SHAPE beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::Rotation(block,NCGCodeSemantics::Contains(block,68)));
             ChangeState(NCState::HOLD);
             return false;
         }
@@ -4820,7 +4865,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
             if (!CoordSys.TryDecodeWorkTableWrite(block, row, fields, values))
             {
                 RtPrintf("[WORK][REJECT] g=160 reason=TABLE_SYNTAX beforeCommit=1\n");
-                AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+                AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::WorkTable(block,CoordSys));
                 ChangeState(NCState::HOLD);
                 return false;
             }
@@ -4873,7 +4918,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
             (hasWorkSelection && (selectedWorkMode != mode || selectedW != wCode)))
         {
             RtPrintf("[WORK][REJECT] g=%d reason=W_SELECTION beforeCommit=1\n", code);
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::Work(code,block,!selectionValid?AlarmManager::NCP_W_TABLE:!shapeValid?AlarmManager::NCP_W_SHAPE:AlarmManager::NCP_W_CONFLICT));
             ChangeState(NCState::HOLD);
             return false;
         }
@@ -4890,7 +4935,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         !hasWorkSelection && !wHasAxisOwner && !wHasMacroOwner)
     {
         RtPrintf("[WORK][REJECT] reason=W_REQUIRES_OWNER beforeCommit=1\n");
-        AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+        AlarmManager::GetInstance().Trigger(AlarmManager::NCP_W_OWNER);
         ChangeState(NCState::HOLD);
         return false;
     }
@@ -4903,12 +4948,13 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         if (code != 43 && code != 44 && code != 49) continue;
         int mode = 49;
         int hCode = 0;
-        if (!TryDecodeNCToolLengthSelection(code, block.has('H'), block.val('H'), mode, hCode) ||
-            !CoordSys.IsToolLengthSelectionSupported(mode, hCode) ||
+        const bool selectionValid=TryDecodeNCToolLengthSelection(code,block.has('H'),block.val('H'),mode,hCode)&&
+            CoordSys.IsToolLengthSelectionSupported(mode,hCode);
+        if (!selectionValid ||
             (hasToolSelection && (selectedToolMode != mode || selectedH != hCode)))
         {
             RtPrintf("[TOOL][REJECT] g=%d reason=H_SELECTION beforeCommit=1\n", code);
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(NCProgramControlAlarm::ToolLength(code,block,selectionValid?AlarmManager::NCP_H_CONFLICT:AlarmManager::NCP_H_TABLE));
             ChangeState(NCState::HOLD);
             return false;
         }
@@ -4921,7 +4967,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
     if (block.has('H') && !hasToolSelection && !hHasOtherOwner)
     {
         RtPrintf("[TOOL][REJECT] reason=H_REQUIRES_TOOL_SELECTION beforeCommit=1\n");
-        AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+        AlarmManager::GetInstance().Trigger(AlarmManager::NCP_H_OWNER);
         ChangeState(NCState::HOLD);
         return false;
     }
@@ -4935,7 +4981,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         if (!shapeValid)
         {
             RtPrintf("[COORD][TOOL-REJECT] reason=BLOCK_SHAPE beforeCommit=1\n");
-            AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter);
+            AlarmManager::GetInstance().Trigger(AlarmManager::NCP_H_SHAPE);
             ChangeState(NCState::HOLD);
             return false;
         }

@@ -1,4 +1,5 @@
 // EDM267 FIX1: independent NC compilation unit; original function bodies preserved.
+#include "G76BatchReceiptAlarm.h"
 #include "NCManager_GapInternal.h"
 #include "EDM275G76Diagnostic.h"
 #include "NCG76SphereArchitecture.h" // EDM285: compile-only P50 architecture.
@@ -2546,7 +2547,7 @@ WaitConditionFunc NCManager::StartEDM173OrbitSameThread(const NCBlock& b)
         RtPrintf("[EDM173_FIX1] event=PARENT_REJECT session=%llu parentPC=%d accepted=%u gate=%s reason=%u axis=%d segment=%d discharge=0\n",
             static_cast<unsigned long long>(s.session),g.pc,accepted?1U:0U,MotionG76AdmissionGateName(r.rejectionGate),
             static_cast<unsigned>(r.rejectionReason),r.rejectionAxis,r.rejectionSegment);
-        RejectG76OrbitSameThread("EDM173_NATIVE_RECEIPT",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY);return nullptr;
+        RejectG76OrbitSameThread("EDM173_NATIVE_RECEIPT",G76ReceiptIntegrityAlarm(accepted, r.commandAccepted, r.rejectionGate, AlarmManager::GROUP_ORBIT_EDM173_NATIVE_RECEIPT), !accepted ? r.rejectionAxis : -1);return nullptr;
     }
     // EDM233_PARENT_EPOCH_BIND_BEGIN
     // The native transaction above owns the one authorized epoch advance.
@@ -2567,22 +2568,22 @@ WaitConditionFunc NCManager::StartEDM173OrbitSameThread(const NCBlock& b)
             w.plan.scope.armEpoch==s.armEpoch&&w.plan.scope.owner.Matches(q.lease)&&
             w.plan.scope.dispatch==g.dispatch&&w.plan.scope.sourcePC==g.pc&&w.plan.scope.line==g.line;
         if(!parentBound)
-        {RejectG76OrbitSameThread("EDM233_PARENT_EPOCH_RECEIPT",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY);return nullptr;}
+        {RejectG76OrbitSameThread("EDM233_PARENT_EPOCH_RECEIPT",AlarmManager::GROUP_ORBIT_EDM233_PARENT_EPOCH_RECEIPT);return nullptr;}
         // This NC-owner mutation is provisional until all non-epoch sequence
         // fences are rechecked. A rejection clears the entire grant and stops
         // the already accepted parent through the existing rejection path.
         q.epoch=nativeEpoch;
         if(!IsEDM233SequenceScopeCurrentSameThread())
-        {RejectG76OrbitSameThread("EDM233_PARENT_EPOCH_SCOPE",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY);return nullptr;}
+        {RejectG76OrbitSameThread("EDM233_PARENT_EPOCH_SCOPE",AlarmManager::GROUP_ORBIT_EDM233_PARENT_EPOCH_SCOPE);return nullptr;}
         PrintNCG76DiagnosticLine("[EDM233] event=PARENT_EPOCH_BOUND parent=%u session=%llu armEpoch=%llu liveEpoch=%llu dispatch=%llu children=25 proof=COMMITTED_NATIVE_RECEIPT aggregateCommit=STILL_REQUIRED discharge=0\n",
             q.secondStarted?2U:1U,static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(s.armEpoch),
             static_cast<unsigned long long>(nativeEpoch),static_cast<unsigned long long>(g.dispatch));
     }
     // EDM233_PARENT_EPOCH_BIND_END
     if(m_edm237.authorized&&!BindEDM237ParentEpochSameThread(r.identities[0U].epoch,g.dispatch,g.pc))
-    {RejectG76OrbitSameThread("EDM237_PARENT_EPOCH_RECEIPT",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY);return nullptr;}
+    {RejectG76OrbitSameThread("EDM237_PARENT_EPOCH_RECEIPT",AlarmManager::GROUP_ORBIT_EDM237_PARENT_EPOCH_RECEIPT);return nullptr;}
     if(m_edm234.authorized&&!BindEDM234ParentEpochSameThread(r.identities[0U].epoch,g.dispatch,g.pc))
-    {RejectG76OrbitSameThread("EDM234_PARENT_EPOCH_RECEIPT",AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY);return nullptr;}
+    {RejectG76OrbitSameThread("EDM234_PARENT_EPOCH_RECEIPT",AlarmManager::GROUP_ORBIT_EDM234_PARENT_EPOCH_RECEIPT);return nullptr;}
     g.active=true;w.published=true;
     RtPrintf("[EDM173] event=PARENT_PUBLISHED session=%llu parentPC=%d dispatch=%llu children=%u fingerprint=%llu trigger=E5_COMMITTED_MACHINING_TIME discharge=0\n",
         static_cast<unsigned long long>(s.session),g.pc,static_cast<unsigned long long>(g.dispatch),count,static_cast<unsigned long long>(w.plan.fingerprint));

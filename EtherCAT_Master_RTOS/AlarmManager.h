@@ -152,6 +152,22 @@ public:
         EDM_TAPER_DEPTH_INSUFFICIENT = EDM_BASE + 42 // 4042: insufficient axial depth for the specified G76 taper
     };
 
+    // Stable operator codes. ParentCode retains the original alarm family for recovery logic.
+    enum DetailedAlarm : int {
+#define EDM_ALARM(symbol, code, parent, zh, en) symbol = code,
+#include "EDMAdmissionAlarm.def"
+#include "EDMRuntimeAlarm.def"
+#include "MotionIntegrityAlarm.def"
+#include "OrdinaryNCAlarm.def"
+#include "EDMConfigAlarm.def"
+#include "CollisionInputAlarm.def"
+#include "G80Alarm.def"
+#include "AuxiliaryNCAlarm.def"
+#include "ProgramControlAlarm.def"
+#undef EDM_ALARM
+    };
+    static int ParentCode(int code) noexcept;
+
     // 取得單例
     static AlarmManager& GetInstance();
 

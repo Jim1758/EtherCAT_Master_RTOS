@@ -1,10 +1,13 @@
 #include "NCAlarmEmergencyStopBoundary.h"
+#include "AlarmManager.h"
 
 
 NCAlarmEmergencyStopTrigger
 NCAlarmEmergencyStopBoundaryShadow::ClassifyAlarmCode(
     std::int32_t alarmCode) noexcept
 {
+    // Detail codes retain the stop classification of the original alarm.
+    alarmCode = AlarmManager::ParentCode(alarmCode);
     switch (alarmCode)
     {
     case 1001:

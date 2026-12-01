@@ -122,8 +122,20 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
             if(!feedback.flushActive||feedback.holdActive||feedback.held)return false;
             e.role=Role::FlushBrake;e.atNominalPath=true;break;
         case P::FlushSettle:
-            if((!feedback.flushActive&&(!historicalReturn||feedback.speedMmS!=0.0||feedback.signedSpeedMmS!=0.0))||
-               feedback.holdActive||feedback.held)return false;
+            if(feedback.holdActive||feedback.held)return false;
+            if(!feedback.flushActive){
+                // After the actual send receipt the B2 return walker can
+                // stop at a retained segment boundary before rejoining work.
+                const bool contourReturn=auxiliaryWork&&path.geometry.frame.physicalZManual&&
+                    path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+                    feedback.retreatMode==2U&&!feedback.gapHistoryActive&&feedback.gapMotionEnabled&&
+                    !feedback.flushCheckpointSaved&&!feedback.gapApplied&&feedback.flushCount!=0U&&
+                    feedback.flushRequestSequence!=0ULL&&feedback.flushRequestSequence==feedback.flushCompletedSequence&&
+                    feedback.flushOrigin==static_cast<std::uint8_t>(NCG76SphereCycle::FlushOrigin::None)&&
+                    std::isfinite(feedback.phaseLengthMm)&&feedback.phaseLengthMm>0.0&&
+                    (feedback.phaseProgressMm==0.0||feedback.phaseProgressMm==feedback.phaseLengthMm);
+                if((!historicalReturn&&!contourReturn)||feedback.speedMmS!=0.0||feedback.signedSpeedMmS!=0.0)return false;
+            }
             e.role=Role::FlushSettle;e.checkpointSaved=feedback.flushCheckpointSaved;
             e.atNominalPath=!feedback.flushCheckpointSaved;break;
         case P::FlushLift:case P::FlushReturn:case P::FlushToCenter:case P::FlushFromCenter:

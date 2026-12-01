@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "NC_Types.h"
+#include "NCExecutionRecordBook.h"
 #include "NCHoldPolicy.h"
 #include "NCOrbitCompletionBinding.h"
 #include "NCG76DHBatchDiagnostic.h" // NC-only retained D/H terminal observations.
@@ -332,6 +333,7 @@ static_assert(
 class NCManager {
 public:
     NCManager(MotionCore& motion);
+    void CloseExecutionRecordAfterCallbacksStopped() noexcept;
     // Parameters load once before cyclic workers; execution uses committed MEMORY sessions.
     void LoadRotarySpindleParametersBeforeStart(const std::string& path) noexcept;
     // NC-owner display only. axes is the just-exported native-degree debug image.
@@ -418,8 +420,9 @@ public:
         constexpr bool PhysicalMotionEnabled() const noexcept { return false; }
         constexpr bool PhysicalDischargeEnabled() const noexcept { return false; }
     };
+    struct ProcessInstallFailure { int code = 0; int axis = -1; };
     bool InstallEDMProcessProfileBeforeStart(const EDM20::ProcessProfile& profile,
-        const AxisContext* axes, std::size_t axisCount) noexcept;
+        const AxisContext* axes, std::size_t axisCount, ProcessInstallFailure* failure = nullptr) noexcept;
     // Copy of the last owner-thread observation, not a cross-thread SDK or
     // current motion authorization. Caller owns output; no mutable reference.
     void ReadEDMProcessShadowSnapshotSameThread(EDMProcessShadowSnapshot& output) const noexcept;
@@ -1413,6 +1416,35 @@ private:
 
     // Stage NC-0.2D：Program Commit 與 Motion Segment Feedback 的對照表。
     NCBlockLifecycleLedger m_blockLifecycleLedger{};
+    NCExecutionRecordBook m_executionRecords{};
+    struct ExecutionRecordBlock {
+        NCBlockDispatchId dispatch = 0;
+        std::uint64_t occurrence = 0;
+        bool waiting = false;
+    };
+    std::array<ExecutionRecordBlock, NC_BLOCK_LIFECYCLE_CAPACITY> m_executionRecordBlocks{};
+    std::size_t m_executionRecordCount = 0;
+    bool m_executionRecordRun = false;
+    bool m_executionRecordHold = false;
+    std::size_t FindExecutionRecordIndex(NCBlockDispatchId dispatch) const noexcept;
+    std::uint64_t FindExecutionRecordBlock(NCBlockDispatchId dispatch) const noexcept;
+    void BeginExecutionRecordBlockSameThread(int g);
+    void CaptureRangeMotionRecordSameThread(NCBlockDispatchId dispatch, int line,
+        const MotionProgramBlockCapture& capture);
+    void TrackExecutionRecordBlock(NCBlockDispatchId dispatch, std::uint64_t occurrence);
+    void CompleteExecutionRecordParentSameThread(NCBlockDispatchId dispatch, std::uint64_t periodic,
+        std::uint64_t forced, bool unqualified);
+    void SyncExecutionRecordHoldSameThread();
+    struct ExecutionRecordHoldExit {
+        NCManager& nc;
+        ~ExecutionRecordHoldExit() { nc.SyncExecutionRecordHoldSameThread(); }
+    };
+    void ServiceExecutionRecordsSameThread();
+    void EndExecutionRecordRunSameThread(NCExecutionRecordWire::Status result, int alarm = 0);
+    void MarkExecutionRecordWait(NCBlockDispatchId dispatch, bool waiting) noexcept;
+    void CloseExecutionRecordBlock(std::size_t index, NCExecutionRecordWire::Status result,
+        int alarm = 0, bool unqualified = false);
+
 
     // Stage NC-0.2J.1：Reset / Alarm / Epoch replacement and failed
     // terminal feedback share one fixed-size diagnostic interruption chain.
@@ -2700,8 +2732,8 @@ private:
     } m_cncModalFeed{};
     void ClearCncModalFeedSameThread() noexcept;
     bool CaptureCncFeedValueSameThread(const NCBlock& block,
-        CncFeedValueSnapshot& snapshot, bool physicalG76=false) const noexcept;
-    bool IsCncFeedValueCurrentSameThread(const CncFeedValueSnapshot& snapshot, bool physicalG76=false) const noexcept;
+        CncFeedValueSnapshot& snapshot, bool physicalEdm=false) const noexcept;
+    bool IsCncFeedValueCurrentSameThread(const CncFeedValueSnapshot& snapshot, bool physicalEdm=false) const noexcept;
     void CommitCncModalFeedSameThread(const CncFeedValueSnapshot& snapshot,
         NCBlockDispatchId dispatch, std::uint64_t commit, int pc, int line) noexcept;
 
@@ -2808,6 +2840,24 @@ private:
     };
     std::unique_ptr<G76SphereNCState> m_g76Sphere{new G76SphereNCState{}};
     std::uint64_t m_g76SphereNextSession=1ULL;
+    // NC-only journal for an unpublished, literal physical machining block.
+    struct EDMDispatchRetry {
+        NCBlockDispatchId dispatch=0ULL;
+        std::uint64_t startTick=0ULL,run=0ULL,cache=0ULL,recipe=0ULL,tuning=0ULL;
+        std::int64_t clockStart=0,clockLast=0,clockFrequency=0;
+        MotionExecutionEpoch epoch=MOTION_EXECUTION_EPOCH_INVALID;
+        MotionOwnerLease owner{};
+        int pc=-1,line=0,alarm=0;
+        std::uint32_t maxMisses=0U;
+        bool deferred=false,readyForDispatch=false;
+        NCTranslationSnapshot frame{};
+    } m_edmDispatchRetry{};
+    std::uint64_t m_edmDispatchStartTick=0ULL;
+    bool IsPhysicalEDMDispatchSameThread(const NCBlock& block) const noexcept;
+    bool DeferUnpublishedEDMDispatchSameThread(int alarm) noexcept;
+    void CheckUnpublishedEDMDispatchSameThread() noexcept;
+    void RetireUnpublishedEDMDispatchSameThread() noexcept;
+    void ResumeUnpublishedEDMDispatchSameThread(const NCBlock& block,int pc);
     NCHoldPolicy::State m_holdPolicy{};
     std::uint64_t m_g76InspectionJogSequence=0ULL;
     bool IsEDMProcessPathCandidateSameThread(const NCBlock&) const noexcept;
@@ -2819,7 +2869,7 @@ private:
     bool ValidateG76SphereBlockSameThread(const NCBlock&,int pc,int line=0);
     bool PrepareG76SphereTranslationSameThread(const NCBlock&);
     bool IsG76OrbitFeedCurrentSameThread() const noexcept;
-    bool IsG76SphereScopeCurrentSameThread();
+    bool IsG76SphereScopeCurrentSameThread(int* alarm=nullptr,int* failedAxis=nullptr);
     bool IsG76SphereLiveProcessCurrentSameThread(std::uint64_t e5Generation,std::uint64_t e5WorkTimeUs) const noexcept;
     bool IsG76SphereLiveRecipeCurrentSameThread() const noexcept;
     bool PrepareG76SphereLiveRecipeSameThread(const EDMRecipe::Controller& recipe,
@@ -2881,11 +2931,17 @@ private:
         const NCProgramCommitSnapshot&,bool,bool,const NCBlockLifecycleSnapshot&,int,int);
     void PrintG76OrbitSweepsSameThread();
     void ServiceG76SphereSameThread();
+    void DrainMachiningExecutionFacts() noexcept;
+    bool HasTerminalMachiningExecutionFact(NCBlockDispatchId dispatch) const noexcept
+    { return dispatch && m_recordFactsTerminalDispatch==dispatch; }
+    std::uint64_t m_recordFactsLastSession=0,m_recordFactsLastDispatch=0,m_recordFactsTerminalDispatch=0;
+    int m_recordFactsE=-1;
     bool PollG76SphereSameThread();
     bool TryHoldG76SphereSameThread();
     bool TryResumeG76SphereSameThread();
     void CancelG76SphereSameThread(const char*);
-    void RejectG76SphereSameThread(const char*,int,int sourceLine=0);
+    void RejectG76SphereSameThread(const char*,int,int sourceLine=0,int axisIndex=-1,
+        const MotionG76SphereFeedback* runtimeReceipt=nullptr);
     NCG76SphereSource::ModalB CaptureG76SphereModalBSameThread() const noexcept;
     struct G76ModalState
     {
@@ -2897,7 +2953,9 @@ private:
     struct G76Confirmation
     {
         std::uint64_t run=0ULL,cache=0ULL,dispatch=0ULL,startRequests=0ULL;
-        int firstPC=-1;
+        int firstPC=-1,physicalG76PC=-1;
+        NCBlockDispatchId physicalG76Dispatch=0ULL;
+        MotionOwnerLease physicalG76Lease{};
         bool waiting=false,confirmed=false;
     } m_g76Confirmation{};
     bool m_g76PowerInhibited=false;
@@ -2938,7 +2996,9 @@ private:
     };
     std::unique_ptr<NCDispatchScratch> m_ncDispatchScratch{new NCDispatchScratch{}};
     bool IsEDM171AirProgramSameThread(int firstPC) const noexcept;
-    bool IsEDM171AirGrantCurrentSameThread(bool processPathSingleBlock = false) const noexcept;
+    bool IsSinglePhysicalG76GrantSourceSameThread(int pc) const noexcept;
+    bool IsEDM171AirGrantCurrentSameThread(bool processPathSingleBlock = false,
+        int physicalG76PC = -1, NCBlockDispatchId physicalG76Dispatch = 0ULL) const noexcept;
     void CaptureEDM171AirE6SameThread() noexcept;
     bool ReadEDM171AirE6SameThread(EDMRecipe::ParameterSnapshot&) const noexcept;
     bool NormalizeEDM171AirBlockSameThread(const NCBlock&,NCBlock&,int,int,NCBlockDispatchId);
@@ -2964,7 +3024,7 @@ private:
     void ObserveG76OrbitFeedbackSameThread(const MotionFeedbackEvent&,bool ledgerAccepted);
     bool CompleteG76OrbitSameThread();
     void ServiceG76OrbitSameThread();
-    void RejectG76OrbitSameThread(const char* reason,int alarm);
+    void RejectG76OrbitSameThread(const char* reason, int alarm, int axis = -1);
     void CaptureG76OrbitConfirmationSameThread(int pc,NCBlockDispatchId dispatch) noexcept;
     void CommitG76OrbitConfirmationResumeSameThread() noexcept;
 
@@ -3619,6 +3679,7 @@ private:
     bool IsPathCoreFeedInputOmission(const NCBlock& block) const noexcept;
     bool IsCutterContourEndAllowedSameThread(int sourceLine);
     bool IsPathCoreFeedConfigurationValid() noexcept;
+    int OrdinaryFeedReadinessAlarm(bool arc, bool buffered) noexcept;
     void ArmPathCoreFeedSameThread() noexcept;
     void InvalidatePathCoreFeedSameThread(bool byGoto = false) noexcept;
     void ValidatePathCoreFeedSameThread();

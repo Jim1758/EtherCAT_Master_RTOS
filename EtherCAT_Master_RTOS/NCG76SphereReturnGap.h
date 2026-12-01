@@ -100,12 +100,23 @@ inline bool Cycle::AdvanceReturnGap(const Input& input,double dt,bool& finished)
 }
 inline bool Cycle::TryReturnGapHandoff(const Input& input) noexcept
 {
-    if(!ReturnGapEligible()||!returnGapLatched_||returnGapAwaitingSend_||finish_.forcedFlush)return true;
+    if(!ReturnGapEligible()||!returnGapLatched_||returnGapAwaitingSend_||
+       (finish_.forcedFlush&&(!machiningTime_.totalExpired||input.gapVoltageV>input.gapReturnCaptureV)))return true;
+    if(EffectiveFlushRouteMode()==2U&&feedback_.phase==Phase::FlushPathReturn){
+        if(feedback_.gapHistoryActive&&(!historyReturnContact_||!SameParentHistoryFlushAvailable(savedLeg_)))
+            return true;
+        // Keep the admitted whole-parent station interval at every contour
+        // handoff. After a normal (non-history) wash this return can also be
+        // on an earlier, short segment when the next E5 becomes due.
+        if(feedback_.gapHistoryActive||returnGapWork_.b2WashActive||
+           (request_.physicalZManual&&request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour))
+            return BeginReturnGapMachining(input);
+    }
     if(feedback_.gapHistoryActive){
         // The approach ramp alone can latch GAP at open-circuit voltage.
         // Remember actual recontact while the current leg brakes into a
         // geometrically admissible handoff, even if the voltage recovers.
-        if(!historyReturnContact_||!HistoryCenterFlushAvailable(savedLeg_))return true;
+        if(!historyReturnContact_||!SameParentHistoryFlushAvailable(savedLeg_))return true;
         if(!returnGapWork_.active){
             const bool axial=feedback_.phase==Phase::FlushReturn&&leg_.start==flushTop_&&leg_.end==flushWaypoint_;
             const bool radial=feedback_.phase==Phase::FlushFromCenter&&leg_.start==flushWaypoint_&&leg_.end==savedAnchor_;
@@ -136,7 +147,12 @@ inline bool Cycle::BeginReturnGapMachining(const Input& input) noexcept
         returnGapWork_.returnPhase==Phase::FlushFromCenter;
     if(enteringAxial&&(feedback_.phase!=Phase::FlushReturn||
        leg_.start!=returnGapWork_.centerWashTop||leg_.end!=flushWaypoint_))return false;
-    Leg path=returnGapWork_.active&&!enteringAxial?returnGapWork_.pathLeg:leg_;
+    const bool enteringB2=(feedback_.gapHistoryActive||(request_.physicalZManual&&
+        request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour))&&
+        EffectiveFlushRouteMode()==2U&&feedback_.phase==Phase::FlushPathReturn&&
+        (!returnGapWork_.active||returnGapWork_.b2WashActive);
+    const bool replacePath=!returnGapWork_.active||enteringAxial||enteringB2;
+    Leg path=replacePath?leg_:returnGapWork_.pathLeg;
     if(enteringAxial&&path.start!=flushTop_){
         // A live/deep height can end on this centerline below the old top.
         // The full retained line is still needed for signed GAP and later
@@ -147,7 +163,7 @@ inline bool Cycle::BeginReturnGapMachining(const Input& input) noexcept
         Native6 ratio{};if(!NativeRatio(path,ratio))return false;
         for(unsigned a=0U;a<3U;++a)path.direction[a]=ratio[a];
     }
-    if(!returnGapWork_.active||enteringAxial){
+    if(replacePath){
         path.flushAxisLimits=false;path.speedLimit=(std::min)(path.speedLimit,(std::min)(savedLeg_.speedLimit,request_.velocityCapMmS));
         const double circleBudget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
         path.acceleration=path.circle?circleBudget:request_.accelerationMmS2;
@@ -156,7 +172,14 @@ inline bool Cycle::BeginReturnGapMachining(const Input& input) noexcept
     }
     double position=0.0,speed=0.0,acceleration=0.0;
     if(!ProjectReturnLeg(path,position,speed,acceleration)||!ReturnHandoffReady(path,position,speed,acceleration,input))return true;
-    if(!returnGapWork_.active||enteringAxial){
+    if(enteringB2){
+        if(returnGapWork_.b2WashActive)RestoreB2ReturnEnvelope();
+        else {
+            returnGapWork_.b2RootAnchor=feedback_.flushAnchorStationMm;
+            returnGapWork_.b2RootFloor=flushPathTarget_;
+        }
+    }
+    if(replacePath){
         returnGapWork_.active=true;returnGapWork_.pathLeg=path;returnGapWork_.returnPhase=feedback_.phase;
     }
     returnGapWork_.centerStage=CenterWashStage::None;
@@ -171,9 +194,19 @@ inline bool Cycle::TryReturnGapNominalJoin(const Input& input) noexcept
 {
     if(!returnGapWork_.active||feedback_.gapHistoryActive||feedback_.phase!=Phase::ReturnGapMachining||
        feedback_.flushActive||returnGapAwaitingSend_)return true;
+    if(returnGapWork_.b2RootAnchor>0.0&&flushPathLegEnd_!=returnGapWork_.b2RootAnchor)return true;
     double position=0.0,speed=0.0,acceleration=0.0;
     if(!ProjectReturnLeg(savedLeg_,position,speed,acceleration)||position>=savedLeg_.position||
        !ReturnHandoffReady(savedLeg_,position,speed,acceleration,input))return true;
+    // A matching XYZ position/tangent can recur at another turn or side.
+    // The B2 return walker also supplies its absolute same-parent interval.
+    if(returnGapWork_.b2RootAnchor>0.0){
+        NCG76SphereRetreat::Span nominal{};
+        const auto piece=savedPhase_==Phase::Orbit?savedLeg_.boundaryPiece:NCG76SphereRetreat::NoPiece;
+        if(!NCG76SphereRetreat::GetSpan(request_.geometry,RecoveryNominalStage(savedPhase_),
+                feedback_.layerIndex,nominal,piece)||
+           flushPathLegStart_<nominal.start||flushPathLegEnd_>nominal.end)return true;
+    }
     // The wash was already acknowledged on this auxiliary path. Rejoining
     // the real nominal geometry neither counts another wash nor restarts E5.
     leg_=savedLeg_;leg_.position=position;leg_.speed=speed;leg_.accelerationNow=acceleration;
@@ -181,24 +214,33 @@ inline bool Cycle::TryReturnGapNominalJoin(const Input& input) noexcept
     feedback_.phase=feedback_.nominalPhase=savedPhase_;feedback_.flushCheckpointSaved=false;
     returnGapWork_=ReturnGapWorkState{};return true;
 }
-inline bool Cycle::AcknowledgeReturnGapHandoff(const Input& input) noexcept
+inline Fault Cycle::AcknowledgeReturnGapHandoff(const Input& input) noexcept
 {
-    if(!returnGapAwaitingSend_)return true;
+    if(!returnGapAwaitingSend_)return Fault::None;
     const bool work=feedback_.phase==Phase::InitialDepth||feedback_.phase==Phase::ReturnGapMachining||
         (feedback_.phase==savedPhase_&&!feedback_.flushCheckpointSaved);
-    if(!work||feedback_.holdActive||input.hold||primitivePaused_||recovery_.active)return true;
-    if(input.acceptedSendTick<returnGapHandoffTick_||input.acceptedSendTick!=input.tick-1ULL)return true;
-    if(!feedback_.flushActive||feedback_.flushCheckpointSaved||finish_.forcedFlush||
-       feedback_.flushOrigin!=static_cast<std::uint8_t>(FlushOrigin::Periodic)||
-       feedback_.flushCount==(std::numeric_limits<unsigned>::max)()||
-       returnGapHandoffCount_==(std::numeric_limits<std::uint32_t>::max)())return false;
-    feedback_.flushCompletedSequence=feedback_.flushRequestSequence;++feedback_.flushCount;
+    if(!work||feedback_.holdActive||input.hold||primitivePaused_||recovery_.active)return Fault::None;
+    if(input.acceptedSendTick<returnGapHandoffTick_||input.acceptedSendTick!=input.tick-1ULL)return Fault::None;
+    const bool timedFinish=machiningTime_.totalExpired&&finish_.forcedFlush&&
+        feedback_.flushOrigin==static_cast<std::uint8_t>(FlushOrigin::Finish);
+    if(!feedback_.flushActive||feedback_.flushCheckpointSaved||(!timedFinish&&
+       (finish_.forcedFlush||feedback_.flushOrigin!=static_cast<std::uint8_t>(FlushOrigin::Periodic))))
+        return Fault::ReturnHandoffState;
+    if((!timedFinish&&feedback_.flushCount==(std::numeric_limits<unsigned>::max)())||
+       returnGapHandoffCount_==(std::numeric_limits<std::uint32_t>::max)())return Fault::ReturnHandoffCount;
+    if(timedFinish){
+        // D cancelled L verification. A physically accepted GAP takeover can
+        // drain the wash, but cannot certify its original finishing endpoint.
+        finish_.forcedFlush=finish_.returnedPending=false;
+    }else{
+        feedback_.flushCompletedSequence=feedback_.flushRequestSequence;++feedback_.flushCount;
+    }
     feedback_.flushActive=false;feedback_.flushOrigin=static_cast<std::uint8_t>(FlushOrigin::None);
     returnGapAwaitingSend_=historyReturnContact_=false;returnGapHandoffTick_=0ULL;++returnGapHandoffCount_;
     // A D deadline may have waited for this issued wash to hand off. Its
     // stop must begin at the real accepted work point, without another E5.
     if(machiningTime_.totalExpired)BeginTimeLimitStop(input);
-    return true;
+    return Fault::None;
 }
 inline bool Cycle::StartReturnGapWashLeg(bool returning) noexcept
 {
@@ -254,6 +296,67 @@ inline bool Cycle::CenterReturnWashEnabled() const noexcept
     const unsigned mode=EffectiveFlushRouteMode();
     return IsPhysicalOrbit(request_)&&request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
         (mode==3U||mode==4U)&&returnGapWork_.active;
+}
+inline bool Cycle::B2ReturnStation(double position,double& station) const noexcept
+{
+    if(!Detail::Positive(leg_.length)||!std::isfinite(position)||position<0.0||position>leg_.length||
+       !std::isfinite(flushPathLegStart_)||!std::isfinite(flushPathLegEnd_)||
+       flushPathLegStart_<0.0||flushPathLegEnd_<=flushPathLegStart_)return false;
+    station=position==leg_.length?flushPathLegEnd_:
+        flushPathLegStart_+(flushPathLegEnd_-flushPathLegStart_)*(position/leg_.length);
+    return std::isfinite(station)&&station>=flushPathLegStart_&&station<=flushPathLegEnd_;
+}
+inline bool Cycle::B2ReturnWashAvailable() const noexcept
+{
+    double seconds=0.0,stop=0.0,station=0.0;
+    if(!BrakeEndpoint(seconds,stop)||!B2ReturnStation((std::min)(leg_.position,stop),station))return false;
+    bool deep=false;std::uint64_t ordinal=0ULL;
+    const double height=NextFlushHeight(deep,ordinal);
+    // History admission requires a full stroke. Ordinary return work can
+    // use the positive visited prefix up to the true parent start.
+    const double tolerance=8.0*(std::max)(LegCoordinateError(),request_.geometry.arithmeticErrorBoundMm);
+    return Detail::Positive(height)&&(station>=height||(!feedback_.gapHistoryActive&&station>tolerance));
+}
+inline bool Cycle::CaptureB2ReturnWash() noexcept
+{
+    using namespace NCG76SphereRetreat;
+    auto& work=returnGapWork_;
+    double station=0.0;
+    const double requested=feedback_.flushSelectedHeightMm;
+    if(!B2ReturnStation(leg_.position,station)||!Detail::Positive(station)||!Detail::Positive(requested)||
+       station>work.b2RootAnchor||(feedback_.gapHistoryActive&&station<requested))return false;
+    const double height=(std::min)(station,requested);
+    const double floor=station-height;
+    const double budget=(std::min)(request_.geometry.arithmeticErrorBoundMm,height/64.0);
+    if(!Detail::Positive(budget)||!(floor<station)||std::fabs((station-floor)-height)>budget)return false;
+    // Confirm the actual stopped command is on the same immutable parent
+    // span before allowing the reverse walker to leave this local segment.
+    Span span{};Point8 mapped{},center{};
+    if(!Locate(request_.geometry,station,true,span)||
+       !Evaluate(request_.geometry,span,Fraction(span,station),mapped,center))return false;
+    if(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line){
+        double projection=0.0;
+        if(!Detail::MixedLineProjection(request_.geometry,mapped,output_.commandMCS,budget,projection))return false;
+    }else{
+        if(!NCG76OrbitContour::Detail::SameFixed(mapped,output_.commandMCS))return false;
+        Point3 delta{};
+        for(unsigned a=0U;a<3U;++a)delta[a]=mapped[a]-output_.commandMCS[a];
+        if(!std::isfinite(Detail::Norm(delta))||Detail::Norm(delta)>budget)return false;
+    }
+    work.workLeg=leg_;work.workAnchor=output_.commandMCS;
+    work.b2WorkSpanStart=flushPathLegStart_;work.b2WorkSpanEnd=flushPathLegEnd_;
+    work.b2WashActive=true;work.returning=false;
+    work.b2RootFloor=(std::min)(work.b2RootFloor,floor);
+    feedback_.flushSelectedHeightMm=height;
+    feedback_.flushAnchorStationMm=feedback_.flushPathStationMm=station;
+    flushPathTarget_=floor;flushRouteIndex_=0U;feedback_.flushCheckpointSaved=true;
+    return StartFlushPathLeg(true);
+}
+inline void Cycle::RestoreB2ReturnEnvelope() noexcept
+{
+    feedback_.flushAnchorStationMm=returnGapWork_.b2RootAnchor;
+    flushPathTarget_=returnGapWork_.b2RootFloor;
+    flushRouteIndex_=1U;returnGapWork_.b2WashActive=false;
 }
 inline bool Cycle::CenterReturnWashRouteValid() const noexcept
 {
@@ -316,6 +419,10 @@ inline void Cycle::CaptureReturnGapWash(const Input& input) noexcept
     const double tolerance=8.0*(std::max)(LegCoordinateError(),request_.geometry.arithmeticErrorBoundMm);
     if(!returnGapWork_.active||!returnGapWork_.washing||leg_.speed!=0.0)
     {Fail(Fault::Numeric);return;}
+    if(returnGapWork_.b2RootAnchor>0.0&&returnGapWork_.returnPhase==Phase::FlushPathReturn){
+        if(!CaptureB2ReturnWash()&&!output_.faulted)Fail(Fault::Numeric);
+        return;
+    }
     const bool centerWash=CenterReturnWashEnabled();
     double axialHeight=0.0;
     Point3 axis{};
@@ -353,7 +460,18 @@ inline void Cycle::CaptureReturnGapWash(const Input& input) noexcept
         top=flushTop_;
         const double requested=feedback_.flushSelectedHeightMm;
         if(!Detail::Positive(requested)){Fail(Fault::Numeric);return;}
-        if(requested<axialHeight-tolerance){
+        if(NCG76OrbitContour::IsRadial(request_.geometry)&&corner){
+            // A radial E5 height is measured from the hub. The reverse spoke
+            // itself may rise more than E6; it still completes before the lift.
+            Point3 hubToTop{};
+            for(unsigned a=0U;a<3U;++a)hubToTop[a]=flushWaypoint_[a]-flushTop_[a];
+            const double available=NCG76SphereRuntimeGeometry::Detail::Dot(hubToTop,axis);
+            if(!Detail::Positive(available)){Fail(Fault::Numeric);return;}
+            axialHeight=(std::min)(available,requested);
+            if(requested<available-tolerance)for(unsigned a=0U;a<3U;++a)
+                top[a]=flushWaypoint_[a]-axis[a]*requested;
+            if(!InsideTravel(top)){Fail(Fault::TravelLimit);return;}
+        }else if(requested<axialHeight-tolerance){
             // Locate the requested axial lift on one of the two known lines.
             // Do not interpolate across the intervening corner.
             Point3 offset{};
@@ -396,7 +514,20 @@ inline void Cycle::ContinueReturnGapMachining(const Input& input) noexcept
 {
     if(!returnGapWork_.active||leg_.speed!=0.0){Fail(Fault::Numeric);return;}
     if(returnGapWork_.washing){
-        if(returnGapWork_.centerStage!=CenterWashStage::None){
+        if(returnGapWork_.b2WashActive){
+            const double station=flushPathLegEnd_;
+            feedback_.flushPathStationMm=station;
+            if(!returnGapWork_.returning&&station==flushPathTarget_){
+                returnGapWork_.returning=true;flushRouteIndex_=1U;
+            }
+            if(!returnGapWork_.returning||station<feedback_.flushAnchorStationMm){
+                (void)StartFlushPathLeg(!returnGapWork_.returning);return;
+            }
+            if(station!=feedback_.flushAnchorStationMm){Fail(Fault::Numeric);return;}
+            RestoreB2ReturnEnvelope();
+            flushPathLegStart_=returnGapWork_.b2WorkSpanStart;
+            flushPathLegEnd_=returnGapWork_.b2WorkSpanEnd;
+        }else if(returnGapWork_.centerStage!=CenterWashStage::None){
             if(!ContinueCenterWash()){Fail(Fault::Numeric);return;}
             if(returnGapWork_.centerStage!=CenterWashStage::None)return;
         }else if(!returnGapWork_.returning){
@@ -412,9 +543,10 @@ inline void Cycle::ContinueReturnGapMachining(const Input& input) noexcept
         returnGapLatched_=false;returnGapAwaitingSend_=true;returnGapHandoffTick_=input.tick;
         RefreshOutput();return;
     }
-    if(output_.commandMCS==savedAnchor_){
+    const bool b2=returnGapWork_.b2RootAnchor>0.0&&returnGapWork_.returnPhase==Phase::FlushPathReturn;
+    if(output_.commandMCS==savedAnchor_&&(!b2||flushPathLegEnd_==returnGapWork_.b2RootAnchor)){
         const bool history=feedback_.gapHistoryActive;
-        if(history&&!HistoryCenterFlushAvailable(savedLeg_)){Fail(Fault::Numeric);return;}
+        if(history&&!SameParentHistoryFlushAvailable(savedLeg_)){Fail(Fault::Numeric);return;}
         leg_=savedLeg_;leg_.speed=leg_.accelerationNow=0.0;
         if(!StartProfile(leg_)){Fail(Fault::Numeric);return;}
         if(history)feedback_.phase=Phase::GapHistory;

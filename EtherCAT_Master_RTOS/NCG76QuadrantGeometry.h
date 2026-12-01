@@ -57,6 +57,43 @@ inline bool ShapeVertex(unsigned mode,unsigned sides,unsigned vertex,double k,Po
 inline Point Interpolate(const Point& a,const Point& b,double t) noexcept
 {return t==0.0?a:t==1.0?b:Point{a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t};}
 
+// If a selected run crosses vertex zero, start traversal in the omitted
+// quadrant just before that run. Otherwise the seam splits one connected
+// perimeter and boundary() would insert an artificial trip through center.
+struct TourStart { unsigned edge=0U,splitQuadrant=4U; };
+inline TourStart StartOfTour(unsigned mode,unsigned sides,double k,unsigned mask) noexcept
+{
+    if(mask==FullMask)return {};
+    const unsigned shape=NCG76Mode::CanonicalContourMode(mode);
+    // A clipped circle has fixed U/V quadrants. Polygons retain their K-rotated vertices.
+    double seam=shape==11U?0.0:k+(shape==12U?45.0:0.0);
+    if(seam<0.0)seam+=360.0;
+    if(seam>=360.0)seam=0.0;
+    const unsigned after=static_cast<unsigned>(seam/90.0);
+    const unsigned before=seam==90.0*after?(after+3U)%4U:after;
+    if(!(mask&(1U<<before))||!(mask&(1U<<after)))return {};
+    unsigned entry=before;
+    for(unsigned steps=0U;steps<3U&&(mask&(1U<<((entry+3U)%4U)));++steps)
+        entry=(entry+3U)%4U;
+    if(shape==11U)return {entry,4U};
+
+    // Using the midpoint of the preceding omitted quadrant keeps the cut
+    // away from shared edges. A regular outline has equally spaced vertices.
+    const unsigned omitted=(entry+3U)%4U;
+    const unsigned count=NCG76Mode::IsPolygon(mode)?sides:4U;
+    double delta=90.0*omitted+45.0-seam;
+    if(delta<0.0)delta+=360.0;
+    const double slot=delta*(count/360.0);
+    const unsigned slotIndex=static_cast<unsigned>(slot);
+    const unsigned lower=slotIndex%count;
+    const double beforeCut=(slot-slotIndex)*(360.0/count);
+    if(beforeCut<=45.0)return {lower,4U};
+    if(360.0/count-beforeCut<=45.0)return {(lower+1U)%count,4U};
+    // A triangle can cross the entire omitted quadrant on one side. Emit
+    // the portion after the cut first and postpone its other portion to the end.
+    return {lower,omitted};
+}
+
 template<class Visitor> inline bool Visit(unsigned mode,unsigned sides,double k,unsigned mask,Visitor&& visitor,Summary& summary) noexcept
 {
     summary=Summary{};
@@ -94,10 +131,15 @@ template<class Visitor> inline bool Visit(unsigned mode,unsigned sides,double k,
         if(!emit(p))return false;
         previous=p.end;have=true;return true;
     };
+    const TourStart tour=StartOfTour(mode,sides,k,mask);
     if(NCG76Mode::CanonicalContourMode(mode)==11U){
-        for(unsigned q=0U;q<4U;++q){
+        for(unsigned offset=0U;offset<4U;++offset){
+            unsigned q=(tour.edge+offset)%4U;
             if(!(mask&(1U<<q)))continue;
-            const unsigned begin=q;while(q+1U<4U&&(mask&(1U<<(q+1U))))++q;
+            const unsigned begin=q;
+            // Keep each arc in [0, 2*pi]. The two arcs meeting at the seam share
+            // the exact +U point, which all forward and reverse evaluators accept.
+            while(offset+1U<4U&&q+1U<4U&&(mask&(1U<<(q+1U)))){++offset;++q;}
             Piece p{};p.startAngle=static_cast<double>(begin)*(Pi*.5);p.endAngle=static_cast<double>(q+1U)*(Pi*.5);
             p.begin=CirclePoint(p.startAngle);p.end=CirclePoint(p.endAngle);
             p.length=p.endAngle-p.startAngle;p.circle=p.perimeter=true;
@@ -105,8 +147,11 @@ template<class Visitor> inline bool Visit(unsigned mode,unsigned sides,double k,
         }
     }else{
         const unsigned count=NCG76Mode::IsPolygon(mode)?sides:4U;
-        Point previousVertex{};if(!vertex(0U,previousVertex))return false;
-        for(unsigned edge=0U;edge<count;++edge){
+        const bool split=tour.splitQuadrant<4U;
+        Point previousVertex{};if(!vertex(tour.edge,previousVertex))return false;
+        for(unsigned offset=0U;offset<count+(split?1U:0U);++offset){
+            unsigned edge=tour.edge+offset;
+            if(edge>=count)edge-=count;
             Point a=previousVertex,b{};if(!vertex(edge+1U,b))return false;previousVertex=b;
             double cuts[4]={0.0,1.0,0.0,0.0};unsigned n=2U;
             const double dx=b.x-a.x,dy=b.y-a.y;
@@ -116,7 +161,14 @@ template<class Visitor> inline bool Visit(unsigned mode,unsigned sides,double k,
             for(unsigned i=1U;i<n;++i)for(unsigned j=i;j>0U&&cuts[j]<cuts[j-1U];--j)std::swap(cuts[j],cuts[j-1U]);
             for(unsigned i=1U;i<n;++i){
                 const double lo=cuts[i-1U],hi=cuts[i];if(!(hi>lo))continue;
-                if(!Allowed(mask,Interpolate(a,b,lo+(hi-lo)*.5)))continue;
+                const Point mid=Interpolate(a,b,lo+(hi-lo)*.5);
+                if(!Allowed(mask,mid))continue;
+                if(split&&(offset==0U||offset==count)){
+                    const bool positiveX=tour.splitQuadrant==0U||tour.splitQuadrant==3U;
+                    const bool positiveY=tour.splitQuadrant<2U;
+                    const double cross=(positiveX?mid.y:-mid.y)-(positiveY?mid.x:-mid.x);
+                    if((offset==0U)!=(cross>=0.0))continue;
+                }
                 Piece p{};p.begin=Interpolate(a,b,lo);p.end=Interpolate(a,b,hi);
                 if(lo==tx)p.begin.x=0.0;if(hi==tx)p.end.x=0.0;
                 if(lo==ty)p.begin.y=0.0;if(hi==ty)p.end.y=0.0;

@@ -214,6 +214,8 @@ public:
     NCBlockLifecycleLedger(const NCBlockLifecycleLedger& other) noexcept;
     NCBlockLifecycleLedger& operator=(const NCBlockLifecycleLedger& other) noexcept;
 
+    bool IsNextBlockSlotAvailable() const noexcept;
+
     NCBlockDispatchId BeginBlock(
         const NCProgramCommitSnapshot& programTarget,
         int sourceLineNumber) noexcept;

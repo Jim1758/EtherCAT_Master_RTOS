@@ -1,6 +1,7 @@
 #pragma once
 
 #include "EDMProcessProfile.h"
+#include "AlarmManager.h"
 #include <cmath>
 #include <fstream>
 #include <limits>
@@ -20,6 +21,7 @@ namespace EDMProcessConfigIO
 
     struct Diagnostic
     {
+        int alarmCode = 0;
         std::string path;
         std::size_t line = 0U;
         std::string key;
@@ -64,8 +66,9 @@ namespace EDMProcessConfigIO
         }
 
         inline bool Fail(Diagnostic& diagnostic, const std::string& path,
-            std::size_t line, const std::string& key, const std::string& reason)
+            std::size_t line, const std::string& key, int alarmCode, const std::string& reason)
         {
+            diagnostic.alarmCode = alarmCode;
             diagnostic.path = path;
             diagnostic.line = line;
             diagnostic.key = key;
@@ -149,6 +152,7 @@ namespace EDMProcessConfigIO
             }
             AddReal(rules, "Servo.CuttingScaleMmPerVoltMin", profile.servo.cuttingScaleMmPerVoltMin, 0.001);
             AddReal(rules, "Servo.OrbitScaleMmPerVoltMin", profile.orbitScaleMmPerVoltMin, 0.001);
+            AddReal(rules, "VectorOrbit.AxialLayerStepMm", profile.vectorAxialLayerStepMm, 0.0, true);
             AddReal(rules, "Servo.MaxFeedMmPerMin", profile.servo.maxFeedMmPerMin, 0.0, true);
             AddReal(rules, "Servo.MaxRetreatMmPerMin", profile.servo.maxRetreatMmPerMin, 0.0, true);
             AddBoolean(rules, "Servo.LimitsConfirmed", profile.servo.limitsConfirmed);
@@ -231,45 +235,45 @@ namespace EDMProcessConfigIO
             return cursor == value.size();
         }
 
-        inline bool Assign(Rule& rule, const std::string& value, std::string& reason)
+        inline bool Assign(Rule& rule, const std::string& value, int& alarmCode, std::string& reason)
         {
             if (rule.kind == Kind::Mode)
             {
-                if (value != "SHADOW_ONLY") { reason = "only SHADOW_ONLY is supported by schema 2"; return false; }
+                if (value != "SHADOW_ONLY") { alarmCode = AlarmManager::EDM_CFG_PROCESS_MODE; reason = "only SHADOW_ONLY is supported by schema 2"; return false; }
                 *rule.mode = EDM20::ProcessMode::ShadowOnly;
                 return true;
             }
             if (rule.kind == Kind::Boolean)
             {
-                if (value != "0" && value != "1") { reason = "expected 0 or 1"; return false; }
+                if (value != "0" && value != "1") { alarmCode = AlarmManager::EDM_CFG_FLAG_VALUE; reason = "expected 0 or 1"; return false; }
                 *rule.boolean = value == "1";
                 return true;
             }
             double number = 0.0;
             if (rule.kind == Kind::Unsigned)
             {
-                if (value.empty()) { reason = "missing unsigned integer"; return false; }
+                if (value.empty()) { alarmCode = AlarmManager::EDM_CFG_MISSING_INTEGER; reason = "missing unsigned integer"; return false; }
                 std::uint32_t integer = 0U;
                 for (std::size_t cursor = 0U; cursor < value.size(); ++cursor)
                 {
-                    if (value[cursor] < '0' || value[cursor] > '9') { reason = "expected an unsigned decimal integer"; return false; }
+                    if (value[cursor] < '0' || value[cursor] > '9') { alarmCode = AlarmManager::EDM_CFG_INVALID_INTEGER; reason = "expected an unsigned decimal integer"; return false; }
                     const std::uint32_t digit = static_cast<std::uint32_t>(value[cursor] - '0');
                     if (integer > ((std::numeric_limits<std::uint32_t>::max)() - digit) / 10U)
-                    { reason = "unsigned integer overflow"; return false; }
+                    { alarmCode = AlarmManager::EDM_CFG_INTEGER_OVERFLOW; reason = "unsigned integer overflow"; return false; }
                     integer = integer * 10U + digit;
                 }
                 if (rule.name == "Profile.SchemaVersion" && integer != 2U)
-                { reason = "unsupported schema; expected SchemaVersion=2 with mm-based units and separate gain files"; return false; }
+                { alarmCode = AlarmManager::EDM_CFG_SCHEMA; reason = "unsupported schema; expected SchemaVersion=2 with mm-based units and separate gain files"; return false; }
                 number = static_cast<double>(integer);
-                if (number < rule.minimum || number > rule.maximum) { reason = "integer is outside the permitted range"; return false; }
+                if (number < rule.minimum || number > rule.maximum) { alarmCode = AlarmManager::EDM_CFG_INTEGER_RANGE; reason = "integer is outside the permitted range"; return false; }
                 *rule.integer = integer;
                 return true;
             }
-            if (!IsDecimalReal(value)) { reason = "expected a finite decimal number without a unit suffix"; return false; }
+            if (!IsDecimalReal(value)) { alarmCode = AlarmManager::EDM_CFG_DECIMAL; reason = "expected a finite decimal number without a unit suffix"; return false; }
             std::istringstream parser(value);
             parser.imbue(std::locale::classic());
             parser >> number;
-            if (!parser || !parser.eof() || !std::isfinite(number)) { reason = "number is non-finite or cannot be represented"; return false; }
+            if (!parser || !parser.eof() || !std::isfinite(number)) { alarmCode = AlarmManager::EDM_CFG_NOT_REPRESENTABLE; reason = "number is non-finite or cannot be represented"; return false; }
             if (number == 0.0)
             {
                 // Reject nonzero decimal input silently rounded to zero.
@@ -277,10 +281,10 @@ namespace EDMProcessConfigIO
                 const std::size_t end = exponent == std::string::npos ? value.size() : exponent;
                 for (std::size_t cursor = 0U; cursor < end; ++cursor)
                     if (value[cursor] >= '1' && value[cursor] <= '9')
-                    { reason = "nonzero number underflows the numeric representation"; return false; }
+                    { alarmCode = AlarmManager::EDM_CFG_UNDERFLOW; reason = "nonzero number underflows the numeric representation"; return false; }
             }
             if (number < rule.minimum || number > rule.maximum || (rule.exclusiveMinimum && number == rule.minimum))
-            { reason = "number is outside the permitted range"; return false; }
+            { alarmCode = AlarmManager::EDM_CFG_REAL_RANGE; reason = "number is outside the permitted range"; return false; }
             *rule.real = number;
             return true;
         }
@@ -290,8 +294,8 @@ namespace EDMProcessConfigIO
     inline bool ParseDocument(const std::string& text, const std::string& path,
         EDM20::ProcessProfile& out, Diagnostic& diagnostic, Detail::DocumentKind document)
     {
-        if (text.size() > MaximumFileBytes) return Detail::Fail(diagnostic, path, 0U, "", "file exceeds 65536 bytes");
-        if (text.find('\0') != std::string::npos) return Detail::Fail(diagnostic, path, 0U, "", "NUL byte is not permitted");
+        if (text.size() > MaximumFileBytes) return Detail::Fail(diagnostic, path, 0U, "", AlarmManager::EDM_CFG_FILE_SIZE, "file exceeds 65536 bytes");
+        if (text.find('\0') != std::string::npos) return Detail::Fail(diagnostic, path, 0U, "", AlarmManager::EDM_CFG_NUL, "NUL byte is not permitted");
         EDM20::ProcessProfile candidate;
         std::vector<Detail::Rule> rules = Detail::MakeRules(candidate, document);
         std::map<std::string, std::size_t> lookup;
@@ -311,13 +315,13 @@ namespace EDMProcessConfigIO
         while (std::getline(lines, line))
         {
             ++lineNumber;
-            if (lineNumber > MaximumLines) return Detail::Fail(diagnostic, path, lineNumber, "", "file exceeds 512 lines");
-            if (line.size() > MaximumLineBytes) return Detail::Fail(diagnostic, path, lineNumber, "", "line exceeds 2048 bytes");
+            if (lineNumber > MaximumLines) return Detail::Fail(diagnostic, path, lineNumber, "", AlarmManager::EDM_CFG_FILE_LINES, "file exceeds 512 lines");
+            if (line.size() > MaximumLineBytes) return Detail::Fail(diagnostic, path, lineNumber, "", AlarmManager::EDM_CFG_LINE_LENGTH, "line exceeds 2048 bytes");
             for (std::size_t index = 0U; index < line.size(); ++index)
             {
                 const unsigned char ch = static_cast<unsigned char>(line[index]);
                 if ((ch < 32U && ch != '\t' && ch != '\r') || ch == 127U)
-                    return Detail::Fail(diagnostic, path, lineNumber, "", "control character is not permitted");
+                    return Detail::Fail(diagnostic, path, lineNumber, "", AlarmManager::EDM_CFG_CONTROL_BYTE, "control character is not permitted");
             }
             const std::size_t comment = line.find_first_of(";#");
             line = Detail::Trim(line.substr(0U, comment));
@@ -325,28 +329,29 @@ namespace EDMProcessConfigIO
             if (line[0] == '[')
             {
                 if (line.size() < 3U || line[line.size() - 1U] != ']')
-                    return Detail::Fail(diagnostic, path, lineNumber, "", "malformed section header");
+                    return Detail::Fail(diagnostic, path, lineNumber, "", AlarmManager::EDM_CFG_SECTION_HEADER, "malformed section header");
                 section = Detail::Trim(line.substr(1U, line.size() - 2U));
-                if (sections.find(section) == sections.end()) return Detail::Fail(diagnostic, path, lineNumber, section, "unknown section");
-                if (!seenSections.insert(section).second) return Detail::Fail(diagnostic, path, lineNumber, section, "duplicate section");
+                if (sections.find(section) == sections.end()) return Detail::Fail(diagnostic, path, lineNumber, section, AlarmManager::EDM_CFG_UNKNOWN_SECTION, "unknown section");
+                if (!seenSections.insert(section).second) return Detail::Fail(diagnostic, path, lineNumber, section, AlarmManager::EDM_CFG_DUPLICATE_SECTION, "duplicate section");
                 continue;
             }
             const std::size_t equals = line.find('=');
             if (equals == std::string::npos || line.find('=', equals + 1U) != std::string::npos)
-                return Detail::Fail(diagnostic, path, lineNumber, section, "expected exactly one key=value assignment");
+                return Detail::Fail(diagnostic, path, lineNumber, section, AlarmManager::EDM_CFG_ASSIGNMENT, "expected exactly one key=value assignment");
             const std::string key = Detail::Trim(line.substr(0U, equals));
             const std::string name = section.empty() ? key : section + '.' + key;
-            if (section.empty()) return Detail::Fail(diagnostic, path, lineNumber, name, "key appears before a section");
+            if (section.empty()) return Detail::Fail(diagnostic, path, lineNumber, name, AlarmManager::EDM_CFG_BEFORE_SECTION, "key appears before a section");
             if (name == "Servo.CuttingScaleUmPerVoltMin")
                 return Detail::Fail(diagnostic, path, lineNumber, name,
-                    "obsolete key; use CuttingScaleMmPerVoltMin in mm/(V*min) after explicit unit conversion");
+                    AlarmManager::EDM_CFG_OBSOLETE_UNIT, "obsolete key; use CuttingScaleMmPerVoltMin in mm/(V*min) after explicit unit conversion");
             const std::map<std::string, std::size_t>::const_iterator entry = lookup.find(name);
-            if (entry == lookup.end()) return Detail::Fail(diagnostic, path, lineNumber, name, "unknown key (names are case-sensitive)");
+            if (entry == lookup.end()) return Detail::Fail(diagnostic, path, lineNumber, name, AlarmManager::EDM_CFG_UNKNOWN_KEY, "unknown key (names are case-sensitive)");
             Detail::Rule& rule = rules[entry->second];
-            if (rule.found) return Detail::Fail(diagnostic, path, lineNumber, name, "duplicate key");
+            if (rule.found) return Detail::Fail(diagnostic, path, lineNumber, name, AlarmManager::EDM_CFG_DUPLICATE_KEY, "duplicate key");
             std::string reason;
-            if (!Detail::Assign(rule, Detail::Trim(line.substr(equals + 1U)), reason))
-                return Detail::Fail(diagnostic, path, lineNumber, name, reason);
+            int alarmCode = AlarmManager::EDM_PROCESS_CONFIG_INVALID;
+            if (!Detail::Assign(rule, Detail::Trim(line.substr(equals + 1U)), alarmCode, reason))
+                return Detail::Fail(diagnostic, path, lineNumber, name, alarmCode, reason);
             rule.found = true;
             rule.line = lineNumber;
         }
@@ -360,13 +365,13 @@ namespace EDMProcessConfigIO
             if (acceleration.found != deceleration.found)
                 return Detail::Fail(diagnostic, path, lineNumber + 1U,
                     acceleration.found ? deceleration.name : acceleration.name,
-                    "flush acceleration and deceleration keys must both be present or both absent");
+                    AlarmManager::EDM_CFG_FLUSH_RAMP_PAIR, "flush acceleration and deceleration keys must both be present or both absent");
             for(unsigned axis=0U;axis<6U;++axis) {
                 const std::string prefix="Flush."+std::string(1U,"XYZCUV"[axis]);
                 const Detail::Rule& a=rules[lookup[prefix+"AccelerationTimeSeconds"]];
                 const Detail::Rule& d=rules[lookup[prefix+"DecelerationTimeSeconds"]];
                 if(a.found!=d.found)return Detail::Fail(diagnostic,path,lineNumber+1U,
-                    a.found?d.name:a.name,"each axis flush acceleration and deceleration pair must both be present or both absent");
+                    a.found?d.name:a.name,AlarmManager::EDM_CFG_AXIS_RAMP_PAIR, "each axis flush acceleration and deceleration pair must both be present or both absent");
                 if(a.found)candidate.flush.axisRampMask=static_cast<std::uint8_t>(candidate.flush.axisRampMask|(1U<<axis));
             }
         }
@@ -381,6 +386,7 @@ namespace EDMProcessConfigIO
                      rules[index].name.compare(0U,16U,"FlushAxisLimits.")==0 ||
                      rules[index].name.compare(0U,12U,"E5WorkTimer.")==0 ||
                      rules[index].name == "Communication.MaxMissedPdoCycles" ||
+                     rules[index].name == "VectorOrbit.AxialLayerStepMm" ||
                      rules[index].name == "ShortCircuit.RetreatBoundaryTimeoutMs"))
                     continue;
                 else if (document == Detail::DocumentKind::Process &&
@@ -393,26 +399,27 @@ namespace EDMProcessConfigIO
                         rules[index].name == "Flush.UAccelerationTimeSeconds" || rules[index].name == "Flush.UDecelerationTimeSeconds" ||
                         rules[index].name == "Flush.VAccelerationTimeSeconds" || rules[index].name == "Flush.VDecelerationTimeSeconds"))
                     continue;
-                else return Detail::Fail(diagnostic, path, lineNumber + 1U, rules[index].name, "required key is missing");
+                else return Detail::Fail(diagnostic, path, lineNumber + 1U, rules[index].name, AlarmManager::EDM_CFG_MISSING_KEY, "required key is missing");
             }
         candidate.servo.revision = candidate.revision;
-        const char* invalidKey = nullptr;
-        if (candidate.servo.positiveBreakV[1] <= candidate.servo.positiveBreakV[0]) invalidKey = "Servo.PositiveBreak2V";
-        else if (candidate.servo.negativeBreakV[1] <= candidate.servo.negativeBreakV[0]) invalidKey = "Servo.NegativeBreak2V";
-        if (invalidKey != nullptr)
-            return Detail::Fail(diagnostic, path, rules[lookup[invalidKey]].line, invalidKey, "second breakpoint must exceed the first breakpoint");
+        if (candidate.servo.positiveBreakV[1] <= candidate.servo.positiveBreakV[0])
+            return Detail::Fail(diagnostic, path, rules[lookup["Servo.PositiveBreak2V"]].line,
+                "Servo.PositiveBreak2V", AlarmManager::EDM_CFG_BREAK_ORDER, "second P breakpoint must exceed the first");
+        if (candidate.servo.negativeBreakV[1] <= candidate.servo.negativeBreakV[0])
+            return Detail::Fail(diagnostic, path, rules[lookup["Servo.NegativeBreak2V"]].line,
+                "Servo.NegativeBreak2V", AlarmManager::EDM_CFG_N_BREAK_ORDER, "second N breakpoint must exceed the first");
         if (candidate.servo.deadbandV >= candidate.servo.positiveBreakV[0] ||
             candidate.servo.deadbandV >= candidate.servo.negativeBreakV[0])
             return Detail::Fail(diagnostic, path, rules[lookup["Servo.DeadbandV"]].line,
-                "Servo.DeadbandV", "deadband must be smaller than both first breakpoints");
+                "Servo.DeadbandV", AlarmManager::EDM_CFG_DEADBAND, "deadband must be smaller than both first breakpoints");
         if (!std::isfinite(candidate.servo.shortIdleV + candidate.servo.shortHysteresisV) ||
             !std::isfinite(candidate.servo.shortMachiningV + candidate.servo.shortHysteresisV))
             return Detail::Fail(diagnostic, path, rules[lookup["ShortCircuit.HysteresisV"]].line,
-                "ShortCircuit.HysteresisV", "threshold plus hysteresis must remain finite");
+                "ShortCircuit.HysteresisV", AlarmManager::EDM_CFG_HYSTERESIS, "threshold plus hysteresis must remain finite");
         if(!EDM386E5::Valid(candidate.e5WorkTimer))
-            return Detail::Fail(diagnostic,path,0U,"E5WorkTimer","invalid E5 timer mode, voltage range or time setting");
+            return Detail::Fail(diagnostic,path,0U,"E5WorkTimer",AlarmManager::EDM_CFG_E5_TIMER, "invalid E5 timer mode, voltage range or time setting");
         if (!EDM20::ValidateProcessProfile(candidate))
-            return Detail::Fail(diagnostic, path, 0U, "Profile", "profile cross-field validation failed");
+            return Detail::Fail(diagnostic, path, 0U, "Profile", AlarmManager::EDM_CFG_PROFILE_VALIDATION, "profile cross-field validation failed");
         out = candidate;
         diagnostic = Diagnostic();
         return true;
@@ -422,11 +429,15 @@ namespace EDMProcessConfigIO
         Detail::DocumentKind document)
     {
         std::ifstream input(path.c_str(), std::ios::in | std::ios::binary);
-        if (!input.is_open()) return Detail::Fail(diagnostic, path, 0U, "", "cannot open file; no defaults were written");
+        if (!input.is_open()) {
+            const int code = document == Detail::DocumentKind::Process ? AlarmManager::EDM_CFG_OPEN_PROCESS :
+                document == Detail::DocumentKind::DischargeGain ? AlarmManager::EDM_CFG_OPEN_DISCHARGE_GAIN : AlarmManager::EDM_CFG_OPEN_FLUSH_GAIN;
+            return Detail::Fail(diagnostic, path, 0U, "", code, "cannot open file; no defaults were written");
+        }
         std::string text(MaximumFileBytes + 1U, '\0');
         input.read(&text[0], static_cast<std::streamsize>(text.size()));
         const std::streamsize count = input.gcount();
-        if (input.bad()) return Detail::Fail(diagnostic, path, 0U, "", "file read failed");
+        if (input.bad()) return Detail::Fail(diagnostic, path, 0U, "", AlarmManager::EDM_CFG_FILE_READ, "file read failed");
         text.resize(static_cast<std::size_t>(count));
         return ParseDocument(text, path, out, diagnostic, document);
     }
@@ -462,14 +473,14 @@ namespace EDMProcessConfigIO
                 Detail::DocumentKind::DischargeGain : Detail::DocumentKind::FlushGain;
             if (!LoadDocument(path, gain, diagnostic, document)) return false;
             if (gain.machineProfileId != candidate.machineProfileId)
-                return Detail::Fail(diagnostic, path, 0U, "Profile.MachineProfileId", "bundle identity does not match EDMProcessConfig.ini");
+                return Detail::Fail(diagnostic, path, 0U, "Profile.MachineProfileId", AlarmManager::EDM_CFG_MACHINE_MISMATCH, "bundle identity does not match EDMProcessConfig.ini");
             if (gain.revision != candidate.revision)
-                return Detail::Fail(diagnostic, path, 0U, "Profile.Revision", "bundle revision does not match EDMProcessConfig.ini");
+                return Detail::Fail(diagnostic, path, 0U, "Profile.Revision", AlarmManager::EDM_CFG_REVISION_MISMATCH, "bundle revision does not match EDMProcessConfig.ini");
             if (bank == 0U) candidate.axisGains.discharge = gain.axisGains.discharge;
             else candidate.axisGains.flush = gain.axisGains.flush;
         }
         if (!EDM20::ValidateProcessProfile(candidate))
-            return Detail::Fail(diagnostic, directory, 0U, "Profile", "combined bundle validation failed");
+            return Detail::Fail(diagnostic, directory, 0U, "Profile", AlarmManager::EDM_CFG_BUNDLE_VALIDATION, "combined bundle validation failed");
         out = candidate;
         diagnostic = Diagnostic();
         return true;

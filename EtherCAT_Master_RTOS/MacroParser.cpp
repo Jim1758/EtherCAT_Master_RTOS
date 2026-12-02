@@ -98,7 +98,7 @@ namespace
 }
 
 MacroParser::MacroParser(MacroEngine& engine)
-    : m_engine(engine)
+    : m_engine(&engine)
 {
 }
 
@@ -179,8 +179,15 @@ bool MacroParser::ExecuteAssignment(const std::string& expression)
         return false;
     }
 
-    m_engine.SetVar(prefix, index, assignedValue);
+    m_engine->SetVar(prefix, index, assignedValue);
     return true;
+}
+
+bool MacroParser::IsValidSyntax(const std::string& expression)
+{
+    MacroParser validator;
+    double unused = 0.0;
+    return validator.TryEvaluate(expression, unused);
 }
 
 double MacroParser::Evaluate(const std::string& expression)
@@ -479,7 +486,8 @@ double MacroParser::parseUnary()
     --m_recursionDepth;
     // Covers literals, #/@/$ reads, grouped values, function results and unary
     // operands. Recursive unary evaluation also prevents NOT from hiding NaN/Inf.
-    return RequireFiniteMacroValue(result, m_error);
+    // A syntax pass never uses data-dependent values or raises runtime math errors.
+    return m_engine ? RequireFiniteMacroValue(result, m_error) : 1.0;
 }
 
 bool MacroParser::parseDelimitedExpression(double& value)
@@ -530,6 +538,21 @@ double MacroParser::parsePrimary()
         return value;
     }
 
+    if (std::strncmp(m_p, "PLC", 3U) == 0)
+    {
+        NCPlcAddress address;
+        if (!TryParseNCPlcAddress(m_p, address))
+        {
+            setError(MacroEvalError::SYNTAX_ERROR);
+            return 0.0;
+        }
+        if (!m_engine) return 1.0;
+        double value = 0.0;
+        setError(m_plcReader ? m_plcReader(m_plcContext, address, value)
+                             : MacroEvalError::PLC_DATA_UNAVAILABLE);
+        return value;
+    }
+
     if (IsVariablePrefix(*m_p))
     {
         const char prefix = *m_p++;
@@ -552,7 +575,7 @@ double MacroParser::parsePrimary()
             return 0.0;
         }
 
-        return m_engine.GetVar(prefix, index);
+        return m_engine ? m_engine->GetVar(prefix, index) : 1.0;
     }
 
     enum class Function

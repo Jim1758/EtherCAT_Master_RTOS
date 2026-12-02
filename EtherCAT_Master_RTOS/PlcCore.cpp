@@ -1,4 +1,6 @@
 ﻿#include "PlcCore.h"
+#include "NCPlcExchangeConfig.h"
+#include <memory>
 #include <cstring>
 #include <iostream>
 #include <fstream>
@@ -98,6 +100,8 @@ void PlcCore::SetIoLists(std::vector<ENI_GenericIO>* pIoList, std::vector<ENI_An
 // ============================================================================
 void PlcCore::AutoMapIO()
 {
+    m_ncAutoMapReady=false;
+    m_ncReceivedPdoQpc.store(0,std::memory_order_relaxed);
     m_inputMaps.clear();
     m_outputMaps.clear();
     m_analogInputMaps.clear();
@@ -319,6 +323,7 @@ void PlcCore::AutoMapIO()
         std::cout << "[AutoMap] AD 啟用排序 -> 邏輯編號[" << item.userOrder << "] (實體Index " << item.listIdx << ") -> 對應 PLC DR" << item.plcDrStartIndex << std::endl;
     }
 
+    m_ncAutoMapReady=true;
     std::cout << "[PlcCore] 成功從指定路徑讀取設定並完成自動排序與對應！" << std::endl;
 }
 
@@ -327,7 +332,33 @@ void PlcCore::AutoMapIO()
 // ============================================================================
 
 // [修復Bug] 將網卡收到的硬體記憶體 (pInputLoc) 拷貝到軟體的影子記憶體 (inBuffer)
-void PlcCore::FetchInputs()
+bool PlcCore::ConfigureNCPlcExchange(const std::string& parameterDir) const
+{
+    auto& exchange=NCPlcExchange::Instance();
+    exchange.Stop();
+    if(!m_ncAutoMapReady) return false;
+    std::unique_ptr<NCPlcPolicy> policy(new NCPlcPolicy());
+    auto mapRange=[&](NCPlcBank bank,int first,int count,unsigned char access) {
+        if(first<0 || first>=1000 || count<=0 || count>1000-first) return false;
+        for(int n=0;n<count;++n) policy->flags[static_cast<unsigned>(bank)][first+n]=access;
+        return true;
+    };
+    for(const auto& m:m_inputMaps)
+        if(!mapRange(NCPlcBank::I,m.plcStartIndex,m.bitCount,NCPlcPolicy::Read|NCPlcPolicy::Physical)) return false;
+    for(const auto& m:m_outputMaps)
+        if(!mapRange(NCPlcBank::O,m.plcStartIndex,m.bitCount,NCPlcPolicy::Read|NCPlcPolicy::Physical)) return false;
+    for(const auto& m:m_analogInputMaps)
+        if(!mapRange(NCPlcBank::DR,m.plcDrStartIndex,m.channelCount,NCPlcPolicy::Physical)) return false;
+    unsigned line=0;
+    if(!NCPlcConfig::Load(parameterDir+"NCPlcExchange.ini",*policy,line)) {
+        RtPrintf("[NC-PLC] NCPlcExchange.ini rejected at line %u: check address, owner and section.\n",line);
+        return false;
+    }
+    exchange.Configure(*policy);
+    return true;
+}
+
+void PlcCore::FetchInputs(std::int64_t receivedQpc)
 {
     // Stage 11C.10:
     // Before qualification, keep legacy cache copies alive.
@@ -339,6 +370,8 @@ void PlcCore::FetchInputs()
             1ULL,
             std::memory_order_relaxed);
 
+        // The validated semantic/direct bridge reads the current PDO image.
+        m_ncReceivedPdoQpc.store(receivedQpc,std::memory_order_release);
         return;
     }
 
@@ -376,17 +409,17 @@ void PlcCore::FetchInputs()
             }
         }
     }
+    m_ncReceivedPdoQpc.store(receivedQpc,std::memory_order_release);
 }
 
-
-
-
-
-void PlcCore::SyncPhysicalToVirtual()
+bool PlcCore::SyncPhysicalToVirtual(std::uint64_t& receivedMs)
 {
+    // Latch before copying into the PLC bank. A packet arriving later in
+    // this PLC scan cannot retrospectively make an older input value fresh.
+    receivedMs=NCPlcTimeFromCounter(m_ncReceivedPdoQpc.load(std::memory_order_acquire));
     if (!g_PLC)
     {
-        return;
+        return false;
     }
 
 
@@ -586,7 +619,7 @@ void PlcCore::SyncPhysicalToVirtual()
                 1ULL,
                 std::memory_order_relaxed);
 
-            return;
+            return true;
         }
 
 
@@ -766,6 +799,7 @@ void PlcCore::SyncPhysicalToVirtual()
             1ULL,
             std::memory_order_relaxed);
     }
+    return directFallbackPass;
 }
 
 

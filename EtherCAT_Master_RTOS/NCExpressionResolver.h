@@ -13,7 +13,10 @@ enum class NCExpressionResolveError : std::uint8_t
     EXPRESSION_ERROR,
     INVALID_CODE_VALUE,
     INVALID_VARIABLE_INDEX,
-    INVALID_GOTO_TARGET
+    INVALID_GOTO_TARGET,
+    PLC_DATA_UNAVAILABLE,
+    PLC_VALUE_NOT_INTEGER,
+    PLC_VALUE_OUT_OF_RANGE
 };
 
 struct NCMacroAssignmentCommit
@@ -31,6 +34,12 @@ struct NCGotoDecision
 
 namespace NCExpressionResolver
 {
+    bool ResolvePlcWrite(const NCParsedBlock& parsed, MacroParser& evaluator,
+        std::int32_t& value, NCExpressionResolveError& error);
+
+    bool ResolvePlcWait(const NCParsedBlock& parsed, MacroParser& evaluator,
+        bool& done, NCExpressionResolveError& error);
+
     // 只讀 Macro 變數，將 Raw Expression 解析成既有 NCBlock。
     bool ResolveBlock(
         const NCParsedBlock& parsed,

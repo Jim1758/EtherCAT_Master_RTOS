@@ -30,7 +30,7 @@ namespace NCG76SphereCoordinates
 {
 using Point3=NCG76Sphere::Point3;
 using Point8=std::array<double,8U>;
-constexpr double MaximumMappingErrorMm=1.e-9;
+constexpr double MaximumMappingErrorMm=NCG76Sphere::CoordinateMappingToleranceMm;
 enum class Status : unsigned
 {
     Ok, InvalidSnapshot, UnsupportedUnits, UnsupportedAxisScope,

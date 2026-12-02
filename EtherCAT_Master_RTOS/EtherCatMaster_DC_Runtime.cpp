@@ -18972,7 +18972,7 @@ void RTAPI GlobalTimerHandler_PDO(void* nContext)
 
                             if (processDataValid)
                             {
-                                pMaster->m_Plc.FetchInputs();
+                                pMaster->m_Plc.FetchInputs(qpcDcAfterValid ? qpcDcAfter.QuadPart : -1LL);
                             }
 
 

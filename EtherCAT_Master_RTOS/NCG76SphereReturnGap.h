@@ -13,10 +13,28 @@ inline bool Cycle::ReturnGapEligible() const noexcept
 }
 inline bool Cycle::ProjectReturnLeg(const Leg& target,double& position,double& speed,double& acceleration) const noexcept
 {
-    if(!(target.length>0.0)||!std::isfinite(target.length)||target.circle!=leg_.circle)return false;
+    if(!Detail::Positive(target.length)||target.circle!=leg_.circle||target.growth!=leg_.growth)return false;
     const double metricBudget=8.0*(std::max)(LegCoordinateError(),request_.geometry.arithmeticErrorBoundMm);
     Point8 mapped{};Native6 ratio{};
-    if(target.circle){
+    if(target.growth){
+        // A single absolute arc station identifies both subcurves, including a
+        // reversed wash. A Cartesian crossing alone cannot authorize a join.
+        const double station=GrowthFractionAt(leg_,leg_.position);
+        const double interval=target.growthTo-target.growthFrom;
+        if(interval==0.0||!std::isfinite(station)||
+           station<(std::min)(target.growthFrom,target.growthTo)||
+           station>(std::max)(target.growthFrom,target.growthTo))return false;
+        if(target.growthFrom==leg_.growthFrom&&target.growthTo==leg_.growthTo&&target.length==leg_.length)
+            position=leg_.position;
+        else if(station==target.growthTo)position=target.length;
+        else position=((station-target.growthFrom)/interval)*target.length;
+        Point3 tangent{},curvature{};
+        if(!EvaluateGrowthLeg(ActiveLegGeometry(),target,position,mapped,tangent,curvature))return false;
+        for(unsigned a=0U;a<3U;++a)ratio[a]=tangent[a];
+        const double sign=(interval>0.0)==(leg_.growthTo>leg_.growthFrom)?1.0:-1.0;
+        speed=sign*leg_.speed;
+        acceleration=sign*leg_.accelerationNow;
+    }else if(target.circle){
         if(target.circleLayer!=leg_.circleLayer||target.center!=leg_.center)return false;
         const double sweep=target.circleEndAngle-target.circleStartAngle;
         const double liveSweep=leg_.circleEndAngle-leg_.circleStartAngle;
@@ -120,7 +138,7 @@ inline bool Cycle::TryReturnGapHandoff(const Input& input) noexcept
         if(!returnGapWork_.active){
             const bool axial=feedback_.phase==Phase::FlushReturn&&leg_.start==flushTop_&&leg_.end==flushWaypoint_;
             const bool radial=feedback_.phase==Phase::FlushFromCenter&&leg_.start==flushWaypoint_&&leg_.end==savedAnchor_;
-            if((!axial&&!radial)||leg_.circle)return true;
+            if((!axial&&!radial)||leg_.circle||leg_.growth)return true;
         }
         return BeginReturnGapMachining(input);
     }
@@ -166,8 +184,9 @@ inline bool Cycle::BeginReturnGapMachining(const Input& input) noexcept
     if(replacePath){
         path.flushAxisLimits=false;path.speedLimit=(std::min)(path.speedLimit,(std::min)(savedLeg_.speedLimit,request_.velocityCapMmS));
         const double circleBudget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
-        path.acceleration=path.circle?circleBudget:request_.accelerationMmS2;
-        path.deceleration=path.circle?circleBudget:request_.decelerationMmS2;
+        const bool curved=path.circle||path.growth;
+        path.acceleration=curved?circleBudget:request_.accelerationMmS2;
+        path.deceleration=curved?circleBudget:request_.decelerationMmS2;
         if(!LimitNativeLine(path))return false;
     }
     double position=0.0,speed=0.0,acceleration=0.0;
@@ -256,7 +275,10 @@ inline bool Cycle::StartReturnGapWashLeg(bool returning) noexcept
     const double feed=FlushFeed(role);
     Point8 endpoint=path.start;
     if(to==path.length)endpoint=path.end;
-    else if(path.circle){
+    else if(path.growth){
+        Point3 tangent{},curvature{};
+        if(!EvaluateGrowthLeg(ActiveLegGeometry(),path,to,endpoint,tangent,curvature))return false;
+    }else if(path.circle){
         Point3 tangent{},curvature{};
         const double angle=path.circleStartAngle+(path.circleEndAngle-path.circleStartAngle)*(to/path.length);
         if(!NCG76SphereRuntimeGeometry::CircleAt(ActiveLegGeometry(),path.circleLayer,angle,endpoint,tangent,curvature))return false;
@@ -266,6 +288,10 @@ inline bool Cycle::StartReturnGapWashLeg(bool returning) noexcept
     }
     if(returning)endpoint=returnGapWork_.workAnchor;
     if(!InsideTravel(endpoint))return false;
+    if(path.growth){
+        return StartFlushGrowth(ActiveLegGeometry(),GrowthFractionAt(path,from),
+            GrowthFractionAt(path,to),endpoint,phase,feed);
+    }
     if(!path.circle){
         Leg next{};if(!InitializeLine(endpoint,next))return false;
         Native6 ratio{};if(!NativeRatio(next,ratio))return false;
@@ -366,8 +392,8 @@ inline bool Cycle::CenterReturnWashRouteValid() const noexcept
         path.start==flushTop_&&path.end==flushWaypoint_;
     const bool radial=work.returnPhase==Phase::FlushFromCenter&&
         path.start==flushWaypoint_&&path.end==savedAnchor_;
-    return CenterReturnWashEnabled()&&(axis||radial)&&!path.circle&&
-        leg_.start==path.start&&leg_.end==path.end&&!leg_.circle&&
+    return CenterReturnWashEnabled()&&(axis||radial)&&!path.circle&&!path.growth&&
+        leg_.start==path.start&&leg_.end==path.end&&!leg_.circle&&!leg_.growth&&
         NCG76OrbitContour::Detail::SameFixed(flushTop_,output_.commandMCS)&&
         NCG76OrbitContour::Detail::SameFixed(flushWaypoint_,output_.commandMCS)&&
         InsideTravel(flushTop_)&&InsideTravel(flushWaypoint_)&&InsideTravel(output_.commandMCS);
@@ -573,8 +599,9 @@ inline void Cycle::ContinueReturnGapMachining(const Input& input) noexcept
     if(IsPhysicalOrbit(request_)&&request_.nominalFeedCapMmMin>0.0)
         next.speedLimit=(std::min)(next.speedLimit,request_.nominalFeedCapMmMin/60.0);
     const double circleBudget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
-    next.acceleration=next.circle?circleBudget:request_.accelerationMmS2;
-    next.deceleration=next.circle?circleBudget:request_.decelerationMmS2;
+    const bool curved=next.circle||next.growth;
+    next.acceleration=curved?circleBudget:request_.accelerationMmS2;
+    next.deceleration=curved?circleBudget:request_.decelerationMmS2;
     if(!LimitNativeLine(next)){Fail(Fault::Numeric);return;}
     next.speed=next.accelerationNow=0.0;next.approachProfile=false;
     returnGapWork_.pathLeg=next;returnGapWork_.returnPhase=returnPhase;
@@ -606,20 +633,22 @@ inline void Cycle::ContinueReturnGapPrevious(const Input& input) noexcept
     }
     Leg next=leg_;std::swap(next.start,next.end);
     if(next.circle)std::swap(next.circleStartAngle,next.circleEndAngle);
+    if(next.growth)std::swap(next.growthFrom,next.growthTo);
     next.position=next.length;next.speed=next.accelerationNow=0.0;next.approachProfile=false;
     const Phase role=EffectiveFlushRouteMode()==2U?Phase::FlushPathReturn:Phase::FlushReturn;
     // Reversing an outward construction must not accidentally inherit its
     // different E-code feed/ramp as the permanent return ceiling.
     next.speedLimit=(std::min)(FlushFeed(role)/60.0,request_.velocityCapMmS);
     Native6 native{};
-    if(!next.circle&&!NativeRatio(next,native)){Fail(Fault::Numeric);return;}
-    next.acceleration=FlushAcceleration(next.speedLimit,next.circle,next.circle?nullptr:&native);
-    next.deceleration=FlushDeceleration(next.speedLimit,next.circle,next.circle?nullptr:&native);
+    const bool curved=next.circle||next.growth;
+    if(!curved&&!NativeRatio(next,native)){Fail(Fault::Numeric);return;}
+    next.acceleration=FlushAcceleration(next.speedLimit,curved,curved?nullptr:&native);
+    next.deceleration=FlushDeceleration(next.speedLimit,curved,curved?nullptr:&native);
     if(returnGapWork_.active){
         next.flushAxisLimits=false;next.speedLimit=(std::min)(next.speedLimit,savedLeg_.speedLimit);
         const double circleBudget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
-        next.acceleration=next.circle?circleBudget:request_.accelerationMmS2;
-        next.deceleration=next.circle?circleBudget:request_.decelerationMmS2;
+        next.acceleration=curved?circleBudget:request_.accelerationMmS2;
+        next.deceleration=curved?circleBudget:request_.decelerationMmS2;
         if(!LimitNativeLine(next)){Fail(Fault::Numeric);return;}
         returnGapWork_.pathLeg=next;returnGapWork_.returnPhase=role;
         feedback_.phase=Phase::ReturnGapMachining;

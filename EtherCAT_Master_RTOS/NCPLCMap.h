@@ -37,7 +37,7 @@ namespace NCPLC
         // EDM280: C20 OFF protects manual JOG/INCH/MPG; ON bypasses valid SHORT only.
         constexpr int EDM_PROTECTION_BYPASS = 20;                  // EDM 加工保護暫時解除
         constexpr int MPG_MODE = 21;                               // MPG 手輪模式
-        constexpr int RESERVED_22 = 22;                            // 保留，Manual Frame 不使用 PLC 點位
+        constexpr int POSITIONING_DRY_RUN = 22;                   // Request positioning-only dry run.
         constexpr int FINE_JOG_MODE = 23;                          // Fine Continuous JOG
         constexpr int INCH_JOG_MODE = 24;                          // INCH 定距移動
 
@@ -180,8 +180,10 @@ namespace NCPLC
         // --------------------------------------------------------
 
         constexpr int SINGLE_BLOCK = 20;                           // Single Block Active
+        constexpr int POSITIONING_DRY_RUN_ACTIVE = 21;              // Latched positioning-only dry run.
         constexpr int OPTIONAL_STOP = 22;                          // Optional Stop Active
         constexpr int BLOCK_SKIP = 23;                             // Block Skip Active
+        constexpr int POSITIONING_DRY_RUN_SUPPORTED = 26;           // Core supports C22/S21.
 
 
         // --------------------------------------------------------

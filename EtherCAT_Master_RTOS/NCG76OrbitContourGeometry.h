@@ -20,18 +20,23 @@ using Point8=NCG76SphereCoordinates::Point8;
 using Geometry=NCG76SphereRuntimeGeometry::Geometry;
 constexpr unsigned Version=1U,NominalLegCount=25U,CoarseStride=4U;
 enum class TaperDepthStatus { Ok, Invalid, InsufficientDepth };
-// Program-space depth is perpendicular to the existing orbit plane. P11
-// retains G17 XY; the other taper modes use their authored target axis.
+inline bool UsesTargetAxis(unsigned modeP,bool physical,const Point3& start,const Point3& end) noexcept
+{
+    return NCG76Mode::IsTargetAxisMode(modeP)||
+        (modeP==11U&&physical&&(start[0]!=end[0]||start[1]!=end[1]));
+}
+// Program-space depth is measured perpendicular to the selected orbit plane.
 inline TaperDepthStatus EvaluateTaperDepth(unsigned modeP,const Point3& start,const Point3& end,
     double radius,unsigned taperMode,double angle,double& axialDepth,double& growDepth,
-    double& leadFraction) noexcept
+    double& leadFraction,bool physical=false) noexcept
 {
     axialDepth=growDepth=leadFraction=0.0;
     if(!NCG76Mode::IsTaper(modeP)||!NCG76TaperPolicy::ValidOptions(taperMode,angle)||
        !std::isfinite(radius)||radius<=0.0||(!NCG76Mode::IsVector(modeP)&&radius>NCG76::MaximumRadiusMm))return TaperDepthStatus::Invalid;
     Point3 delta{};
     for(unsigned a=0U;a<3U;++a){delta[a]=end[a]-start[a];if(!std::isfinite(delta[a]))return TaperDepthStatus::Invalid;}
-    axialDepth=modeP==11U?std::fabs(delta[2]):std::hypot(std::hypot(delta[0],delta[1]),delta[2]);
+    axialDepth=UsesTargetAxis(modeP,physical,start,end)?
+        std::hypot(std::hypot(delta[0],delta[1]),delta[2]):std::fabs(delta[2]);
     if(!std::isfinite(axialDepth))return TaperDepthStatus::Invalid;
     if(taperMode==0U){growDepth=axialDepth;return TaperDepthStatus::Ok;}
     constexpr double pi=3.141592653589793238462643383279502884;
@@ -46,20 +51,21 @@ inline TaperDepthStatus EvaluateTaperDepth(unsigned modeP,const Point3& start,co
 }
 inline bool ResolveTaperDepth(unsigned modeP,const Point3& start,const Point3& end,
     double radius,unsigned taperMode,double angle,double& axialDepth,double& growDepth,
-    double& leadFraction) noexcept
+    double& leadFraction,bool physical=false) noexcept
 {
-    return EvaluateTaperDepth(modeP,start,end,radius,taperMode,angle,axialDepth,growDepth,leadFraction)==TaperDepthStatus::Ok;
+    return EvaluateTaperDepth(modeP,start,end,radius,taperMode,angle,
+        axialDepth,growDepth,leadFraction,physical)==TaperDepthStatus::Ok;
 }
 inline bool ResolveTaperDepth(unsigned modeP,const Point8& start,const Point3& end,
     double radius,unsigned taperMode,double angle,double& axialDepth,double& growDepth,
-    double& leadFraction) noexcept
+    double& leadFraction,bool physical=false) noexcept
 {
     return ResolveTaperDepth(modeP,Point3{{start[0],start[1],start[2]}},end,radius,
-        taperMode,angle,axialDepth,growDepth,leadFraction);
+        taperMode,angle,axialDepth,growDepth,leadFraction,physical);
 }
 struct Descriptor
 {
-    NCG76::PlanInput source{};
+    NCG76::PlanInput source{}; // With zeroDepth, source.end is the authored direction vector.
     Point3 centerStartMCS{},centerEndMCS{},unitU{},unitV{};
     std::array<double,7U> coarsePrefix{};
     double nominalLengthMm=0.0,arithmeticErrorMm=0.0;
@@ -86,8 +92,8 @@ inline bool SameDescriptor(const Descriptor& a,const Descriptor& b) noexcept
         std::memcmp(&a.arithmeticErrorMm,&b.arithmeticErrorMm,sizeof(double))==0;
 }
 inline bool BuildTimedContour(unsigned modeP,const NCG76SphereCoordinates::FrozenFrame&,const Point3&,
-    double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,Geometry&,unsigned polygonSides,
-    unsigned taperMode,double taperAngleDeg,double radialLayerStepMm) noexcept;
+    double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,Geometry&,unsigned polygonSides=0U,
+    unsigned taperMode=0U,double taperAngleDeg=0.0,double radialLayerStepMm=0.05,bool zeroDepth=false) noexcept;
 inline bool BuildTimedFixedRadius(unsigned modeP,const NCG76SphereCoordinates::FrozenFrame&,const Point3&,
     double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,Geometry&,unsigned polygonSides=0U) noexcept;
 inline bool BuildTimedTaper(unsigned modeP,const NCG76SphereCoordinates::FrozenFrame&,const Point3&,
@@ -131,6 +137,7 @@ inline unsigned ModeP(const Geometry&) noexcept;
 inline unsigned NominalLegCountFor(const Geometry&) noexcept;
 inline unsigned NominalCoarseStride(const Geometry&) noexcept;
 inline bool IsExpansionContour(const Geometry&) noexcept;
+inline bool IsZeroDepthExpansion(const Geometry&) noexcept;
 inline bool IsFixedRadiusContour(const Geometry&) noexcept;
 inline bool IsAngleTaperContour(const Geometry&) noexcept;
 inline bool HasTaperLead(const Geometry&) noexcept;

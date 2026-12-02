@@ -82,6 +82,9 @@ namespace NCGCodeSemantics
             // ---------------------------------------------------------
             // Primary motion / machine actions
             // ---------------------------------------------------------
+        case 33: // Nonmodal coordinated lead EDM.
+        case 34: // Nonmodal XYZC screw positioning with short protection.
+        case 35: // Nonmodal XYZC screw positioning.
         case 80: // Native-direction edge finding owns P/J/K/A/L/F.
         case 76: // P11 bounded growing-orbit cycle; no modal-motion inheritance.
             descriptor = MakeDescriptor(code, NCGCodeModalGroup::NONE,

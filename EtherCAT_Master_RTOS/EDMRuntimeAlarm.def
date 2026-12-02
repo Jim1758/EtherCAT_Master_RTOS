@@ -187,3 +187,5 @@ EDM_ALARM(RT_FLUSH_AXIS_BUDGET, 4385, 3021, "排渣直線缺少可用的加速�
 EDM_ALARM(RT_CONTOUR_CENTER, 4386, 3021, "無法由煞停後的搖動位置取得排渣中心", "Could not obtain the flush center from the stopped orbit position")
 EDM_ALARM(RT_HOLD_CAPTURE, 4387, 3021, "無法在目前搖動位置建立 HOLD 的退回路徑", "Could not capture a HOLD retreat at the current orbit position")
 EDM_ALARM(RT_RETURN_ADVANCE, 4388, 3021, "排渣返回的 GAP 進退路段無法繼續插補", "Could not advance the GAP-controlled flush return leg")
+EDM_ALARM(RT_SPINDLE_STOP_REQUAL, 4389, 3021, "放電與旋轉主軸通訊恢復後等待軸組停穩逾時", "Timed out qualifying stopped EDM and spindle axes after PDO recovery")
+EDM_ALARM(RT_SPINDLE_SPEED_REQUAL, 4390, 3021, "放電等待通訊恢復後主軸轉速與加工軸停穩確認逾時", "Timed out qualifying spindle speed and parked EDM axes after PDO recovery")

@@ -10,6 +10,8 @@
 // R remains program radius and K remains the legacy contour angle in degrees.
 // Physical P11..P17 use block-local I0 (legacy) or I1 (specified taper),
 // defaulting to I1 A45. A is measured from the local orbit plane.
+// P21..P27 use I1 for zero-depth expansion. In this mode authoredXYZ stores
+// the resolved plane direction, including the default -Z when XYZ is omitted.
 // J is a block-local quadrant digit set; omitted/J0 means the full contour.
 // Native radius/travel/frame limits belong to the separate geometry builder.
 namespace NCG76TimedP11Source
@@ -32,6 +34,7 @@ struct Words
     // Canonical legacy options are 0/0; specified options carry the angle.
     unsigned taperMode=0U;
     double taperAngleDeg=0.0;
+    bool zeroDepth=false;
     bool explicitB=false,inheritedB=false;
     NCG76SphereSource::ModalB inheritedBSource{};
     bool valid=false;
@@ -67,7 +70,10 @@ inline Status Decode(const NCParsedBlock& parsed,const NCBlock& resolved,
     for(int i=0;i<NC_MAX_M_CODES_PER_BLOCK;++i)if(literal.mCode[i]!=frozen.mCode[i])return Status::InvalidSource;
     if(!NCMachiningTimePolicy::ExactIntegerLiteral(parsed.gExpressions[0],76U)||
        !NCMachiningTimePolicy::ExactIntegerLiteral(parsed.expression('P'),static_cast<unsigned>(frozen.val('P'))))return Status::NonLiteral;
-    if(!frozen.has('R')||!(frozen.has('X')||frozen.has('Y')||frozen.has('Z')))return Status::UnsupportedBlock;
+    NCG76ExpansionPolicy::Options expansion{};
+    if(!NCG76ExpansionPolicy::Resolve(frozen,expansion))return Status::InvalidProcessOption;
+    if(!frozen.has('R')||(!expansion.zeroDepth&&!(frozen.has('X')||frozen.has('Y')||frozen.has('Z'))))
+        return Status::UnsupportedBlock;
     const double maximumFeedMmMin=physicalInput?NCG76Sphere::MaximumNativeFeedMmMin:NCG76::MaximumFeedMmMin;
     if(!(frozen.val('R')>0.0)||(frozen.has('F')&&(!std::isfinite(frozen.val('F'))||
        frozen.val('F')<=0.0||frozen.val('F')>maximumFeedMmMin))||
@@ -79,7 +85,8 @@ inline Status Decode(const NCParsedBlock& parsed,const NCBlock& resolved,
     if(!explicitB&&!NCG76SphereSource::ValidModalB(modal))return Status::UnresolvedModalB;
     if(!explicitB&&!NCG76Mode::ContourRetreatAllowed(modal.value,physicalInput))return Status::InvalidProcessOption;
     Words candidate{};
-    if(!NCG76TaperPolicy::Resolve(frozen.val('P'),physicalInput,frozen.has('I'),frozen.val('I'),
+    const bool hasTaperMode=frozen.has('I')&&!NCG76ExpansionPolicy::Applies(frozen.val('P'));
+    if(!NCG76TaperPolicy::Resolve(frozen.val('P'),physicalInput,hasTaperMode,frozen.val('I'),
         frozen.has('A'),frozen.val('A'),candidate.taperMode,candidate.taperAngleDeg))return Status::InvalidProcessOption;
     if(!NCG76QuadrantPolicy::Resolve(frozen.val('P'),physicalInput,frozen.has('J'),frozen.val('J'),
         candidate.quadrantMask))return Status::InvalidProcessOption;
@@ -88,6 +95,8 @@ inline Status Decode(const NCParsedBlock& parsed,const NCBlock& resolved,
         const char address=static_cast<char>('X'+axis);
         if(frozen.has(address)){candidate.targetMask|=1U<<axis;candidate.authoredXYZ[axis]=frozen.val(address);}
     }
+    candidate.zeroDepth=expansion.zeroDepth;
+    if(candidate.zeroDepth)candidate.authoredXYZ=expansion.direction;
     candidate.polygonSides=NCMachiningTimePolicy::PolygonMode(frozen.val('P'))?static_cast<unsigned>(frozen.val('Q')):0U;
     candidate.radiusProgramMm=frozen.val('R');
     candidate.contourAngleDeg=frozen.has('K')?frozen.val('K'):0.0;

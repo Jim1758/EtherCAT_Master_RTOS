@@ -1846,7 +1846,7 @@ bool CoordinateManager::SetWCS(int gCode, NCManager* nc, bool reportAlarm)
     if (calculatedIndex != currentWCSIndex &&
         !GuardCoordinateMutation("WCS_SELECT", nc, reportAlarm)) return false;
     currentWCSIndex = calculatedIndex;
-    nc->MacroSys.SetVar('$', 14, static_cast<double>(gCode));
+    nc->MacroSys.SetSysVar(14, static_cast<double>(gCode));
     return true;
 }
 
@@ -2332,6 +2332,11 @@ void CoordinateManager::UpdateActualMCS(const double* newMCS, const double* unwr
 
 // 🌟 1. 核心公式：算回最簡單的 絕對座標 = 機械座標 - EXT - 表格偏移
 void CoordinateManager::GetActualWCS(double* outWCS) const {
+    GetWCSFromActualSample(actualMCS, actualUnwrappedMCS, outWCS);
+}
+
+void CoordinateManager::GetWCSFromActualSample(const double* sampleMCS, const double* sampleUnwrapped, double* outWCS) const
+{
     if (m_translationFrozen || ((IsFixedPlanarRotationActive() || IsScaleMirrorActive() || isPolarCoordinateActive) && IsTranslationModeSupported()))
     {
         NCTranslationSnapshot source{};
@@ -2346,20 +2351,20 @@ void CoordinateManager::GetActualWCS(double* outWCS) const {
         if (m_translationFrozen && source.axisIdentity.eccentricEnabled == 1U &&
             source.toolLengthMode != 49)
         {
-            // actualMCS may wrap at a configured modulo other than 360 degrees.
+            // sampleMCS may wrap at a configured modulo other than 360 degrees.
             // Frozen role and unwrapped physical angle own the signed-H inverse.
             const unsigned role = source.axisIdentity.electrodeAxisPlusOne;
             if (role == 0U || role > 8U || !TryCoordinateEccentricInverse(source,
-                actualMCS, actualUnwrappedMCS[role - 1U], outWCS))
+                sampleMCS, sampleUnwrapped[role - 1U], outWCS))
                 for (unsigned axis = 0U; axis < 8U; ++axis)
                     outWCS[axis] = (std::numeric_limits<double>::quiet_NaN)();
         }
-        else NCTranslationInversePoint(source, actualMCS, outWCS);
+        else NCTranslationInversePoint(source, sampleMCS, outWCS);
         return;
     }
     // 1. 複製一份真實的物理機械座標
     double tempMCS[8];
-    for (int i = 0; i < 8; i++) tempMCS[i] = actualMCS[i];
+    for (int i = 0; i < 8; i++) tempMCS[i] = sampleMCS[i];
 
     // ==========================================================
     // 🌟 2. 逆矩陣運算：把「歪掉的實體座標」轉回「方正的邏輯座標」
@@ -2394,9 +2399,9 @@ void CoordinateManager::GetActualWCS(double* outWCS) const {
         R[2][2] = cb * cc;
 
         // 計算距離旋轉圓心的位移 (Delta)
-        double dx = actualMCS[0] - rotationCenterMCS[0];
-        double dy = actualMCS[1] - rotationCenterMCS[1];
-        double dz = actualMCS[2] - rotationCenterMCS[2];
+        double dx = sampleMCS[0] - rotationCenterMCS[0];
+        double dy = sampleMCS[1] - rotationCenterMCS[1];
+        double dz = sampleMCS[2] - rotationCenterMCS[2];
 
         // 矩陣乘法，但注意這裡是 [col][row] 轉置相乘 (等於逆旋轉)！
         tempMCS[0] = rotationCenterMCS[0] + (R[0][0] * dx + R[1][0] * dy + R[2][0] * dz);
@@ -2411,7 +2416,7 @@ void CoordinateManager::GetActualWCS(double* outWCS) const {
         double wcsOffset = m_WCSTable[currentWCSIndex][i];
 
         // 🌟 傳入 EtherCAT 讀回來的真實 C 軸物理角度
-        double toolOffset = GetActiveToolOffset(i, GetElectrodeRotationAngleMCS(actualUnwrappedMCS));
+        double toolOffset = GetActiveToolOffset(i, GetElectrodeRotationAngleMCS(sampleUnwrapped));
 
         double workOffset = GetActiveWorkOffset(i);
 
@@ -2728,7 +2733,7 @@ void  CoordinateManager::Set_G90G91(int value, NCManager* nc)//設定90絕對模
     {
         if (!isAbsoluteMode && !GuardCoordinateMutation("G90", nc)) return;
         isAbsoluteMode = true;
-        nc->MacroSys.SetVar('$', 3, 90);
+        nc->MacroSys.SetSysVar(3, 90);
 
     }
     if (value == 91)
@@ -2737,7 +2742,7 @@ void  CoordinateManager::Set_G90G91(int value, NCManager* nc)//設定90絕對模
         { RejectCoordinateMutation("G91", "POLAR_ACTIVE", nc, true); return; }
         if (isAbsoluteMode && !GuardCoordinateMutation("G91", nc)) return;
         isAbsoluteMode = false;
-        nc->MacroSys.SetVar('$', 3, 91);
+        nc->MacroSys.SetSysVar(3, 91);
     }
 }
 
@@ -2789,7 +2794,7 @@ void CoordinateManager::SetToolLengthCompensation(int gCode, int hCode, NCManage
         !GuardCoordinateMutation("TOOL_LENGTH", nc)) return;
     toolLengthMode = gCode;
     currentHCode = hCode;
-    if (nc) nc->MacroSys.SetVar('$', 8, static_cast<double>(gCode));
+    if (nc) nc->MacroSys.SetSysVar(8, static_cast<double>(gCode));
 }
 
 void CoordinateManager::CancelToolLengthCompensation(NCManager* nc)
@@ -2801,7 +2806,7 @@ void CoordinateManager::CancelToolLengthCompensation(NCManager* nc)
 
 
     // 更新系統巨集變數 (群組 8 的狀態改為 49)
-    if (nc) nc->MacroSys.SetVar('$', 8, 49.0);
+    if (nc) nc->MacroSys.SetSysVar(8, 49.0);
 }
 
 // 🌟 核心：算出「現在這個軸」要補償多少距離？
@@ -3068,7 +3073,7 @@ void CoordinateManager::SetActivePlane(int gCode, NCManager* nc)
 
         // 更新系統巨集變數 (群組 2)
         if (nc) {
-            nc->MacroSys.SetVar('$', 2, (double)gCode);
+            nc->MacroSys.SetSysVar(2, (double)gCode);
         }
     }
 }
@@ -3125,14 +3130,14 @@ void CoordinateManager::SetG68Rotation(const double* centerPos, const bool* hasA
             return;
         }
         // A staged commit selected this frame before the normal modal setter.
-        if (nc) nc->MacroSys.SetVar('$', 16, 68.0);
+        if (nc) nc->MacroSys.SetSysVar(16, 68.0);
         return;
     }
     if (!GuardCoordinateMutation("G68", nc)) return;
     isG68Active = true;
     g68Angle = angle;
     for (unsigned axis = 0U; axis < 3U; ++axis) g68CenterWCS[axis] = proposedCenter[axis];
-    if (nc) nc->MacroSys.SetVar('$', 16, 68.0);
+    if (nc) nc->MacroSys.SetSysVar(16, 68.0);
     RtPrintf("[G68] 2D Rotation ON. Plane:%d, CenterUV:(%.3f, %.3f), Angle:%.3f\n",
         activePlane, g68CenterWCS[plane.u], g68CenterWCS[plane.v], g68Angle);
 }
@@ -3145,7 +3150,7 @@ void CoordinateManager::CancelG68Rotation(NCManager* nc)
     isG68Active = false;
     g68Angle = 0.0;
     for (unsigned axis = 0U; axis < 3U; ++axis) g68CenterWCS[axis] = 0.0;
-    if (nc) nc->MacroSys.SetVar('$', 16, 69.0);
+    if (nc) nc->MacroSys.SetSysVar(16, 69.0);
     RtPrintf("[G69] 2D Rotation OFF.\n");
 }
 
@@ -3186,7 +3191,7 @@ void CoordinateManager::SetScaling(const double* centerPos, const bool* hasAxis,
     isScalingActive = true;
     scaleFactor = factor;
     for (unsigned axis = 0U; axis < 8U; ++axis) scalingCenterWCS[axis] = center[axis];
-    if (nc) nc->MacroSys.SetVar('$', 11, 51.0);
+    if (nc) nc->MacroSys.SetSysVar(11, 51.0);
 }
 
 void CoordinateManager::CancelScaling(NCManager* nc)
@@ -3200,7 +3205,7 @@ void CoordinateManager::CancelScaling(NCManager* nc)
     isScalingActive = false;
     scaleFactor = 1.0;
     for (unsigned axis = 0U; axis < 8U; ++axis) scalingCenterWCS[axis] = 0.0;
-    if (nc) nc->MacroSys.SetVar('$', 11, 50.0);
+    if (nc) nc->MacroSys.SetSysVar(11, 50.0);
 }
 
 void CoordinateManager::SetMirror(const double* mirrorPos, const bool* hasAxis, NCManager* nc)
@@ -3263,7 +3268,7 @@ void CoordinateManager::SetPolarCoordinate(NCManager* nc)
     }
     else if (!GuardCoordinateMutation("G16", nc)) return;
     isPolarCoordinateActive = true;
-    if (nc) nc->MacroSys.SetVar('$', 17, 16.0);
+    if (nc) nc->MacroSys.SetSysVar(17, 16.0);
     RtPrintf("[G16] Polar endpoint notation ON (plane=%d, G90).\n", activePlane);
 }
 
@@ -3273,7 +3278,7 @@ void CoordinateManager::CancelPolarCoordinate(NCManager* nc)
     if (m_translationFrozen && !m_translationResetBypass && !IsTranslationRunCurrent())
     { RejectCoordinateMutation("G15", "SOURCE_CHANGED", nc, true); return; }
     isPolarCoordinateActive = false;
-    if (nc) nc->MacroSys.SetVar('$', 17, 15.0);
+    if (nc) nc->MacroSys.SetSysVar(17, 15.0);
     RtPrintf("[G15] Polar endpoint notation OFF.\n");
 }
 
@@ -3294,7 +3299,7 @@ void CoordinateManager::SetToolRadiusCompensation(int gCode, int dCode, NCManage
     { RejectCoordinateMutation("TOOL_RADIUS", "SOURCE_CHANGED", nc, true); return; }
     toolRadiusMode = gCode;
     currentDCode = dCode;
-    if (nc) nc->MacroSys.SetVar('$', 7, static_cast<double>(gCode));
+    if (nc) nc->MacroSys.SetSysVar(7, static_cast<double>(gCode));
     // Keep RT diagnostics on the existing integer-only bit-pattern protocol.
     // The target RtPrintf did not consume %.9f as a floating-point argument.
     const double radiusMM = GetActiveToolRadius();
@@ -3312,7 +3317,7 @@ void CoordinateManager::CancelToolRadiusCompensation(NCManager* nc)
     { RejectCoordinateMutation("G40", "SOURCE_CHANGED", nc, true); return; }
     toolRadiusMode = 40;
     currentDCode = 0;
-    if (nc) nc->MacroSys.SetVar('$', 7, 40.0);
+    if (nc) nc->MacroSys.SetSysVar(7, 40.0);
     RtPrintf("[G40] Tool Radius Comp OFF.\n");
 }
 
@@ -3340,7 +3345,7 @@ void CoordinateManager::SetToolNumber(int tCode, NCManager* nc)
     // (選配) 如果需要將 T 碼狀態寫入巨集變數或觸發狀態廣播
     if (nc) {
         // 例如更新系統巨集變數
-        nc->MacroSys.SetVar('$', 48, (double)tCode);
+        nc->MacroSys.SetSysVar(48, (double)tCode);
     }
 
     //DEBUG_PRINT("[Coordinate] Tool Number Updated: T%d\n", currentTCode);
@@ -3354,7 +3359,7 @@ void CoordinateManager::SetWorkpieceNumber(int num, NCManager* nc)
     // (選配) 如果你有需要，也可以在這裡直接即時更新 $49
     if (nc)
     {
-        nc->MacroSys.SetVar('$', 49, (double)num);
+        nc->MacroSys.SetSysVar(49, (double)num);
     }
 
     // DEBUG_PRINT("[Coordinate] Independent Workpiece Number Updated: %d\n", currentWorkpieceNum);
@@ -3393,13 +3398,13 @@ void CoordinateManager::SetUnitMode(int gCode, NCManager* nc)
     if (gCode == 20) {
         if (!isInchMode && !GuardCoordinateMutation("G20", nc)) return;
         isInchMode = true;
-        if (nc) nc->MacroSys.SetVar('$', 6, 20.0); // 更新群組 6 巨集變數
+        if (nc) nc->MacroSys.SetSysVar(6, 20.0); // 更新群組 6 巨集變數
         // RtPrintf("[G20] Inch Mode Active.\n");
     }
     else if (gCode == 21) {
         if (isInchMode && !GuardCoordinateMutation("G21", nc)) return;
         isInchMode = false;
-        if (nc) nc->MacroSys.SetVar('$', 6, 21.0);
+        if (nc) nc->MacroSys.SetSysVar(6, 21.0);
         // RtPrintf("[G21] Metric Mode Active.\n");
     }
 }

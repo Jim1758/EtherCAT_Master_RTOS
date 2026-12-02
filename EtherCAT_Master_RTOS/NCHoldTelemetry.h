@@ -60,7 +60,7 @@ inline bool Valid(const Image& image) noexcept {
        (image.capabilities&~KnownCapabilities)!=0U||
        (image.inspectionAxisMask!=0U&&image.inspectionAxisMask!=7U))return false;
     if(image.runtimeSupported&&image.currentSourceG!=1U&&image.currentSourceG!=2U&&
-       image.currentSourceG!=3U&&image.currentSourceG!=76U)return false;
+       image.currentSourceG!=3U&&image.currentSourceG!=33U&&image.currentSourceG!=76U)return false;
     if(image.canJog&&(!image.runtimeSupported||!(image.capabilities&InspectionXYZ)||
        image.inspectionAxisMask!=7U||(image.phase!=Phase::Held&&image.phase!=Phase::ManualJog)))return false;
     if(image.canResume&&(!image.runtimeSupported||!(image.capabilities&CurrentParentRecovery)||

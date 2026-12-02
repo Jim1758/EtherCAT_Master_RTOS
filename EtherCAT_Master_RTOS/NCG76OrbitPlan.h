@@ -86,6 +86,7 @@ struct PlanInput
     double shapeAngleDeg = 0.0; // K: local orbit orientation; center path is unchanged.
     unsigned polygonSides = 0U; // Literal Q for polygon modes (P06/07/16/17/26/27); otherwise zero.
     bool targetAxis = false; // Internal sealed-lane opt-in; no additional NC word.
+    bool zeroDepth = false; // Timed P2x only. The stored end is its authored direction.
     // These slots are idle in timed native contours. Descriptor::taperMode
     // gives them angle-taper semantics without changing the fixed bank ABI.
     double& TaperLeadFraction() noexcept {return heightMm;}
@@ -192,7 +193,7 @@ inline bool SameInput(const PlanInput& a, const PlanInput& b) noexcept
         a.flushMode == b.flushMode && a.heightMm == b.heightMm &&
         a.centerReturnFeedMmMin == b.centerReturnFeedMmMin &&
         std::memcmp(&a.shapeAngleDeg,&b.shapeAngleDeg,sizeof(double)) == 0 &&
-        a.polygonSides == b.polygonSides && a.targetAxis == b.targetAxis;
+        a.polygonSides == b.polygonSides && a.targetAxis == b.targetAxis && a.zeroDepth == b.zeroDepth;
 }
 inline Point3 RotateOrbit(const Point3& orbit, double angleDeg) noexcept
 {
@@ -211,10 +212,8 @@ struct OrbitBasis
     Point3 u{{1.0,0.0,0.0}}, v{{0.0,1.0,0.0}};
     bool programXY = true;
 };
-inline bool BuildOrbitBasis(const PlanInput& in, const Point3& delta, OrbitBasis& out) noexcept
+inline bool UnitDirection(const Point3& delta, Point3& output) noexcept
 {
-    out = OrbitBasis{};
-    if (!in.targetAxis) return true;
     // Normalize after scaling, so a finite nonzero direction does not need
     // squared lengths that can overflow or underflow. Zero has no target axis.
     if (!FinitePoint(delta)) return false;
@@ -225,6 +224,15 @@ inline bool BuildOrbitBasis(const PlanInput& in, const Point3& delta, OrbitBasis
     const double length = std::hypot(std::hypot(n[0],n[1]),n[2]);
     if (!Finite(length) || !(length > 0.0)) return false;
     for (unsigned j = 0U; j < 3U; ++j) n[j] /= length;
+    output = n;
+    return true;
+}
+inline bool BuildOrbitBasis(const PlanInput& in, const Point3& delta, OrbitBasis& out) noexcept
+{
+    out = OrbitBasis{};
+    if (!in.targetAxis) return true;
+    Point3 n{};
+    if (!UnitDirection(delta,n)) return false;
     // A plane is undirected: choose positive Z, then positive Y, then X.
     // This convention preserves the old K/winding for both +Z and -Z travel.
     // The hemisphere boundary is a deterministic per-block orientation seam;
@@ -287,8 +295,10 @@ inline bool Append(ProgramPlan& p, const Endpoint& point, bool flush) noexcept
 }
 inline bool ValidInput(const PlanInput& in, Point3& delta, double& coordinateScale,
     bool allowTargetAxisRetained = false, double maximumFeedMmMin = MaximumFeedMmMin,
-    bool enforceLegacyCenterTravelLimit = true, bool enforceLegacyRadiusLimit = true) noexcept
+    bool enforceLegacyCenterTravelLimit = true, bool enforceLegacyRadiusLimit = true,
+    bool allowZeroCenterTravel = false) noexcept
 {
+    if(in.zeroDepth&&(!allowZeroCenterTravel||!in.targetAxis||in.start!=in.end))return false;
     if (!FinitePoint(in.start) || !FinitePoint(in.end) ||
         !Finite(in.radiusMm) || !(in.radiusMm > 0.0) || (enforceLegacyRadiusLimit && in.radiusMm > MaximumRadiusMm) ||
         !Finite(maximumFeedMmMin) || !Finite(in.feedMmMin) || !(in.feedMmMin > 0.0) || in.feedMmMin > maximumFeedMmMin ||
@@ -321,7 +331,7 @@ inline bool ValidInput(const PlanInput& in, Point3& delta, double& coordinateSca
         coordinateScale = (std::max)(coordinateScale,(std::max)(std::fabs(low),std::fabs(high)));
     }
     return Finite(travel) && (!enforceLegacyCenterTravelLimit || travel <= MaximumCenterTravelMm) &&
-        (!in.targetAxis || travel > 0.0);
+        (!in.targetAxis || travel > 0.0 || in.zeroDepth);
 }
 } // namespace Detail
 

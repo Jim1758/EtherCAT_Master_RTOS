@@ -24,8 +24,6 @@ inline bool NormalizeLegacyField(std::uint32_t schemaVersion, std::uint32_t prof
         minimum = 10000000LL; maximum = 100000000LL; break;
     case 13U: semantic = "DecelerationDistance"; unit = "mm";
         maximum = 100000000LL; break;
-    case 14U: semantic = "SlowRetractDistance"; unit = "mm";
-        maximum = 100000000LL; break;
     case 19U: semantic = "LargeAreaMachiningSpeed"; unit = "%";
         minimum = 1000000LL; maximum = 100000000LL; break;
     case 20U: semantic = "LargeAreaFlushDistance"; unit = "mm";

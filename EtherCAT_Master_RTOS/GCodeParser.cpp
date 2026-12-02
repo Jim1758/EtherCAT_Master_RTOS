@@ -1,5 +1,6 @@
 ﻿#include "GCodeParser.h"
 #include "MacroParser.h"
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -28,6 +29,51 @@ namespace
             ++i;
         }
         return true;
+    }
+
+    // Record each literal operand once. This is syntax validation only.
+    bool CollectPlcReads(const std::string& expression, NCParsedBlock& block)
+    {
+        std::size_t offset = 0;
+        while ((offset = expression.find("PLC", offset)) != std::string::npos)
+        {
+            const char* end = expression.c_str() + offset;
+            NCPlcAddress address;
+            if (!TryParseNCPlcAddress(end, address))
+            {
+                block.error = NCParseError::INVALID_PLC_ADDRESS;
+                return false;
+            }
+            const auto sameAddress = [address](NCPlcAddress other)
+            {
+                return address.bank == other.bank && address.index == other.index;
+            };
+            if (std::none_of(block.plcReads.begin(), block.plcReads.end(), sameAddress))
+                block.plcReads.push_back(address);
+            offset = static_cast<std::size_t>(end - expression.c_str());
+        }
+        if (!MacroParser::IsValidSyntax(expression))
+        {
+            block.error = NCParseError::INVALID_PLC_EXPRESSION;
+            return false;
+        }
+        return true;
+    }
+
+    bool TryParsePlcTimeout(const std::string& text, std::size_t offset, std::uint32_t& ms)
+    {
+        if (offset >= text.size()) return false;
+        std::uint32_t result = 0U;
+        for (; offset < text.size(); ++offset)
+        {
+            const char c = text[offset];
+            if (c < '0' || c > '9') return false;
+            const unsigned digit = static_cast<unsigned>(c - '0');
+            if (result > (UINT32_MAX - digit) / 10U) return false;
+            result = 10U * result + digit;
+        }
+        ms = result;
+        return result != 0U;
     }
 
     bool IsVariablePrefix(char value) noexcept
@@ -392,7 +438,9 @@ NCParsedBlock GCodeParser::ParseLine(
 {
     NCParsedBlock block{};
     std::string clean;
-    if (!CleanGCodeSourceLine(line, clean))
+    const bool cleanSource = CleanGCodeSourceLine(line, clean);
+    block.hasPlcSyntax = clean.find("PLC") != std::string::npos;
+    if (!cleanSource)
     {
         block.error = NCParseError::UNBALANCED_DELIMITER;
         return block;
@@ -500,12 +548,55 @@ NCParsedBlock GCodeParser::ParseLine(
         position = i;
     }
 
+    if (block.expression('N').find("PLC") != std::string::npos)
+    {
+        block.error = NCParseError::INVALID_PLC_STATEMENT;
+        return block;
+    }
     if (position >= clean.size())
     {
         return block;
     }
 
     const std::string statement = clean.substr(position);
+    if (StartsWith(statement, 0U, "PLCWAIT"))
+    {
+        const std::size_t start = 7U;
+        const auto timeout = FindTopLevelKeyword(statement, "TIMEOUT", start);
+        if (start >= statement.size() || statement[start] != '[' ||
+            timeout == std::string::npos || timeout <= start + 1U || statement[timeout - 1U] != ']' ||
+            !TryParsePlcTimeout(statement, timeout + 7U, block.plcTimeoutMs))
+        {
+            block.error = NCParseError::INVALID_PLC_STATEMENT;
+            return block;
+        }
+        block.controlType = NCParsedControlType::PLC_WAIT;
+        block.isEmpty = false;
+        block.dependsOnMacroState = true;
+        block.plcExpression = statement.substr(start, timeout - start);
+        if (CollectPlcReads(block.plcExpression, block) && block.plcReads.empty())
+            block.error = NCParseError::INVALID_PLC_STATEMENT;
+        return block;
+    }
+    if (StartsWith(statement, 0U, "PLC"))
+    {
+        const char* end = statement.c_str();
+        if (!TryParseNCPlcAddress(end, block.plcDestination))
+            block.error = NCParseError::INVALID_PLC_ADDRESS;
+        else if (*end != '=' || end[1] == '=' || !end[1])
+            block.error = NCParseError::INVALID_PLC_STATEMENT;
+        else if (block.plcDestination.bank != NCPlcBank::R && block.plcDestination.bank != NCPlcBank::DR)
+            block.error = NCParseError::PLC_READ_ONLY;
+        else
+        {
+            block.controlType = NCParsedControlType::PLC_WRITE;
+            block.isEmpty = false;
+            block.dependsOnMacroState = true;
+            block.plcExpression = end + 1;
+            CollectPlcReads(block.plcExpression, block);
+        }
+        return block;
+    }
 
     // 純 Macro Assignment。只保存語法，不執行。
     if (!statement.empty() && IsVariablePrefix(statement[0]))
@@ -530,6 +621,14 @@ NCParsedBlock GCodeParser::ParseLine(
             block.assignment.prefix = statement[0];
             block.assignment.indexExpression = indexExpression;
             block.assignment.valueExpression = valueExpression;
+            if (indexExpression.find("PLC") != std::string::npos)
+                block.error = NCParseError::INVALID_PLC_STATEMENT;
+            else if (valueExpression.find("PLC") != std::string::npos)
+            {
+                if (!MacroParser::IsValidSyntax(indexExpression))
+                    block.error = NCParseError::INVALID_PLC_EXPRESSION;
+                else CollectPlcReads(valueExpression, block);
+            }
             block.isEmpty = false;
             return block;
         }
@@ -561,6 +660,14 @@ NCParsedBlock GCodeParser::ParseLine(
         block.dependsOnMacroState = true;
         block.gotoStatement.conditional = true;
         block.gotoStatement.conditionExpression = condition;
+        if (target.find("PLC") != std::string::npos)
+            block.error = NCParseError::INVALID_PLC_STATEMENT;
+        else if (condition.find("PLC") != std::string::npos)
+        {
+            if (!MacroParser::IsValidSyntax(target))
+                block.error = NCParseError::INVALID_PLC_EXPRESSION;
+            else CollectPlcReads(condition, block);
+        }
         block.gotoStatement.targetExpression = target;
         block.isEmpty = false;
         return block;
@@ -578,6 +685,8 @@ NCParsedBlock GCodeParser::ParseLine(
         block.controlType = NCParsedControlType::GOTO;
         block.dependsOnMacroState = true;
         block.gotoStatement.conditional = false;
+        if (target.find("PLC") != std::string::npos)
+            block.error = NCParseError::INVALID_PLC_STATEMENT;
         block.gotoStatement.targetExpression = target;
         block.isEmpty = false;
         return block;
@@ -586,6 +695,13 @@ NCParsedBlock GCodeParser::ParseLine(
     if (FindTopLevelKeyword(statement, "GOTO", 0u) != std::string::npos)
     {
         block.error = NCParseError::INVALID_GOTO;
+        return block;
+    }
+
+    // Keep PLC samples at explicit program-control boundaries only.
+    if (statement.find("PLC") != std::string::npos)
+    {
+        block.error = NCParseError::INVALID_PLC_STATEMENT;
         return block;
     }
 

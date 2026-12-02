@@ -25,6 +25,9 @@ int EtherCatMaster::StartPLCRuntime()
 
 
 
+    if (!m_Plc.ConfigureNCPlcExchange(GlobalConfig::GetInstance().ParameterDir))
+        RtPrintf("[NC-PLC] NC exchange disabled; check boot mapping/configuration.\n");
+
     HANDLE& hTimer_PLC = m_hPlcTimer;// 用來存放計時器的 Handle
     LARGE_INTEGER liPeriod_PLC;
     liPeriod_PLC.QuadPart = 10000; // 1ms

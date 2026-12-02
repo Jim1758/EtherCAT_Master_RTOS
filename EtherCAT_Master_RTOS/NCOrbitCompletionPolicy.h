@@ -27,9 +27,7 @@ inline bool Requests(const NCParsedBlock& block) noexcept
     return block.has('P')&&NCMachiningTimePolicy::LiteralNumber(block.expression('P'),mode)&&SupportedMode(mode);
 }
 inline bool AllowedAddress(char a,double p) noexcept
-{return a=='N'||a=='P'||a=='R'||a=='K'||a=='F'||a=='B'||a=='X'||a=='Y'||a=='Z'||a=='D'||a=='H'||a=='L'||
-    (a=='J'&&NCG76QuadrantPolicy::Applies(p))||
-    (a=='Q'&&Polygon(p))||(NCG76TaperPolicy::Applies(p)&&(a=='I'||a=='A'));}
+{return NCMachiningTimePolicy::AllowedAddress(76,a,p);}
 inline bool Decode(const NCParsedBlock& parsed,const NCBlock& block,std::uint32_t& output,bool physicalInput=false) noexcept
 {
     output=0U;NCBlock literal{};

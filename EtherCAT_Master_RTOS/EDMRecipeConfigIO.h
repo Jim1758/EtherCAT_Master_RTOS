@@ -475,12 +475,18 @@ namespace EDMRecipeConfigIO
                 if (!Number(reader, columns.values[1], UINT16_MAX, value, "StageId", true)) return false;
                 stage.id = static_cast<std::uint16_t>(value);
                 for (const auto& existing : field.stages) if (existing.id == stage.id) return reader.Reject(Error::Duplicate, "StageId");
-                if (!FieldValue(reader, columns.values[2], field, stage.value, "Value")) return false;
+                // Mixed installations can have the new disabled field definition
+                // paired with historical stages whose bounds are no longer known.
+                if (!field.enabled && EDMRecipe::IsReservedConditionField(catalog, field.id)) {
+                    if (!Value(reader, columns.values[2], stage.value, "Value")) return false;
+                } else if (!FieldValue(reader, columns.values[2], field, stage.value, "Value")) return false;
                 field.stages.push_back(stage);
             }
             if (!End(reader)) return false;
-            for (auto& field : catalog.fields)
-                std::sort(field.stages.begin(), field.stages.end(), [](const EDMRecipe::Stage& a, const EDMRecipe::Stage& b) { return a.id < b.id; });
+            for (auto& field : catalog.fields) {
+                if (!field.enabled && EDMRecipe::IsReservedConditionField(catalog, field.id)) field.stages.clear();
+                else std::sort(field.stages.begin(), field.stages.end(), [](const EDMRecipe::Stage& a, const EDMRecipe::Stage& b) { return a.id < b.id; });
+            }
             const auto retryOptIn=EDMOrbitCompletionRetryOptIn::Read(directory,catalog);
             if(retryOptIn==EDMOrbitCompletionRetryOptIn::State::Invalid)
                 return Fail(d,Error::Profile,EDMOrbitCompletionRetryOptIn::Filename,0U,"RETRY_OPT_IN");
@@ -632,7 +638,11 @@ namespace EDMRecipeConfigIO
                         (void)EDMSpecialGapGainDefinition::DefaultCell(field,cell);
                         continue;
                     }
-                    if (!field.enabled) {
+                    // A newer reserved definition may be used with a COND file
+                    // from an older installation. Only these two disabled IDs
+                    // accept a legacy token without its original units/stages.
+                    const bool retiredToken = !field.enabled && EDMRecipe::IsReservedConditionField(catalog, field.id);
+                    if (!field.enabled && !retiredToken) {
                         // Before the first explicit opt-in, only the exact former
                         // disabled zero-only field may contain a literal V:0.
                         if(catalog.schemaVersion==2U&&catalog.profileId==1U&&
@@ -643,21 +653,26 @@ namespace EDMRecipeConfigIO
                         }
                         return reader.Reject(Error::Profile,"DISABLED_FIELD");
                     }
+                    const auto readCellValue = [&](const char* text, const char* key) {
+                        return retiredToken ? Value(reader, text, cell.value, key) :
+                            FieldValue(reader, text, field, cell.value, key);
+                    };
                     if (token[0] == 'V' && token[1] == ':') {
                         cell.kind = EDMRecipe::CellKind::Direct;
-                        if (!FieldValue(reader, token + 2, field, cell.value, "CellValue")) return false;
+                        if (!readCellValue(token + 2, "CellValue")) return false;
                     } else if (token[0] == 'S' && token[1] == ':') {
                         char* custom = std::strchr(token + 2, ':');
                         if (custom != nullptr) {
                             if (std::strncmp(custom, ":V:", 3U) != 0) return reader.Reject(Error::Format, "CellOverride");
                             *custom = '\0'; cell.overridePresent = true;
-                            if (!FieldValue(reader, custom + 3, field, cell.value, "CellOverride")) return false;
+                            if (!readCellValue(custom + 3, "CellOverride")) return false;
                         }
                         std::uint64_t id = 0ULL; if (!Number(reader, token + 2, UINT16_MAX, id, "CellStage", true)) return false;
-                        bool found = false; for (const auto& stage : field.stages) if (stage.id == id) { found = true; break; }
-                        if (!found) return reader.Reject(Error::Reference, "CellStage");
+                        if (!retiredToken && EDMRecipe::Detail::StageIndex(field, static_cast<std::uint16_t>(id)) == field.stages.size())
+                            return reader.Reject(Error::Reference, "CellStage");
                         cell.kind = EDMRecipe::CellKind::Stage; cell.stageId = static_cast<std::uint16_t>(id);
                     } else return reader.Reject(Error::Format, "CellMode");
+                    if (retiredToken) cell = EDMRecipe::Cell{};
                 }
             }
             matches = true; return End(reader);
@@ -830,6 +845,7 @@ namespace EDMRecipeConfigIO
             } else if (!Detail::ReadConditions(base, *candidate, diagnostic)) return false;
             if(!FinalizeOrbitRetryCompatibility(base,*candidate,diagnostic)||
                !FinalizeSpecialGapGainCompatibility(base,*candidate,diagnostic))return false;
+            EDMRecipe::RetireConditionFields(*candidate);
             result = std::move(candidate);
             diagnostic = Diagnostic{};
             return true;

@@ -229,7 +229,7 @@ private:
 enum class Operation : std::uint8_t
 {
     Unspecified = 0, G00 = 1, G07 = 7, G28 = 28, G30 = 30,
-    G32 = 32, G53 = 53, G161 = 161, Jog = 240, Inch = 241, Mpg = 242
+    G32 = 32, G34 = 34, G35 = 35, G53 = 53, G161 = 161, Jog = 240, Inch = 241, Mpg = 242
 };
 
 enum class Response : std::uint8_t
@@ -245,19 +245,19 @@ inline bool IsManual(Operation operation) noexcept
 inline bool IsProtectedPositioning(Operation operation) noexcept
 {
     return operation == Operation::G00 || operation == Operation::G07 || operation == Operation::G28 ||
-        operation == Operation::G30 || operation == Operation::G53;
+        operation == Operation::G30 || operation == Operation::G34 || operation == Operation::G53;
 }
 
 // C20 ON bypasses only a qualified SHORT for manual movement. It never makes
 // stale/missing/changed physical-source evidence valid and never bypasses NC.
-// G32/G161 retain forced-target behavior on a valid short. No new policy is
+// G32/G35/G161 retain forced-target behavior on a valid short. No new policy is
 // invented for Unspecified/other process motion; callers preserve their guards.
 inline Response Evaluate(Operation operation, const Snapshot& snapshot, bool manualC20Bypass) noexcept
 {
     // Existing EDM process/other motion keeps its own source-validity guards.
-    // Forced-target G32/G161 bypass only a valid SHORT, never source invalidity.
+    // Forced-target G32/G35/G161 bypass only a valid SHORT, never source invalidity.
     const bool scoped = IsManual(operation) || IsProtectedPositioning(operation) ||
-        operation == Operation::G32 || operation == Operation::G161;
+        operation == Operation::G32 || operation == Operation::G35 || operation == Operation::G161;
     if (!scoped) return Response::Continue;
     if (!snapshot.valid) return Response::InvalidSource;
     if (!snapshot.shortActive) return Response::Continue;

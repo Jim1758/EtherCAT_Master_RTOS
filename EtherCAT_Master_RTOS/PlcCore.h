@@ -35,10 +35,11 @@ public:
 
     // 🌟 2. 自動掃描硬體並建立 IO 對映表 (啟動時呼叫)
     void AutoMapIO();
+    bool ConfigureNCPlcExchange(const std::string& parameterDir) const;
 
     // 🌟 3. 核心橋接 API (在 1ms 中斷裡呼叫)
-    void FetchInputs();           // [重要新增] 將硬體 Rx 拷貝到影子記憶體
-    void SyncPhysicalToVirtual(); // 實體影子記憶體 -> PLC (I點 / DR暫存器)
+    void FetchInputs(std::int64_t receivedQpc);           // [重要新增] 將硬體 Rx 拷貝到影子記憶體
+    bool SyncPhysicalToVirtual(std::uint64_t& receivedMs); // 實體影子記憶體 -> PLC (I點 / DR暫存器)
     void SyncVirtualToPhysical(); // PLC (O點) -> 實體影子記憶體
     void FlushOutputs();          // 實體影子記憶體 -> 硬體 Tx
 
@@ -242,6 +243,8 @@ public:
 
 
 private:
+    bool m_ncAutoMapReady = false;
+    std::atomic<std::int64_t> m_ncReceivedPdoQpc{0};
     std::vector<ENI_GenericIO>* m_pIo = nullptr;
     std::vector<ENI_AnalogModule>* m_pAd = nullptr;
 

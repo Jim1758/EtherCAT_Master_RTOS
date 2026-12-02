@@ -1,5 +1,7 @@
 #include "NCManager.h"
 #include "NCSpindleSource.h"
+#include "NCG33Source.h"
+#include "EDMManualGapZConfig.h"
 #include "NCRotarySpindle.h"
 #include "NCSpindleDispatch.h"
 #include "MotionCore_RotarySpindle.h"
@@ -286,6 +288,21 @@ bool NCManager::ValidateRotarySpindleParsedScopeSameThread(const NCParsedBlock& 
     RejectRotarySpindleSameThread("SPINDLE_XYZ_PROGRAM_SCOPE",line);return false;
 }
 
+bool NCManager::GetEDMConcurrentSpindleMaskSameThread(unsigned& mask) const noexcept
+{
+    mask=0U;
+    if(!m_rotarySpindle.active)return !m_motion.IsRotarySpindleSessionClaimed();
+    const auto& run=m_rotarySpindle;
+    if(!run.concurrentEDM||!run.rtBegun||run.broker.CurrentState()!=SpindleState::Run||
+       run.authority.cacheGeneration!=GetBaseProgramCache().GetGeneration()||
+       run.authority.scope.runToken!=m_pathCoreLiveBookkeeping.currentRunToken)return false;
+    unsigned expected=0U;
+    for(const auto& spindle:run.config)if(spindle.enabled)expected|=1U<<spindle.axisSlot;
+    const auto actual=m_motion.GetRotarySpindleConcurrentAxisMask(m_motion.GetCurrentExecutionEpoch(),m_programMotionLease);
+    if(!expected||actual!=expected)return false;
+    mask=actual;return true;
+}
+
 bool NCManager::IsRotarySpindleXYZProgramSameThread() const noexcept
 {return m_rotarySpindle.active&&m_rotarySpindle.concurrentXYZ;}
 
@@ -314,6 +331,14 @@ bool NCManager::ValidateRotarySpindleSourceSameThread(const NCBlock& block,
         if(!source)RejectRotarySpindleSameThread("SPINDLE_SCOPE_SOURCE",sourceLineNumber);return false;}
     if(m_rotarySpindle.active&&source&&!SpindleResolvedRow(source->parsedBlock,block)){
         RejectRotarySpindleSameThread("SPINDLE_RESOLVED_SCOPE",sourceLineNumber);return false;}
+    if(m_rotarySpindle.active&&m_rotarySpindle.concurrentEDM&&source&&sourcePC>=m_rotarySpindle.firstEDMPC){
+        const auto kind=NCSpindleSource::ClassifyProgramRow(source->parsedBlock);
+        if((kind==NCSpindleSource::ProgramRowKind::EDMProcess||kind==NCSpindleSource::ProgramRowKind::XYZFeed)&&
+           (!EDM382::Current().enabled||!EDM382::Valid(EDM382::Current())||!IsEDM171AirGrantCurrentSameThread(true)||
+            !(IsEDMProcessPathCandidateSameThread(block)||IsG76SphereBlock(block)))){
+            RejectRotarySpindleSameThread("PHYSICAL_EDM_SOURCE_GRANT",sourceLineNumber,AlarmManager::EDM_ADMIT_GRANT);return false;
+        }
+    }
     const bool reserved=NCSpindleSource::HasReservedM(block)||(source&&NCSpindleSource::HasReservedM(source->parsedBlock));
     const bool speedOnly=NCSpindleSource::IsStandaloneSpeed(block)||(source&&NCSpindleSource::IsStandaloneSpeed(source->parsedBlock));
     if(!reserved&&!speedOnly)return true;
@@ -393,10 +418,14 @@ bool NCManager::ValidateRotarySpindleBlockSameThread(const NCBlock& block,int so
     }
     // Bound the NC-owner preflight and reject every unsupported later row
     // before the first spindle command can reach RT. The only concurrent
-    // positional vocabulary is explicit literal XYZ G01 with 0 < F <= 100.
+    // routes require either an exact ordinary XYZ feed or a physical M00 grant.
     const auto& program=GetBaseProgramCache();
     if(program.Size()>256U){RejectRotarySpindleSameThread("SPINDLE_PROGRAM_LIMIT_256",sourceLineNumber);return false;}
-    bool concurrentXYZ=false,executionStarted=false;
+    bool concurrentXYZ=false,executionStarted=false,edmSuffix=false,concurrentEDM=false,edmSetup=false,ordinaryXYZ=false;
+    unsigned referencedSpindles=0U,positionalSlots=0U;
+    int edmStopPC=-1;
+    std::array<int,8U> firstPositionLine{};
+    const auto configReceipt=SpindleConfigReceipt(config);
     for(std::size_t i=0;i<program.Size();++i){const auto* row=program.TryGetLine(static_cast<int>(i));
         if (row && row->rangeMarker.IsValid()) continue;
         if(!row||!SpindleProgramRow(row->parsedBlock)){
@@ -405,11 +434,69 @@ bool NCManager::ValidateRotarySpindleBlockSameThread(const NCBlock& block,int so
         // Selector changes may drain or replace the native frame/Epoch. Keep
         // them in the program prefix, before either positional or spindle
         // execution, so the full restricted run retains one admitted scope.
-        if(kind==NCSpindleSource::ProgramRowKind::Setup&&executionStarted){
+        if((kind==NCSpindleSource::ProgramRowKind::Setup||kind==NCSpindleSource::ProgramRowKind::EDMSetup)&&executionStarted){
             RejectRotarySpindleSameThread("SPINDLE_SETUP_REQUIRES_PREFIX",row->sourceLineNumber);return false;}
-        concurrentXYZ=concurrentXYZ||kind==NCSpindleSource::ProgramRowKind::XYZFeed;
-        executionStarted=executionStarted||kind==NCSpindleSource::ProgramRowKind::XYZFeed||
-            kind==NCSpindleSource::ProgramRowKind::Spindle;
+        const bool xyz=kind==NCSpindleSource::ProgramRowKind::XYZFeed;
+        const bool process=kind==NCSpindleSource::ProgramRowKind::EDMProcess;
+        edmSetup=edmSetup||kind==NCSpindleSource::ProgramRowKind::EDMSetup;
+        if(!edmSuffix&&kind==NCSpindleSource::ProgramRowKind::Control&&EDM382::Current().enabled&&
+           EDM382::Valid(EDM382::Current())){
+            int m=-1;
+            if(NCSpindleSource::Detail::Integer(row->parsedBlock.mExpressions[0],m)&&m==0&&
+               IsEDM171AirProgramSameThread(static_cast<int>(i)+1)){
+                edmSuffix=true;edmStopPC=static_cast<int>(i);
+            }
+        }
+        if(process&&!edmSuffix){
+            // Lookahead may have rejected the suffix at a later G33. Attribute
+            // its first literal error to the authored line before spinning.
+            for(std::size_t j=i;j<program.Size();++j){
+                const auto* candidate=program.TryGetLine(static_cast<int>(j));
+                NCBlock literal{};
+                if(!candidate||!NCPreparedBlockQueueShadow::TryBuildLiteralBlock(candidate->parsedBlock,literal)||
+                   !literal.hasG||literal.gCode!=33)continue;
+                if(const int alarm=NCG33Source::LiteralAlarm(candidate->parsedBlock,literal)){
+                    RejectRotarySpindleSameThread("G33_LITERAL",candidate->sourceLineNumber,alarm);return false;
+                }
+            }
+            RejectRotarySpindleSameThread("PHYSICAL_EDM_PROGRAM_M00_REQUIRED",row->sourceLineNumber,AlarmManager::EDM_ADMIT_GRANT);return false;
+        }
+        ordinaryXYZ=ordinaryXYZ||(xyz&&!edmSuffix);
+        if((process||xyz)&&edmSuffix){
+            concurrentEDM=true;
+            NCBlock literal{};
+            if(!NCPreparedBlockQueueShadow::TryBuildLiteralBlock(row->parsedBlock,literal)){
+                RejectRotarySpindleSameThread("EDM_LITERAL_REQUIRED",row->sourceLineNumber);return false;
+            }
+            for(unsigned slot=3U;slot<8U;++slot){
+                const char address=m_axisNames[slot];
+                if((address=='C'||address=='U'||address=='V')&&literal.has(address)){
+                    positionalSlots|=1U<<slot;
+                    if(!firstPositionLine[slot])firstPositionLine[slot]=row->sourceLineNumber;
+                }
+            }
+            if(literal.gCode==33){
+                const double q=literal.has('Q')?literal.val('Q'):1.0;
+                if(q<1.0||q>3.0||std::floor(q)!=q){
+                    RejectRotarySpindleSameThread("G33_ROTARY_SELECTOR",row->sourceLineNumber,AlarmManager::EDM_G33_SELECTOR);return false;
+                }
+                const char address="CUV"[static_cast<unsigned>(q)-1U];
+                bool found=false;
+                for(unsigned slot=3U;slot<6U;++slot)if(m_axisNames[slot]==address){
+                    const auto& axis=m_motion.GetAxisContext(static_cast<int>(slot));
+                    if(!axis.isExist)continue;
+                    if(found||(axis.axisType!=AxisType::ROTARY&&axis.axisType!=AxisType::ROTARY_CONTINUOUS)){
+                        RejectRotarySpindleSameThread("G33_POSITIONAL_ROTARY_TYPE",row->sourceLineNumber,AlarmManager::EDM_G33_AXIS_TYPE);return false;
+                    }
+                    found=true;positionalSlots|=1U<<slot;
+                    if(!firstPositionLine[slot])firstPositionLine[slot]=row->sourceLineNumber;
+                }
+                if(!found){RejectRotarySpindleSameThread("G33_POSITIONAL_ROTARY_UNAVAILABLE",row->sourceLineNumber,
+                    AlarmManager::EDM_G33_AXIS_MISSING);return false;}
+            }
+        }
+        concurrentXYZ=concurrentXYZ||xyz||process;
+        executionStarted=executionStarted||process||xyz||kind==NCSpindleSource::ProgramRowKind::Spindle;
         if(NCSpindleSource::HasReservedM(row->parsedBlock)){
             NCSpindleSource::Words request{};
             if(NCSpindleSource::Decode(row->parsedBlock,request)!=NCSpindleSource::Status::Ok){
@@ -417,19 +504,41 @@ bool NCManager::ValidateRotarySpindleBlockSameThread(const NCBlock& block,int so
             // Validate every future S/map before this run can claim an axis.
             // An over-cap S is rejected unchanged, never reduced to the cap.
             if(!admitWords(request,row->sourceLineNumber))return false;
+            referencedSpindles|=1U<<request.spindle;
+        }
+    }
+    if(concurrentEDM&&edmStopPC>=0&&sourcePC>edmStopPC&&!IsEDM171AirGrantCurrentSameThread(true)){
+        RejectRotarySpindleSameThread("PHYSICAL_EDM_M00_GRANT_CHANGED",sourceLineNumber,AlarmManager::EDM_ADMIT_GRANT);return false;
+    }
+    if(edmSetup&&!concurrentEDM){
+        RejectRotarySpindleSameThread("PHYSICAL_EDM_PROGRAM_M00_REQUIRED",sourceLineNumber);return false;
+    }
+    // Only referenced logical spindles own an actuator. An enabled but unused
+    // U/C/V slot may be positional (e.g. G33 on C with M13 on U).
+    if(concurrentEDM){
+        const auto& frame=CoordSys.GetTranslationSnapshot();
+        if(frame.axisIdentity.eccentricEnabled==1U&&frame.toolLengthMode!=49){
+            positionalSlots|=1U<<3U; // Current compensated pose depends on C.
+            if(!firstPositionLine[3])firstPositionLine[3]=sourceLineNumber;
+        }
+    }
+    if(concurrentEDM)for(unsigned i=0U;i<NCRotarySpindle::Count;++i){
+        if(!(referencedSpindles&(1U<<i)))config[i].enabled=false;
+        else if(positionalSlots&(1U<<config[i].axisSlot)){
+            RejectRotarySpindleSameThread("EDM_AXIS_ALREADY_ASSIGNED_TO_SPINDLE",firstPositionLine[config[i].axisSlot],
+                AlarmManager::EDM_ADMIT_SPINDLE_AXIS_CONFLICT);return false;
         }
     }
     if(concurrentXYZ){
-        // Match the native XYZ frame's existing type vocabulary before any
-        // spindle claims an axis. Continuous-type auxiliary axes have no
-        // native XYZ frame contract in this phase; pure spindle runs retain
-        // their existing ROTARY_CONTINUOUS support.
+        // Ordinary XYZ uses its older positional frame. A physical EDM parent
+        // independently validates rotary degrees and supports continuous axes.
         for(unsigned i=0U;i<8U;++i){const auto& axis=m_motion.GetAxisContext(static_cast<int>(i));
             if(i<3U&&(!axis.isExist||axis.axisIndex!=static_cast<int>(i)||
                 axis.axisType!=AxisType::LINEAR||m_axisNames[i]!="XYZ"[i])){
                 RejectRotarySpindleSameThread("XYZ_FEED_AXIS_IDENTITY_UNSUPPORTED",sourceLineNumber);return false;
             }
-            if(i>=3U&&axis.isExist&&axis.axisType!=AxisType::LINEAR&&axis.axisType!=AxisType::ROTARY){
+            if(i>=3U&&axis.isExist&&axis.axisType!=AxisType::LINEAR&&axis.axisType!=AxisType::ROTARY&&
+               !(concurrentEDM&&!ordinaryXYZ&&axis.axisType==AxisType::ROTARY_CONTINUOUS)){
                 RejectRotarySpindleSameThread("XYZ_FEED_AXIS_TYPE_UNSUPPORTED",sourceLineNumber);return false;
             }
         }
@@ -438,8 +547,9 @@ bool NCManager::ValidateRotarySpindleBlockSameThread(const NCBlock& block,int so
             if(slot<3U||slot>5U){
                 RejectRotarySpindleSameThread("XYZ_SPINDLE_AXIS_REQUIRES_CUV",sourceLineNumber);return false;
             }
-            if(m_axisNames[slot]!="CUV"[slot-3U]||
-                m_motion.GetAxisContext(static_cast<int>(slot)).axisType!=AxisType::ROTARY){
+            const auto type=m_motion.GetAxisContext(static_cast<int>(slot)).axisType;
+            if(m_axisNames[slot]!="CUV"[slot-3U]||(type!=AxisType::ROTARY&&
+                !(concurrentEDM&&!ordinaryXYZ&&type==AxisType::ROTARY_CONTINUOUS))){
                 RejectRotarySpindleSameThread("XYZ_FEED_AXIS_IDENTITY_UNSUPPORTED",sourceLineNumber);return false;
             }
         }
@@ -452,16 +562,17 @@ bool NCManager::ValidateRotarySpindleBlockSameThread(const NCBlock& block,int so
     authority.scope.epoch=m_motion.GetCurrentExecutionEpoch();authority.scope.ownerGeneration=m_programMotionLease.generation;
     authority.cacheIdentity=static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&GetBaseProgramCache()));
     authority.cacheGeneration=program.GetGeneration();authority.configGeneration=m_rotarySpindleParameterGeneration;
-    authority.configReceipt=SpindleConfigReceipt(config);authority.memoryProgram=authority.autoOwner=true;
+    authority.configReceipt=configReceipt;authority.memoryProgram=authority.autoOwner=true;
     if(m_rotarySpindle.broker.Begin(authority,config,m_startDiagnosticRequests,concurrentXYZ)!=NCSpindleDispatch::Status::Ok){
         RejectRotarySpindleSameThread("SPINDLE_PREVIOUS_SESSION_PENDING",sourceLineNumber);return false;}
     m_rotarySpindle.authority=authority;m_rotarySpindle.config=config;m_rotarySpindle.submitted={};
     m_rotarySpindle.active=true;m_rotarySpindle.rtBegun=false;m_rotarySpindle.concurrentXYZ=concurrentXYZ;
+    m_rotarySpindle.concurrentEDM=concurrentEDM;m_rotarySpindle.firstEDMPC=concurrentEDM?edmStopPC+1:-1;
     m_rotarySpindle.waitActive=m_rotarySpindle.waitComplete=m_rotarySpindle.resumeReadyPending=false;
     m_rotarySpindle.firstFaultLogged=false;m_rotarySpindle.progressLogCount=0U;
     m_rotarySpindle.plcFeedbackTick=0ULL;m_rotarySpindle.plcLogCount=0U;
     m_rotarySpindle.diagnosticLastMs=SpindleDiagnosticMilliseconds();
-    RtPrintf("[SPINDLE] build=EDM295 event=PROGRAM_SCOPE concurrentXYZ=%u allowed=G01_XYZ spindleAxes=CUV dischargeCommand=NONE\n",concurrentXYZ?1U:0U);
+    RtPrintf("[SPINDLE] event=PROGRAM_SCOPE concurrentXYZ=%u physicalEDM=%u logicalSpindles=0x%X positionalRotarySlots=0x%X\n",concurrentXYZ?1U:0U,concurrentEDM?1U:0U,referencedSpindles,positionalSlots);
     PrintSpindleCapabilities(m_rotarySpindleParameters,m_motion,"NC_ACCEPT",sourceLineNumber);
     return true;
 }
@@ -591,6 +702,8 @@ void NCManager::CancelRotarySpindleSameThread(SpindleState state,const char* rea
         return;
     }
     m_rotarySpindle.resumeReadyPending=false;
+    m_rotarySpindle.edmResumeSession=m_rotarySpindle.edmResumeHold=m_rotarySpindle.edmResumeStart=0ULL;
+    m_rotarySpindle.edmResumeIssued=false;
     const auto previous=m_rotarySpindle.broker.CurrentState();
     if(previous==state)return;
     if(m_rotarySpindle.lifecycleSequence==(std::numeric_limits<std::uint64_t>::max)()){
@@ -632,13 +745,24 @@ bool NCManager::TryResumeRotarySpindleSameThread() noexcept
     ServiceRotarySpindleSameThread();
     if(!m_rotarySpindle.active)return true;
     if(m_state!=NCState::HOLD||AlarmManager::GetInstance().HasAlarm()||!IsRotarySpindleScopeCurrentSameThread())return true;
-    if(m_rotarySpindle.concurrentXYZ&&!IsRotarySpindleXYZHoldReadySameThread()){
+    const bool edmParent=m_rotarySpindle.concurrentEDM&&m_g76Sphere->active;
+    if(edmParent)ServiceG76SphereSameThread();
+    if(edmParent?!IsConcurrentEDMParentHeldSameThread():
+       m_rotarySpindle.concurrentXYZ&&!IsRotarySpindleXYZHoldReadySameThread()){
         (void)m_rotarySpindle.broker.ConsumeStart(m_rotarySpindle.authority,m_startDiagnosticRequests);
         return true;
     }
     const auto result=m_rotarySpindle.broker.TryResume(m_rotarySpindle.authority,m_startDiagnosticRequests);
-    if(result==NCSpindleDispatch::Status::Ok&&!PublishRotarySpindleRequestsSameThread())
-        RejectRotarySpindleSameThread("SPINDLE_RESUME_SUBMIT",0,AlarmManager::PATH_EXECUTION_NOT_READY);
+    if(result==NCSpindleDispatch::Status::Ok){
+        if(edmParent){
+            m_rotarySpindle.edmResumeSession=m_g76Sphere->session;
+            m_rotarySpindle.edmResumeHold=m_g76Sphere->holdSequence;
+            m_rotarySpindle.edmResumeStart=m_startDiagnosticRequests;
+            m_rotarySpindle.edmResumeIssued=false;
+        }
+        if(!PublishRotarySpindleRequestsSameThread())
+            RejectRotarySpindleSameThread("SPINDLE_RESUME_SUBMIT",0,AlarmManager::PATH_EXECUTION_NOT_READY);
+    }
     // Premature START is consumed by the broker; it never becomes a queued resume.
     return true;
 }
@@ -657,7 +781,10 @@ void NCManager::ServiceRotarySpindleSameThread() noexcept
     else if(!TerminalSpindleState(state)&&(!IsRotarySpindleScopeCurrentSameThread()||
         (m_state!=NCState::RUN&&m_state!=NCState::HOLD))){
         RejectRotarySpindleSameThread("SPINDLE_AUTHORITY_CHANGED",0,AlarmManager::PATH_EXECUTION_NOT_READY);return;}
-    else if(m_state==NCState::HOLD&&state==SpindleState::Run&&!m_rotarySpindle.resumeReadyPending)(void)TryHoldRotarySpindleSameThread();
+    else if(m_state==NCState::HOLD&&state==SpindleState::Run&&!m_rotarySpindle.resumeReadyPending){
+        if(!TryHoldRotarySpindleSameThread()&&m_rotarySpindle.concurrentEDM&&m_g76Sphere->active)
+            (void)TryHoldG76SphereSameThread();
+    }
     if(!m_rotarySpindle.active||!m_rotarySpindle.rtBegun)return;
     state=m_rotarySpindle.broker.CurrentState();
     if(!PublishRotarySpindleRequestsSameThread()&&!TerminalSpindleState(state)){
@@ -723,6 +850,30 @@ void NCManager::ServiceRotarySpindleSameThread() noexcept
     if(m_rotarySpindle.resumeReadyPending){
         if(!IsRotarySpindleScopeCurrentSameThread()||AlarmManager::GetInstance().HasAlarm()){
             CancelRotarySpindleSameThread(SpindleState::AuthorityLost,"RESUME_AUTHORITY");return;}
+        if(m_rotarySpindle.edmResumeSession){
+            auto& spindle=m_rotarySpindle;
+            const auto& parent=*m_g76Sphere;
+            if(!parent.active||spindle.edmResumeSession!=parent.session||spindle.edmResumeHold!=parent.holdSequence||
+               !IsRotarySpindleXYZResumeReadySameThread()){
+                CancelRotarySpindleSameThread(SpindleState::Hold,"EDM_START_SUPERSEDED");return;
+            }
+            if(!spindle.edmResumeIssued){
+                if(!IsConcurrentEDMParentHeldSameThread()){
+                    CancelRotarySpindleSameThread(SpindleState::Hold,"EDM_HELD_PROOF_CHANGED");return;
+                }
+                spindle.edmResumeIssued=true;
+                (void)TryResumeG76SphereSameThread(spindle.edmResumeStart);
+            }else if(parent.feedback.terminal&&parent.feedback.completed){
+                // A BUSY alarm reservation can defer a stopped-parent commit;
+                // retry only this commit, never the operator's motion request.
+                (void)CommitConcurrentEDMResumeSameThread();
+            }
+            // Only the EDM parent's exact restored/terminal receipt may commit
+            // both lanes to RUN. Requalification consumes this operator edge.
+            if(spindle.resumeReadyPending&&!parent.resumePending&&!(parent.feedback.terminal&&parent.feedback.completed))
+                CancelRotarySpindleSameThread(SpindleState::Hold,"EDM_FRESH_START_REQUIRED");
+            return;
+        }
         if(m_rotarySpindle.concurrentXYZ){
             // Spindles have reached their saved targets, but NC remains HOLD.
             // The ordinary XYZ stop/alarm admission transaction supplies its

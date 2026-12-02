@@ -1,5 +1,7 @@
 ﻿#pragma once
 #include "NC_Types.h"
+#include "NCPlcOperand.h"
+#include <vector>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -27,14 +29,20 @@ enum class NCParseError : std::uint8_t
     ORPHAN_VALUE,
     UNBALANCED_DELIMITER,
     INVALID_ASSIGNMENT,
-    INVALID_GOTO
+    INVALID_GOTO,
+    INVALID_PLC_ADDRESS,
+    PLC_READ_ONLY,
+    INVALID_PLC_STATEMENT,
+    INVALID_PLC_EXPRESSION
 };
 
 enum class NCParsedControlType : std::uint8_t
 {
     NONE = 0,
     ASSIGNMENT,
-    GOTO
+    GOTO,
+    PLC_WRITE,
+    PLC_WAIT
 };
 
 struct NCParsedAssignment
@@ -55,6 +63,8 @@ struct NCParsedBlock
 {
     bool isEmpty = true;
     bool isBlockSkip = false;
+    // Includes malformed PLC controls so LOAD can reject them before replacing the active image.
+    bool hasPlcSyntax = false;
 
     // 任一 G/M/Address Expression 含 #/@/$ 時設為 true。
     // NCManager 會把這種 Block 當成 Program Commit Barrier，確保
@@ -76,6 +86,11 @@ struct NCParsedBlock
     NCParsedControlType controlType = NCParsedControlType::NONE;
     NCParsedAssignment assignment{};
     NCParsedGoto gotoStatement{};
+    // Immutable LOAD metadata. PLC values are acquired only during execution.
+    std::vector<NCPlcAddress> plcReads;
+    NCPlcAddress plcDestination{};
+    std::string plcExpression;
+    std::uint32_t plcTimeoutMs = 0U;
 
     bool has(char letter) const noexcept
     {

@@ -17,7 +17,9 @@ namespace
             error =
                 macroError == MacroEvalError::VARIABLE_INDEX_OUT_OF_RANGE
                 ? NCExpressionResolveError::INVALID_VARIABLE_INDEX
-                : NCExpressionResolveError::EXPRESSION_ERROR;
+                : macroError == MacroEvalError::PLC_DATA_UNAVAILABLE
+                    ? NCExpressionResolveError::PLC_DATA_UNAVAILABLE
+                    : NCExpressionResolveError::EXPRESSION_ERROR;
             return false;
         }
         return true;
@@ -52,6 +54,46 @@ namespace
 
 namespace NCExpressionResolver
 {
+    bool ResolvePlcWrite(const NCParsedBlock& parsed, MacroParser& evaluator,
+        std::int32_t& value, NCExpressionResolveError& error)
+    {
+        error = NCExpressionResolveError::NONE;
+        if (parsed.error != NCParseError::NONE || parsed.controlType != NCParsedControlType::PLC_WRITE)
+        {
+            error = NCExpressionResolveError::INVALID_PARSED_BLOCK;
+            return false;
+        }
+        double number = 0.0;
+        if (!TryEvaluate(evaluator, parsed.plcExpression, number, error)) return false;
+        if (number < static_cast<double>(INT32_MIN) || number > static_cast<double>(INT32_MAX))
+        {
+            error = NCExpressionResolveError::PLC_VALUE_OUT_OF_RANGE;
+            return false;
+        }
+        if (std::trunc(number) != number)
+        {
+            error = NCExpressionResolveError::PLC_VALUE_NOT_INTEGER;
+            return false;
+        }
+        value = static_cast<std::int32_t>(number);
+        return true;
+    }
+
+    bool ResolvePlcWait(const NCParsedBlock& parsed, MacroParser& evaluator,
+        bool& done, NCExpressionResolveError& error)
+    {
+        error = NCExpressionResolveError::NONE;
+        if (parsed.error != NCParseError::NONE || parsed.controlType != NCParsedControlType::PLC_WAIT)
+        {
+            error = NCExpressionResolveError::INVALID_PARSED_BLOCK;
+            return false;
+        }
+        double condition = 0.0;
+        if (!TryEvaluate(evaluator, parsed.plcExpression, condition, error)) return false;
+        done = condition != 0.0;
+        return true;
+    }
+
     bool ResolveBlock(
         const NCParsedBlock& parsed,
         MacroParser& evaluator,

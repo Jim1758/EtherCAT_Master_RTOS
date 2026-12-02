@@ -5,6 +5,8 @@
 #include "EDMPLCOutputState.h"
 #include "EDMManualShortRelease.h"
 #include "NCPLCMap.h"
+#include "NCPlcRuntimeFeedback.h"
+#include "EDMExecutionFeedbackChannel.h"
 static_assert(ATOMIC_INT_LOCK_FREE == 2, "EDM137 PLC image requires lock-free atomic unsigned");
 #include <string>
 #include <unordered_map>
@@ -226,6 +228,7 @@ struct PLCLogicVerificationState {
 // ==========================================
 // PLC Manager Core
 // ==========================================
+class PlcCore;
 class PLCManager
 {
 public:
@@ -242,6 +245,7 @@ public:
     void Init();
     void Close_PLC();
     void RunCycle(int delta_ms);
+    void RunHardwareScan(int delta_ms, PlcCore& io);
     bool LoadLogicProgram(const std::string& filepath);
 
     // --- 1. 標準硬體點位 Direct API (高效能，供底層 RTOS 迴圈使用) ---
@@ -304,10 +308,20 @@ public:
     PLCScanHealth GetScanHealth() const;
 
 private:
+    void RunCycleLocked(int delta_ms, std::uint64_t ioStampMs);
     EDMManualShortRelease::Requests m_hmiShortRequests;
     friend class NCManager;
     // Only the NC owner can publish these three reserved S points.
     void PublishEDMOutputs(unsigned word) noexcept;
+    friend class NCPLCManager;
+    void SetPositioningDryRunStatus(bool active) noexcept;
+    void PublishNCRuntimeFeedback(const NCPlcRuntimeFeedback& feedback) noexcept;
+    void ApplyNCRuntimeFeedback(const NCPlcRuntimeFeedback& feedback) noexcept;
+    std::atomic<bool> m_positioningDryRunActive{false};
+    EDM53::Channel<NCPlcRuntimeFeedback, 128U> m_ncRuntimeFeedback;
+    static constexpr int NCRuntimeFeedbackTimeoutMs = 100;
+    std::uint64_t m_ncRuntimeFeedbackPublication = 0U;
+    int m_ncRuntimeFeedbackAgeMs = NCRuntimeFeedbackTimeoutMs;
     std::atomic<unsigned> m_edmOutputWord{0U};
     // EDM282: NC owns the two auxiliary requests and their latched codes.
     void PublishAuxiliaryOutputs(int32_t mCode, int32_t tCode, unsigned requestWord) noexcept;

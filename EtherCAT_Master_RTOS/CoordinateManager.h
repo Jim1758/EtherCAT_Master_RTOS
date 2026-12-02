@@ -248,6 +248,7 @@ public:
 
     // 2. 獲取當前真實的工件座標 (WCS)
     void GetActualWCS(double* outWCS) const;
+    void GetWCSFromActualSample(const double* sampleMCS, const double* sampleUnwrapped, double* outWCS) const;
 
 
 

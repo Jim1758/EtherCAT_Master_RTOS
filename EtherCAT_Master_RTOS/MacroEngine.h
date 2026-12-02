@@ -1,5 +1,7 @@
 ﻿#pragma once
+#include "NCMacroProcessValues.h"
 #include <vector>
+#include <cstdint>
 #include <string>
 #include <map>
 #include <iostream>
@@ -21,7 +23,14 @@ namespace MacroVariableRules
     constexpr int TuningResultLast = 999;
     inline bool IsReadOnlySystemIndex(int index) noexcept
     {
-        return (index >= G80ResultFirst && index <= G80ResultLast) ||
+        return NCMacroProcess::IsMapped(index) || (index >= 1 && index <= 4) || (index >= 6 && index <= 8) ||
+            index == 11 || index == 14 || index == 16 || index == 17 ||
+            (index >= 30 && index <= 37) || (index >= 40 && index <= 49) ||
+            (index >= 100 && index <= 107) || (index >= 110 && index <= 117) ||
+            (index >= 120 && index <= 127) || (index >= 130 && index <= 138) ||
+            (index >= 150 && index <= 153) || (index >= 160 && index <= 166) ||
+            (index >= 180 && index <= 187) || (index >= 190 && index <= 197) ||
+            (index >= G80ResultFirst && index <= G80ResultLast) ||
             (index >= TuningResultFirst && index <= TuningResultLast);
     }
 
@@ -37,7 +46,7 @@ namespace MacroVariableRules
         }
         if (prefix == '$')
         {
-            return index >= 1 && index <= MAX_SYS_VARS;
+            return (index >= 1 && index <= MAX_SYS_VARS) || NCMacroProcess::IsMapped(index);
         }
         return false;
     }
@@ -64,6 +73,13 @@ public:
     // ==========================================
     bool PushCallStack(); // 進入下一層 (例如進入 G65 P1000)
     bool PopCallStack();  // 退出當前層 (M99 返回)
+    std::uint64_t CurrentFrameRevision() const noexcept { return m_frameRevision; }
+    bool SetCurrentLocalIfFrame(int depth, std::uint64_t revision, int index, double value) noexcept {
+        if (!revision || depth != m_callDepth || revision != m_frameRevision ||
+            !MacroVariableRules::IsValidIndex('#', index)) return false;
+        m_localStack[m_callDepth][index] = value;
+        return true;
+    }
     int GetCurrentDepth() const { return m_callDepth; }
 
     // ==========================================
@@ -71,13 +87,15 @@ public:
     // ==========================================
     // 例如：NCManager 每一圈把目前的機械座標寫入 $100~$107
     void SetSysVar(int index, double value) {
-        if (index >= 1 && index <= MAX_SYS_VARS) m_sysVars[index] = value;
+        if (MacroVariableRules::IsValidIndex('$', index)) m_sysVars[index] = value;
     }
     void Reset(); // 新增：系統重置時，清空堆疊與區域變數
 
     // Commit a prepared local reset without allocating or changing @ / $.
     void SwapLocalState(MacroEngine& prepared) noexcept
     {
+        AdvanceFrameRevision();
+        prepared.AdvanceFrameRevision();
         m_localStack.swap(prepared.m_localStack);
         const int previousDepth = m_callDepth;
         m_callDepth = prepared.m_callDepth;
@@ -98,6 +116,8 @@ private:
 
     // 區域變數堆疊：二維陣列。第一維是層級(0~8)，第二維是變數(#1~#100)
     std::vector<std::vector<double>> m_localStack;
+    std::uint64_t m_frameRevision = 0U;
+    void AdvanceFrameRevision() noexcept { if (++m_frameRevision == 0U) ++m_frameRevision; }
     int m_callDepth = 0; // 目前深度 (0 = 主程式)
 
     // 全域變數 (@1~@1000)

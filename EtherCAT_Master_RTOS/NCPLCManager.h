@@ -94,6 +94,7 @@ private:
 
     // Global Input Edge Memory (保存上一個 Scan 的狀態，用來判斷 false->true 的 Rising Edge，避免重複執行)
     bool m_prevCycleStart = false;      // C12 Cycle Start 前一 Scan 狀態
+    bool m_cycleStartRearmRequired = false; // Require a released START after an interlock.
     bool m_prevReset = false;           // C13 NC Reset 前一 Scan 狀態
     bool m_prevServoFaultReset = false; // C14 Servo Fault Reset 前一 Scan 狀態
     bool m_prevControlledStop = false;  // C4 Controlled Stop 前一 Scan 狀態

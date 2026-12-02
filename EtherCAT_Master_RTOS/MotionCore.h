@@ -24,14 +24,17 @@
 #include "MotionRotarySpindleProof.h"
 #include "MotionCore_G76Sphere.h"
 #include "MotionG76OrbitSweepJournal.h"
+#include "NCMacroProcessValues.h"
 #include "MotionNCExecutionFacts.h"
 #include "MotionG76B2ArcTracking.h"
 #include "MotionG76B3LineTracking.h"
+#include "MotionG76HoldMotionTrace.h"
 // EDM386_G01_RESPONSE_TRACE_BEGIN
 #include "EDMG01ResponseTrace.h" // Internal bounded diagnostic; no SHM or motion authority.
 // EDM386_G01_RESPONSE_TRACE_END
 #include "NCHoldPolicy.h"
 #include "EDMShortCircuitProtection.h"
+#include "MotionHelixEndpointContact.h"
 #include "EDMManualShortRelease.h"
 #include "G80VoltageSimulator.h"
 #include "G80PID.h"
@@ -833,7 +836,7 @@ enum class PathMode// 軌跡的連續模式
 
 inline bool IsMotionPositioningOperationValid(std::uint8_t operation) noexcept
 {
-    switch(operation){case 0U:case 1U:case 7U:case 28U:case 30U:case 32U:case 53U:case 161U:return true;default:return false;}
+    switch(operation){case 0U:case 1U:case 7U:case 28U:case 30U:case 32U:case 34U:case 35U:case 53U:case 161U:return true;default:return false;}
 }
 
 struct MotionCommand//運動指令包裹 (使用在塞進佇列)
@@ -954,6 +957,7 @@ struct MotionCommand//運動指令包裹 (使用在塞進佇列)
     bool g80EdgeFind = false; // G80 parent marker in existing x64 padding.
     std::uint8_t positioningOperation=0U; // EDM280 immutable G-code provenance, existing padding.
     bool g76SphereAir=false; // EDM286 sealed P50 AIR parent; existing source-G68 padding.
+    std::uint8_t edmSpindleAxisMask=0U; // Omitted from the position group only for an authorized simultaneous EDM block.
     double sourceG68Angle = 0.0;
 
     bool sourceG168Active = false;
@@ -983,6 +987,8 @@ struct MotionCommand//運動指令包裹 (使用在塞進佇列)
 
 // Generic packet families must reject the P50 parent before a typed bool
 // read; malformed marker bytes are rejected here as well as at the RT gate.
+#include "MotionPositionHelix.h"
+
 inline bool IsMotionG76SphereMarkerClear(const MotionCommand& command) noexcept
 { return reinterpret_cast<const unsigned char*>(&command)[offsetof(MotionCommand,g76SphereAir)]==0U; }
 
@@ -1161,6 +1167,7 @@ inline bool IsMotionArcPlaneGroupMapping(const MotionCommand& command,
 inline bool IsMotionBaseArcPlaneSourceAllowed(const MotionCommand& command) noexcept
 {
     if(!IsMotionG76SphereMarkerClear(command))return false;
+    if(MotionPositionHelix::IsCode(command.positioningOperation))return MotionPositionHelix::Source(command);
     if (command.pathCoreEccentricCFeedExactStop) return false;
     if (command.sourcePlaneMode == 17) return true;
     NCArcPlaneAxes plane{};
@@ -1639,6 +1646,7 @@ inline bool IsMotionG76MixedRetainedSourceAllowed(const MotionCommand& command) 
 inline bool IsMotionFixedTranslationSourceAllowed(const MotionCommand& command) noexcept
 {
     if(!IsMotionG76SphereMarkerClear(command))return false;
+    if(MotionPositionHelix::IsCode(command.positioningOperation))return MotionPositionHelix::Source(command);
     if(!IsMotionEDMCommissioningMarkerEncodingValid(command))return false;
     if(command.edm173G76Gap)return command.pathCoreRetainedTraversal && !command.pathCoreRetainedReverse && !command.pathCorePlanarCircle && command.mode==InterpolationMode::LINEAR && command.mem_transformOrigin[0]==0.0 && command.mem_transformOrigin[1]==1.0 && IsMotionG76MixedRetainedSourceAllowed(command);
     if (command.pathCoreRetainedTraversal && command.mem_transformOrigin[2]==2.0)
@@ -2777,6 +2785,8 @@ public:
     bool ReadG76B3HoldLine(unsigned slot,std::uint64_t session,const MotionExecutionIdentity& identity,const MotionOwnerLease& owner,
         std::uint64_t& publication,MotionG76B3LineTracking::Summary& out) const noexcept
     {return m_g76B3HoldLine.Read(slot,session,identity,owner,publication,out);}
+    template<class Consumer> void DrainG76HoldMotionTrace(Consumer&& consume) noexcept
+    {m_g76HoldMotionTrace.Drain(consume);}
     bool ReadG76OrbitSweep(std::uint64_t session,const MotionExecutionIdentity& identity,
         const MotionOwnerLease& owner,std::uint64_t after,NCG76OrbitCompletion::SweepDiagnostic& out) const noexcept
     {return m_g76OrbitSweeps.ReadNext(session,identity,owner,after,out);}
@@ -3053,6 +3063,11 @@ public:
     // committed coordinator, never a virtual EDM25/26 preview or NC fields.
     // Read-only PDO-owner observation. Counts are the consumed drive's signed
     // 32-bit 0x6064, before coordinate offsets, direction and compensation.
+    bool ReadMacroAxesAndRequestNext(NCMacroProcess::Axes& value) noexcept
+    {
+        m_macroAxesRequested.store(true, std::memory_order_release);
+        return m_macroAxes.Read(value).Ready();
+    }
     bool ReadMachiningScopeEncoderFromOwner(std::uint32_t slot,std::uint64_t tick,
         std::int32_t& raw) const noexcept
     {
@@ -5501,7 +5516,8 @@ private:
         bool pathCoreXYZCUVFeedExactStop = false,
         const NCXYZCUVFeedLineValue* xyzcuvGeometry = nullptr,
         const EDM94FeedAuthorization* edm94Authorization = nullptr,
-        std::uint8_t positioningOperation = 0U) noexcept;
+        std::uint8_t positioningOperation = 0U,
+        const MotionPositionHelix::Plan* helixPlan = nullptr) noexcept;
     bool TryG00MoveInternal(
         const std::vector<int>& axes,
         const std::vector<double>& targetPos,
@@ -5513,7 +5529,8 @@ private:
         MotionCommandedEndpointReceiptV1* commandedEndpointReceipt = nullptr,
         bool requirePlanarBaselineMatch = false,
         bool useG53Profile = false,
-        int positioningProfile = 0);
+        int positioningProfile = 0, double helixFeed = 0.0, double helixLead = 0.0,
+        const double* helixStart = nullptr, MotionExecutionIdentity* helixIdentity = nullptr);
     // RT-only natural completion for frozen planar or incremental NC lines.
     bool IsFixedPlanarLineEndpointScope() const noexcept;
     bool IsCncLineEndpointScope() const noexcept;
@@ -5608,6 +5625,8 @@ private:
     bool m_collisionHaveRoute=false,m_collisionHaveReceipt=false;
     EDMShortCircuitProtection::Detector m_collisionDetector{};
     EDMShortCircuitProtection::Snapshot m_collisionCurrent{};
+    MotionHelixEndpointContact::Guard m_g34EndpointContact{};
+    double m_collisionEnterThresholdV=0.0;
     MotionOwnerLease m_collisionManualAxisOwner{},m_collisionManualStopOwner{};
     std::uint32_t m_collisionManualAxes=0U,m_collisionManualStoppedAxes=0U;
     bool m_collisionConfigurationValid=false;
@@ -5667,6 +5686,7 @@ private:
         std::array<bool,3> rawSeen{},sourceValid{},havePacket{};
         std::uint64_t tick=0ULL,beginTick=0ULL,publication=0ULL,startFloor=0ULL;
         bool loaded=false,initialized=false,fault=false,handback=false;
+        bool transportStopped=false;
         std::uint32_t faultCode=0U;
     };
     EDM53::Channel<RotarySpindleFrozen,2048U> m_rotarySpindleBegin{};
@@ -5683,7 +5703,8 @@ private:
     bool IsRotarySpindleAuthorityCurrent(const RotarySpindleFrozen& frozen) const noexcept;
     bool IsRotarySpindleXYZFeedCommandAllowed(const MotionCommand& command,
         const RotarySpindleFrozen& frozen) const noexcept;
-    bool IsRotarySpindleXYZGroupAllowed() const noexcept;
+    bool IsRotarySpindleConcurrentCommandAllowed(const MotionCommand& command) const noexcept;
+    bool IsRotarySpindleConcurrentGroupAllowed() const noexcept;
     bool IsRotarySpindleXYZQueueAllowed() const noexcept;
     void ObserveRotarySpindleRuntimeInput() noexcept;
     bool ApplyRotarySpindleAxis(AxisContext& axis,const MotionServoInputSnapshot& input,
@@ -5777,7 +5798,8 @@ private:
     {
         NCG76SphereCycle::Request request{};
         MotionCommand command{};
-        std::array<double,8U> pulsePerNative{};
+        std::uint64_t spindleRun=0ULL;
+        std::array<double,6U> pulsePerNative{}; // XYZ/C/U/V are the only physical EDM slots.
         std::array<G76SphereAxisBinding,6U> axis{};
         std::uint32_t axisMask=0U;
         bool signedMotionEnabled=false;
@@ -5792,6 +5814,16 @@ private:
     };
     static_assert(sizeof(G76SphereFrozen)<=4096U,"P50 motion snapshot must fit the existing fixed channel.");
     EDM53::Channel<G76SphereFrozen,4096U> m_g76SphereRequests{};
+    struct EDMSpindlePermit {
+        MotionExecutionIdentity identity{};
+        MotionOwnerLease owner{};
+        std::uint64_t session=0ULL,run=0ULL;
+        std::uint32_t spindleMask=0U,positionMask=0U;
+    };
+    EDM53::Channel<EDMSpindlePermit,128U> m_edmSpindlePermit{};
+    bool IsG76SpindleScopeCurrent(const G76SphereFrozen& frozen) const noexcept;
+    std::uint64_t m_g76PreviousSpindleRun=0ULL;
+    std::uint32_t m_g76PreviousSpindleMask=0U;
     // Independent optional process snapshot keeps the existing 3984-byte motion
     // request below its unchanged 4096-byte channel fence. No motion authority.
     struct G76SphereProcessFrozen
@@ -5907,13 +5939,22 @@ private:
         // Only a scoped GAP return may acknowledge a wash. Stop/HOLD frames
         // and dropout zero rebasing may update the ordinary sent history.
         std::uint64_t returnGapSentTick=0ULL;
+        // Accepted only for the specific combined frame sealed before the NIC call.
+        std::uint64_t spindleWireSequence=0ULL,spindleWireTick=0ULL,spindleWireFrame=0ULL;
         std::uint32_t proposedMask=0U;
     } m_g76SphereFinalGuard{};
     bool G76DropoutOutputScopeCurrent() const noexcept;
+    bool G76DropoutSpindleRampActive() const noexcept;
+    bool G76DropoutSpindlesQualified(bool targetSpeed) const noexcept;
+    bool G76DropoutWithinDeadline(std::uint64_t nowUs) noexcept;
+    EDM88::SpindleRecoveryDwell G76DropoutSpindleDwell() const noexcept;
     bool FreezeG76SphereMemberCommands() noexcept;
     bool G76SphereDropoutStandstill(NCG76SphereCycle::Point8& reference) noexcept;
     void ObserveG76SphereFinalVelocity(unsigned axis,double hardwareVelocity) noexcept;
     bool G76SphereNeedsFinalImage() const noexcept;
+    bool G76SpindleWireScopeCurrent() const noexcept;
+    bool CheckG76SpindleFrame(const ServoOutputFrameReservation& reservation) const noexcept;
+    bool G76SpherePublishedFrameCurrent(const MotionServoHandoffSample& sample) const noexcept;
     bool G76SphereReturnSendCurrent(const MotionServoHandoffSample& sample) const noexcept;
     bool GuardG76SphereOutputImage(const std::array<std::int32_t,MAX_AXES>& velocity,
         std::uint32_t slotMask,std::uint64_t tick,std::uint64_t frameGeneration) noexcept;
@@ -5927,6 +5968,7 @@ private:
     MotionG76OrbitSweepJournal m_g76OrbitSweeps{};
     MotionG76B2ArcTracking m_g76B2HoldArc{};
     MotionG76B3LineTracking m_g76B3HoldLine{};
+    MotionG76HoldMotionTrace m_g76HoldMotionTrace{};
     std::atomic<std::uint64_t> m_g76SphereClaim{0ULL},m_g76SphereEndpointCommitted{0ULL},m_g76SphereBarrier{0ULL};
     struct G76SphereControl
     {
@@ -6033,6 +6075,8 @@ private:
     std::uint64_t m_g76SpherePhysicalTick=0ULL;
     std::array<double,8U> m_g76SpherePhysicalMinimum{},m_g76SpherePhysicalMaximum{},m_g76SpherePhysicalReference{};
     bool m_g76SpherePhysicalRange=false,m_g76SphereRunning=false,m_g76SphereZeroDemand=false;
+    EDM53::Channel<NCMacroProcess::Axes,256U> m_macroAxes{};
+    std::atomic<bool> m_macroAxesRequested{false};
     MotionG76SphereFeedback m_g76SphereCurrent{};
     MotionNCExecutionFacts m_ncExecutionFacts{};
     void ObserveMachiningExecutionCounters() noexcept;
@@ -6040,7 +6084,9 @@ private:
     bool IsG76SphereCommandAuthorized(const MotionCommand& command) const noexcept;
     bool LoadG76SphereCommand(const MotionCommand& command) noexcept;
     struct G76LineTransportGap {
-        bool active=false,sourceReady=false,pathRebased=false;
+        bool active=false,sourceReady=false,pathRebased=false,spindleRamp=false;
+        std::uint64_t spindleRampElapsedUs=0,spindleRampBaselineUs=0;
+        std::uint64_t spindleRampBudgetUs=0; // Fixed once; subsequent interruptions never renew the window.
         std::uint64_t session=0,firstTick=0,lastTick=0,startedUs=0,lastUs=0,resumeTick=0,budgetUs=0;
         std::uint64_t lastSourceSequence=0,lastSourceUs=0,zeroPreparedTick=0,zeroSentTick=0,zeroFrame=0,zeroSequence=0;
         std::uint64_t wireZeroSequence=0,missingInputImageGeneration=0;
@@ -6078,6 +6124,7 @@ private:
     bool ApplyDeferredG76SphereRecipeFlush() noexcept;
     void RefreshG76SphereLiveRecipeReceipts() noexcept;
     void PublishG76SphereRuntime() noexcept;
+    void ObserveG76HoldMotionTrace(const NCG76SphereCycle::Input& input) noexcept;
     MotionSegmentId AllocateMotionSegmentId() noexcept;
     void AssignExecutionIdentity(
         MotionCommand& command,
@@ -6502,7 +6549,7 @@ private:
     bool HasPbcXUnresolvedActiveOutput() const noexcept;
     bool IsMechanicalCompensationReadyForStop(const AxisContext& axis) const noexcept;
     bool ArePhysicalGroupAxesReadyForTerminal(bool transportPause = false,
-        const NCG76SphereCycle::Point8* recoveryReference = nullptr) const noexcept;
+        const NCG76SphereCycle::Point8* recoveryReference = nullptr) noexcept;
     std::array<double, MAX_AXES> m_pbcResetNominalReferencePulse{};
     std::uint64_t m_pbcResetReferenceGeneration = 0ULL;
     double m_pbcResetRetainedOffsetPulse = 0.0;
@@ -6902,6 +6949,9 @@ public:
 
     // BASE41: profile 7/161 uses WCS-resolved native endpoints; 28/30/32 uses
     // direct reference MCS. Single exact-stop command; success-only tail commit.
+    bool TryHelixPositioningTransactionalTail(int g, const std::vector<int>& axes,
+        const std::vector<double>& targets, double feedMmMin, double leadMmPerRev,
+        const double* startMCS, double* commandedMCSTail, MotionExecutionIdentity* produced);
     bool TryPositioningMoveTransactionalTail(const std::vector<int>& axes,
         const std::vector<double>& nativeTargets, int profileCode, double* commandedMCSTail);
     // BASE42: two native reference legs share one epoch and one atomic ingress

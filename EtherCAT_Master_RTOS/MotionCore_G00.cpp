@@ -249,6 +249,18 @@ bool MotionCore::TryPositioningMoveTransactionalTail(
 }
 
 
+bool MotionCore::TryHelixPositioningTransactionalTail(int g, const std::vector<int>& axes,
+    const std::vector<double>& targets, double feedMmMin, double leadMmPerRev,
+    const double* startMCS, double* commandedMCSTail, MotionExecutionIdentity* produced)
+{
+    if (produced != nullptr) *produced = MotionExecutionIdentity{};
+    if (!MotionPositionHelix::IsCode(g) || startMCS == nullptr || produced == nullptr)
+        return false;
+    return TryG00MoveInternal(axes, targets, BufferMode::ABORTING, MotionCommandPathMode::EXACT_STOP,
+        G00_overrideRatio, commandedMCSTail, true, nullptr, false, false, g,
+        feedMmMin, leadMmPerRev, startMCS, produced);
+}
+
 bool MotionCore::TryG00MoveInternal(
     const std::vector<int>& axes,
     const std::vector<double>& targetPos_mm,
@@ -260,7 +272,11 @@ bool MotionCore::TryG00MoveInternal(
     MotionCommandedEndpointReceiptV1* commandedEndpointReceipt,
     bool requirePlanarBaselineMatch,
     bool useG53Profile,
-    int positioningProfile)
+    int positioningProfile,
+    double helixFeed,
+    double helixLead,
+    const double* helixStart,
+    MotionExecutionIdentity* helixIdentity)
 {
     // BQ: every invocation starts unpublished, including every rejection path.
     if (commandedEndpointReceipt != nullptr)
@@ -382,11 +398,12 @@ bool MotionCore::TryG00MoveInternal(
     // BASE41: exact-stop positioning shares G00's admission and tail transaction.
     // Profiles are explicit; F/rapid override never select positioning dynamics.
     const bool positioning = positioningProfile != 0;
+    const bool helix = MotionPositionHelix::IsCode(positioningProfile);
     const bool referencePositioning = positioningProfile == 28 ||
         positioningProfile == 30 || positioningProfile == 32;
     const bool positionBoundary = useG53Profile || positioning;
     if (positioning && (useG53Profile ||
-        (positioningProfile != 7 && positioningProfile != 161 && !referencePositioning)))
+        (positioningProfile != 7 && positioningProfile != 161 && !referencePositioning && !helix)))
         return rejectWithoutTailMutation(true, true, MotionRejectReason::INVALID_GEOMETRY);
 
     // EDM280: freeze the submitted operation from this producer's explicit
@@ -404,13 +421,29 @@ bool MotionCore::TryG00MoveInternal(
     case 161: operation = CollisionOperation::G161; break;
     default: break; // Only the validated ordinary G00/G53 profile zero remains.
     }
-    const std::uint8_t positioningOperation = static_cast<std::uint8_t>(operation);
+    const std::uint8_t positioningOperation = helix ? static_cast<std::uint8_t>(positioningProfile) :
+        static_cast<std::uint8_t>(operation);
+
+    const auto axisCount = MotionPositionHelix::AxisCount;
+    if (helix && (helixStart == nullptr || helixIdentity == nullptr || axes.size() != axisCount ||
+        targetPos_mm.size() != axisCount || !std::isfinite(helixFeed) || helixFeed < 0.0 ||
+        !std::isfinite(helixLead) || helixLead == 0.0))
+        return rejectWithoutTailMutation(true, true, MotionRejectReason::INVALID_GEOMETRY);
+
+    if (helix && (commandSource != MotionCommandSource::NC_MEMORY || !transactionalTail ||
+        m_pCoordMgr == nullptr || plannedTailOwnerLease.owner != MotionOwner::AUTO ||
+        mode != BufferMode::ABORTING || commandPathMode != MotionCommandPathMode::EXACT_STOP ||
+        !MotionPositionHelix::Frame(m_pendingTranslation) || !IsPendingFixedTranslationSourceAllowed() ||
+        HasPendingSafetyOrRecoveryRequests() || !IsGroupDone() ||
+        GetQueueSize() != 0U || GetCommandIngressSize() != 0U || GetCommandReplaySize() != 0U ||
+        !HasExactExecutionDrainAcknowledgement(plannedTailEpoch, plannedTailOwnerLease)))
+        return rejectWithoutTailMutation(false, true, MotionRejectReason::NOT_READY);
 
     // BASE-PLANE-3: a mismatched G17 tag must not downgrade a non-XY
     // frozen source into the legacy rapid lane before source rejection.
     const bool basePlaneLinear = m_pendingPlaneMode != 17 ||
         (!IsNCTranslationSnapshotEmpty(m_pendingTranslation) && m_pendingTranslation.rotationPlane != 17);
-    if (basePlaneLinear && (commandSource != MotionCommandSource::NC_MEMORY ||
+    if (!helix && basePlaneLinear && (commandSource != MotionCommandSource::NC_MEMORY ||
         !transactionalTail || positionBoundary || !IsNCTranslationSnapshotValid(m_pendingTranslation) ||
         !IsPendingFixedTranslationSourceAllowed() || !IsNCTranslationBaseArcPlaneFrame(m_pendingTranslation) ||
         m_pendingPlaneMode != m_pendingTranslation.rotationPlane ||
@@ -425,7 +458,7 @@ bool MotionCore::TryG00MoveInternal(
 
     // G53 owns native endpoints and its own dynamics. A frozen descriptor
     // proves source only; no transform is applied to the machine targets.
-    if (positionBoundary && (mode != BufferMode::ABORTING ||
+    if (!helix && positionBoundary && (mode != BufferMode::ABORTING ||
         commandPathMode != MotionCommandPathMode::EXACT_STOP ||
         (commandSource == MotionCommandSource::NC_MEMORY &&
             (!m_pendingIsAbsoluteMode || m_pendingPlaneMode != 17 ||
@@ -608,7 +641,7 @@ bool MotionCore::TryG00MoveInternal(
     const bool incrementalEndpoint = commandSource == MotionCommandSource::NC_MEMORY &&
         m_pendingTranslation.distanceMode == 91;
     std::uint32_t requiredBaselineMask = requirePlanarBaselineMatch ? 3U : 0U;
-    if (incrementalEndpoint || basePlaneLinear)
+    if (!helix && (incrementalEndpoint || basePlaneLinear))
     {
         std::uint32_t selectedMask = 0U;
         for (int axis : axes)
@@ -619,7 +652,7 @@ bool MotionCore::TryG00MoveInternal(
         }
         requiredBaselineMask |= selectedMask;
     }
-    if ((requirePlanarBaselineMatch || incrementalEndpoint || basePlaneLinear) &&
+    if (!helix && (requirePlanarBaselineMatch || incrementalEndpoint || basePlaneLinear) &&
         (!transactionalTail || mode != BufferMode::ABORTING ||
             commandPathMode != MotionCommandPathMode::EXACT_STOP ||
             !IsPlanarEndpointBasisCurrent(commandedMCSTail, stagedQueueTailPulse,
@@ -676,6 +709,12 @@ bool MotionCore::TryG00MoveInternal(
     double sumSquaredPulse = 0.0;
     double sumSquaredUnit = 0.0;
     bool hasPulseDisplacement = false;
+    MotionPositionHelix::Plan helixPlan{};
+    helixPlan.feed = helixFeed;
+    helixPlan.lead = helixLead;
+    double helixPulseLength = 0.0;
+    bool helixLinearCountChanged = false;
+    bool helixRotaryCountChanged = false;
 
     for (std::size_t slot = 0U; slot < axes.size(); ++slot)
     {
@@ -684,6 +723,7 @@ bool MotionCore::TryG00MoveInternal(
             axisIndex >= MAX_AXES ||
             axisIndex >= static_cast<int>(m_pContexts->size()) ||
             seenAxis[static_cast<std::size_t>(axisIndex)] ||
+            (helix && axisIndex != static_cast<int>(slot)) ||
             !std::isfinite(targetPos_mm[slot]))
         {
             return rejectWithoutTailMutation(
@@ -775,7 +815,7 @@ bool MotionCore::TryG00MoveInternal(
                     }
 
                     const bool rotaryShortestPath =
-                        axis.axisType == AxisType::ROTARY && axis.useShortestPath;
+                        !helix && axis.axisType == AxisType::ROTARY && axis.useShortestPath;
                     double pulsePerUnit = 0.0;
                     if (!TryGetMotionPulsePerUnit(axis.resolution_PPR, axis.finalLead,
                         rotaryShortestPath, pulsePerUnit))
@@ -805,7 +845,28 @@ bool MotionCore::TryG00MoveInternal(
                             MotionRejectReason::INVALID_GEOMETRY);
                     }
 
-                    if (!TryResolveMotionTargetPulse(startPulse, targetPulse,
+                    if (helix)
+                    {
+                        helixPlan.startPulse[slot] = startPulse;
+                        helixPlan.ppu[slot] = pulsePerUnit;
+                        helixPlan.startNative[slot] = helixStart[slot];
+                        helixPlan.endNative[slot] = targetPos_mm[slot];
+                        if (!MotionPositionHelix::Target(helixPlan, static_cast<unsigned>(slot), axis, targetPulse))
+                            return rejectWithoutTailMutation(true, true, MotionRejectReason::INVALID_GEOMETRY);
+                        if (!m_pCoordMgr->IsTargetWithinSoftwareTravelLimit(axis, helixPlan.startNative[slot]) ||
+                            !m_pCoordMgr->IsTargetWithinSoftwareTravelLimit(axis, startPulse / pulsePerUnit) ||
+                            !m_pCoordMgr->IsTargetWithinSoftwareTravelLimit(axis, targetPulse / pulsePerUnit))
+                        {
+                            AlarmManager::GetInstance().Trigger(m_pCoordMgr->GetSoftwareTravelLimitAlarmCode(
+                                axis, AlarmManager::PROGRAMMED_OVER_TRAVEL), m_pendingSourcePC, axisIndex);
+                            return rejectWithoutTailMutation(true, true, MotionRejectReason::INVALID_GEOMETRY);
+                        }
+                        helixPulseLength = std::hypot(helixPulseLength, targetPulse - startPulse);
+                        const bool countsDiffer = std::round(targetPulse) != std::round(startPulse);
+                        if (slot < 3U) helixLinearCountChanged = helixLinearCountChanged || countsDiffer;
+                        else helixRotaryCountChanged = countsDiffer;
+                    }
+                    else if (!TryResolveMotionTargetPulse(startPulse, targetPulse,
                         pulsePerUnit, rotaryShortestPath, axis.rotaryModulo, targetPulse))
                     {
                         return rejectWithoutTailMutation(
@@ -887,7 +948,17 @@ bool MotionCore::TryG00MoveInternal(
         groupDecTime = 0.2;
     }
 
-    const double totalDistancePulse = std::sqrt(sumSquaredPulse);
+    if (helix)
+    {
+        const double length = MotionPositionHelix::XYZLength(helixPlan);
+        if (!MotionPositionHelix::ValidLead(helixPlan, length) || !helixLinearCountChanged ||
+            !helixRotaryCountChanged || !std::isfinite(helixPulseLength) || helixPulseLength < 1.e-5)
+            return rejectWithoutTailMutation(true, true, MotionRejectReason::INVALID_GEOMETRY);
+        if (helixFeed > 0.0)
+            maxTimeNeeded = (std::max)(maxTimeNeeded, length / (helixFeed / 60.0));
+    }
+
+    const double totalDistancePulse = helix ? helixPulseLength : std::sqrt(sumSquaredPulse);
     const double totalDistanceUnit = std::sqrt(sumSquaredUnit);
     double groupG00VelocityPPS = 0.0;
 
@@ -964,7 +1035,7 @@ bool MotionCore::TryG00MoveInternal(
         &plannedTailOwnerLease,
         false, nullptr, 0.0, false, nullptr,
         false, nullptr, false, nullptr, false, nullptr, false, nullptr,
-        nullptr, positioningOperation);
+        nullptr, positioningOperation, helix ? &helixPlan : nullptr);
 
     if (!accepted)
     {
@@ -1194,5 +1265,6 @@ bool MotionCore::TryG00MoveInternal(
             commandedEndpointReceipt->Clear();
         }
     }
+    if (helix) *helixIdentity = producedIdentity;
     return true;
 }

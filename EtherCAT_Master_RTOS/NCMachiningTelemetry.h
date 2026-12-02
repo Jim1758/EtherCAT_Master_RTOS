@@ -115,7 +115,7 @@ inline bool ValidTimer(const Timer& timer,bool additional) noexcept {
 inline bool FixedRadiusSource(std::uint32_t g,std::uint32_t p) noexcept
 {return g==76U&&p>=1U&&p<=7U;}
 inline bool SupportedSource(std::uint32_t g,std::uint32_t p) noexcept {
-    return FixedRadiusSource(g,p)||((g==1U||g==2U||g==3U)&&p==0U)||(g==76U&&(p==11U||p==12U||p==13U||p==14U||p==15U||p==16U||p==17U||p==21U||p==22U||p==23U||p==24U||p==25U||p==26U||p==27U||p==50U));
+    return FixedRadiusSource(g,p)||((g==1U||g==2U||g==3U||g==33U)&&p==0U)||(g==76U&&(p==11U||p==12U||p==13U||p==14U||p==15U||p==16U||p==17U||p==21U||p==22U||p==23U||p==24U||p==25U||p==26U||p==27U||p==50U));
 }
 // Reaching D is a successful ending trigger. Final completion still requires
 // the separately proven stopped endpoint; these predicates only validate data.

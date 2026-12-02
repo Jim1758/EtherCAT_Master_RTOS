@@ -3,7 +3,11 @@
 #include "NCManager.h"
 #include "EDMAdmissionSourceAlarm.h"
 #include "NCOrdinaryBlockAlarm.h"
+#include "NCPositioningDryRun.h"
+#include "NCPhysicalProgramControl.h"
 #include "NCFinishPolicy.h"
+#include "NCG33Source.h"
+#include "NCPositionHelix.h"
 #include "NCMachiningTimePolicy.h"
 #include "NCSpindleSource.h"
 #include "EDMProcessTuningService.h"
@@ -43,9 +47,12 @@
 #include "NCExpressionResolver.h"
 #include "EDM149VoltageMotion.h"
 #include "NCProgramCache.h"
+#include "NCPlcResultAlarm.h"
 #include "NCBlockLifecycleLedger.h"
 #include "NCBlockCompletionBoundary.h"
 #include "NCProgramEndBoundary.h"
+#include "PLCManager.h"
+#include "NCPLCMap.h"
 #include "GlobalConfig.h" // 如果你有用到 DEBUG_PRINT 等功能
 #include "AlarmManager.h"
 #include "NicTxReceipt.h"
@@ -542,6 +549,31 @@ bool NCManager::LoadProgram(const std::string& filepath)
         if (file.bad()) return RejectProgramLoad("FILE_READ", filepath);
         if (!newProgramCache.Build(std::move(rawLines), Parser))
             return RejectProgramLoad("CACHE_BUILD", filepath);
+        // Check declared addresses only. A rejected LOAD never samples or writes PLC memory.
+        for (int pc = 0; pc < static_cast<int>(newProgramCache.Size()); ++pc)
+        {
+            const NCProgramCacheLine& row = *newProgramCache.TryGetLine(pc);
+            const NCParsedBlock& block = row.parsedBlock;
+            if (!block.hasPlcSyntax) continue;
+            int detail = NCPlcParseAlarm(block.error);
+            if (!detail)
+            {
+                const auto& exchange = NCPlcExchange::Instance();
+                for (const auto& address : block.plcReads)
+                {
+                    detail = NCPlcResultAlarm(exchange.CheckAddress(address, false));
+                    if (detail) break;
+                }
+                if (!detail && block.controlType == NCParsedControlType::PLC_WRITE)
+                    detail = NCPlcResultAlarm(exchange.CheckAddress(block.plcDestination, true));
+            }
+            if (detail)
+            {
+                RtPrintf("[NC-PLC][LOAD] line=%d detail=%d source=%.160s\n",
+                    row.sourceLineNumber, detail, row.rawLine.c_str());
+                return RejectProgramLoad("PLC_BLOCK_OR_ADDRESS_INVALID", filepath);
+            }
+        }
         const std::size_t pos = filepath.find_last_of("/\\");
         newProgramName = pos == std::string::npos ? filepath : filepath.substr(pos + 1U);
         newMacroState.reset(new MacroEngine());
@@ -834,7 +866,7 @@ void NCManager::CloseExecutionRecordBlock(std::size_t index, NCExecutionRecordWi
 void NCManager::BeginExecutionRecordBlockSameThread(int g)
 {
     const auto dispatch = m_currentExecutingBlockDispatchId;
-    if (!m_executionRecordRun || !dispatch || (g != 1 && g != 2 && g != 3 && g != 76) ||
+    if (!m_executionRecordRun || !dispatch || (!NCFinishPolicy::IsProcessCode(g) && g != 76) ||
         FindExecutionRecordBlock(dispatch)) return;
     // This is the executed primary action (including normalized source), before RT submission.
     // Re-reading an unpublished EDM dispatch or a modal modifier cannot open another occurrence.
@@ -965,6 +997,7 @@ void NCManager::CloseExecutionRecordAfterCallbacksStopped() noexcept
 
 void NCManager::ChangeState(NCState newState) {
     ExecutionRecordHoldExit observeAcceptedHold{*this};
+    if (newState != NCState::RUN && newState != NCState::HOLD) RetireNCPlcRowSameThread();
     // EDM295: every public HOLD uses the ordinary XYZ stop boundary as well
     // as the spindle hold. M00 and direct state requests share this seam.
     if(newState==NCState::HOLD&&IsRotarySpindleXYZProgramSameThread()&&m_state==NCState::RUN){
@@ -1062,6 +1095,33 @@ void NCManager::CycleStart()
     ExecutionRecordHoldExit observeAcceptedHold{*this};
     // FIX13: record every explicit START, including a consumed EDM94 rejection.
     ++m_startDiagnosticRequests;
+    if (g_PLC)
+    {
+        bool startBlocked = g_PLC->Get_C(NCPLC::C::EMERGENCY_STOP) ||
+            g_PLC->Get_C(NCPLC::C::RESET) ||
+            g_PLC->Get_C(NCPLC::C::CONTROLLED_STOP);
+        for (int axis = 0; axis < NCPLC::AXIS_COUNT && !startBlocked; ++axis)
+            startBlocked = g_PLC->Get_C(NCPLC::C::AxisPoint(NCPLC::C::AXIS_PROTECT_STOP_BASE, axis));
+        if (startBlocked)
+        {
+            m_startDiagnosticEvent = "PLC_START_INTERLOCK";
+            m_startDiagnosticFinish = "BLOCKED";
+            PrintProgramStartDiagnostic();
+            return;
+        }
+        // The HMI calls CycleStart before the PLC interface scan.
+        SetPositioningDryRunRequested(g_PLC->Get_C(NCPLC::C::POSITIONING_DRY_RUN));
+    }
+    const bool freshPositioningDryRun = m_positioningDryRunRequested &&
+        (m_state == NCState::READY || m_state == NCState::P_END);
+    if (freshPositioningDryRun &&
+        m_mode != NCOperationMode::MEMORY && m_mode != NCOperationMode::MDI)
+    {
+        m_startDiagnosticEvent = "DRY_RUN_REQUIRES_MEMORY_OR_MDI";
+        m_startDiagnosticFinish = "BLOCKED";
+        PrintProgramStartDiagnostic();
+        return;
+    }
     if(TryResumeRotarySpindleSameThread())return;
     // FIX16: identify this compiled NC component on each explicit START only.
     RtPrintf("%s", "[EDM173_FIX16] event=G76_BUILD component=NCManager revision=FIX16 includes=FIX15_HOLD_TRACE phase=START_REQUEST discharge=0\n");
@@ -1087,7 +1147,8 @@ void NCManager::CycleStart()
         // Consumed, never queued: release completion requires a new START edge.
         return;
     }
-    (void)InspectEDM94ProgramSameThread();
+    if (!freshPositioningDryRun && !IsPositioningDryRunActive())
+        (void)InspectEDM94ProgramSameThread();
     // EDM34 FIX1: cancelled fixture requires RESET before START.
     if (m_gapDryRun.physicalZFixtureTest && m_gapDryRun.active && m_gapDryRun.paused &&
         (m_state == NCState::HOLD || m_state == NCState::RUN) &&
@@ -1338,6 +1399,9 @@ void NCManager::CycleStart()
         m_startDiagnosticWaitScans = 0ULL;
         m_startDiagnosticFinish = "NONE";
         m_startDiagnosticEvent = "LATCHED";
+        m_positioningDryRun = freshPositioningDryRun;
+        if (IsPositioningDryRunActive())
+            ForceEDMPLCOutputsOffSameThread("POSITIONING_DRY_RUN_START");
         m_programRunStartPending = true;
         (void)ProcessPendingProgramRunStart();
     }
@@ -1481,8 +1545,32 @@ void NCManager::FeedHoldInternal()
     }
 }
 
+namespace {
+int PlcExpressionAlarm(const NCPlcRowReader& reader,NCExpressionResolveError error) noexcept
+{
+    if (reader.result() != NCPlcResult::Ok) return NCPlcResultAlarm(reader.result());
+    switch (error)
+    {
+    case NCExpressionResolveError::PLC_VALUE_NOT_INTEGER: return AlarmManager::NC_PLC_WRITE_VALUE;
+    case NCExpressionResolveError::PLC_VALUE_OUT_OF_RANGE: return AlarmManager::NC_PLC_WRITE_RANGE;
+    case NCExpressionResolveError::INVALID_VARIABLE_INDEX: return AlarmManager::MACRO_VARIABLE_INDEX_OUT_OF_RANGE;
+    default: return AlarmManager::MATH_ERROR;
+    }
+}
+}
+
+void NCManager::RetireNCPlcRowSameThread() noexcept
+{
+    if (!m_ncPlcRow.active) return;
+    if (m_ncPlcRow.ticket) NCPlcExchange::Instance().Cancel(m_ncPlcRow.ticket);
+    if (m_ncPlcRow.dispatch)
+        m_blockLifecycleLedger.MarkNCDispatchFailed(m_ncPlcRow.dispatch, AlarmManager::NC_PLC_TRANSACTION);
+    m_ncPlcRow = {};
+}
+
 void NCManager::Reset()
 {
+    RetireNCPlcRowSameThread();
     RetireUnpublishedEDMDispatchSameThread();
     const unsigned holdBeforeReset=m_holdPolicy.previousSegments;
     const unsigned holdDeclaredBeforeReset=m_holdPolicy.declared?1U:0U;
@@ -2932,7 +3020,8 @@ NCManager::BuildLifecycleInterruptionSample() const noexcept
 void NCManager::BeginLifecycleInterruptionShadow(
     NCLifecycleInterruptionCause cause,
     bool expectsEpochChange,
-    bool preserveCompletedEDM94) noexcept
+    bool preserveCompletedEDM94,
+    bool carryBranchRecipe) noexcept
 {
     if (cause == NCLifecycleInterruptionCause::PROGRAM_REPLACED ||
         cause == NCLifecycleInterruptionCause::MDI_REPLACED ||
@@ -2940,6 +3029,8 @@ void NCManager::BeginLifecycleInterruptionShadow(
         cause == NCLifecycleInterruptionCause::DYNAMIC_CODE_REPLACED)
         EndExecutionRecordRunSameThread(NCExecutionRecordWire::Interrupted);
     ForceEDMPLCOutputsOffSameThread("LIFECYCLE");
+    m_helixPositionIdentity = {};
+    m_helixPositionDispatch = NC_BLOCK_DISPATCH_ID_INVALID;
     // BASE79H: AL2014 may reach NC before or after the RT emergency action.
     // Capture the exact NC-owned execution identity before invalidating its
     // receipt below. This seeds only the observer's expected old Epoch; the
@@ -2982,7 +3073,10 @@ void NCManager::BeginLifecycleInterruptionShadow(
         cause == NCLifecycleInterruptionCause::PROGRAM_REPLACED && !expectsEpochChange);
     // Retained recipe data is a display state, never a motion admission.
     // Keep it through ALARM/fault so the operator can inspect the exact values.
-    RetainEDMRecipeSelectionSameThread();
+    if (cause == NCLifecycleInterruptionCause::GOTO_EPOCH && carryBranchRecipe)
+        InvalidateEDMRecipeEditContextsSameThread();
+    else
+        RetainEDMRecipeSelectionSameThread();
     FencePathCoreLiveRetentionSameThread(PathCoreLiveFenceReason::INTERRUPTION);
     // Carry only the immediate invalidation cause; RESET/ALARM/replacement
     // and all ordinary invalidations clear it through the default argument.
@@ -3893,6 +3987,11 @@ void NCManager::ProcessTask()
                 "TASK",G76SphereStartupTaskReturnCheck,true);
         }
     } taskReturnProbeExit{*this}; // Construct first; observe after all exit services.
+    struct NCRuntimeFeedbackPLCExit {
+        NCManager& nc;
+        bool gapSampled = false;
+        ~NCRuntimeFeedbackPLCExit() noexcept { nc.SyncNCRuntimeFeedbackToPLCSameThread(gapSampled); }
+    } ncRuntimeFeedbackPLCExit{*this};
     TraceG76SphereStartupSameThread(G76SphereStartupTaskNextEntry,"TASK_NEXT_ENTRY");
     struct RotarySpindleExitSync {
         NCManager& nc;
@@ -3907,6 +4006,23 @@ void NCManager::ProcessTask()
     struct AuxiliaryPLCExitSync {
         NCManager& nc;
         ~AuxiliaryPLCExitSync() noexcept {
+            if (nc.m_ncPlcRow.active)
+            {
+                const auto state = nc.m_state.load(std::memory_order_acquire);
+                if (state != NCState::RUN && state != NCState::HOLD)
+                    nc.RetireNCPlcRowSameThread();
+                else if (nc.m_ncPlcRow.ticket && (AlarmManager::GetInstance().HasAlarm() || nc.m_motion.HasPendingSafetyIntent()))
+                {
+                    // The PLC may already have claimed the request. Keep its ticket until
+                    // this PC sees cancellation or a terminal NC state retires the run.
+                    NCPlcExchange::Instance().Cancel(nc.m_ncPlcRow.ticket);
+                }
+                else if (state == NCState::HOLD && nc.m_ncPlcRow.previousMs)
+                {
+                    (void)nc.m_ncPlcRow.ObserveClock(NCPlcClockMs());
+                    nc.m_ncPlcRow.previousMs = 0; // Resume the active-time deadline at the next RUN poll.
+                }
+            }
             nc.SyncAuxiliaryHandshakeToPLCSameThread();
             nc.TraceG76SphereStartupSameThread(G76SphereStartupAuxExitDone,"AUX_EXIT_DONE");
         }
@@ -3937,6 +4053,8 @@ void NCManager::ProcessTask()
     if (ProcessPositionPidServiceSameThread(*this)) return; // TUNE15: bounded RT PID transaction.
     ProcessEDMProcessTuningServiceSameThread(*this); // One owner, bounded runtime-only updates.
     const EDMGapInput::Snapshot edmGap = ReadEDMGapInputSnapshotSameThread();
+    UpdateMacroProcessValuesSameThread(edmGap);
+    ncRuntimeFeedbackPLCExit.gapSampled = true;
     ObserveEDMProcessShadowSameThread(edmGap); // EDM20: 10 ms shadow preview, no Motion/IO writes.
     ValidateGapDryRunSameThread(); // CG: revoke/pause before early control returns.
     ServiceG76OrbitSameThread(); // Power inhibition and actual child-ledger observations before early returns.
@@ -4525,6 +4643,7 @@ void NCManager::ProcessTask()
                     MotionNCResetExecutionState{};
                 RetireFixedTranslationSameThread();
                 ReleaseEDM94AfterResetSameThread(); // Exact existing reset/rebase release commit only.
+                m_positioningDryRun = false;
                 m_state = NCState::READY;
                 UpdateSystemVariables();
             }
@@ -4824,6 +4943,12 @@ void NCManager::ProcessExecutionEngine()
 
         if (!effectiveReady) return; // Legacy + Ledger 雙鑰尚未同時完成
 
+        if (activeWaitCallback == WaitHelixPositionCallback)
+        {
+            m_helixPositionIdentity = {};
+            m_helixPositionDispatch = NC_BLOCK_DISPATCH_ID_INVALID;
+        }
+
         // 先卸下已完成的舊 Callback / Binding；交易 Finalize 可能建立
         // Macro Flow 或 Program End 等下一個狀態，不可再被舊指標覆蓋。
         m_waitCallback = nullptr;
@@ -4901,6 +5026,28 @@ void NCManager::ProcessExecutionEngine()
             m_state != NCState::ALARM &&
             m_state != NCState::P_END) {
             ObserveLegacySingleBlockHold();
+            const auto& transaction = m_gmBlockTransaction.snapshot;
+            if (wasGMBlockTransaction && transaction.postActionApplied &&
+                transaction.postAction == NCGMBlockPostAction::PROGRAM_STOP_M00)
+            {
+                m_ncPlcHoldCause = NCPlcRuntimeFeedback::HoldCause::M00;
+                RecordNCPLCCompletedBoundarySameThread(transaction.sourceLineNumber);
+            }
+            else if (wasGMBlockTransaction && transaction.postActionApplied &&
+                transaction.postAction == NCGMBlockPostAction::OPTIONAL_STOP_M01 &&
+                m_gmBlockTransaction.optionalStopAtDispatch)
+            {
+                m_ncPlcHoldCause = NCPlcRuntimeFeedback::HoldCause::M01;
+                RecordNCPLCCompletedBoundarySameThread(transaction.sourceLineNumber);
+            }
+            else
+            {
+                // Legacy rollback can pause without proving a real block.
+                m_ncPlcHoldCause = NCPlcRuntimeFeedback::HoldCause::SingleBlock;
+                const auto& boundary = m_singleBlockBoundaryShadow.GetSnapshot();
+                if (boundary.boundaryReady && !boundary.motionFailed)
+                    RecordNCPLCCompletedBoundarySameThread(boundary.sourceLineNumber);
+            }
             m_pauseAfterBlock = false;
             PausePathCoreLiveRetentionSameThread();
             m_state = NCState::HOLD;                    // 切換為暫停
@@ -5004,7 +5151,9 @@ void NCManager::ProcessExecutionEngine()
         const NCParsedBlock& parsedBlock = cachedLine->parsedBlock;
         const NCExecutionRangeMarker& rangeMarker = cachedLine->rangeMarker;
         if (rangeMarker.IsValid() && !m_blockLifecycleLedger.IsNextBlockSlotAvailable()) return;
-        if (!rangeMarker.IsValid() && !PrepareCncFeedDispatchSameThread(&parsedBlock, currentPC)) return;
+        const bool positioningDryRun = IsPositioningDryRunActive();
+        if (!rangeMarker.IsValid() && !PrepareCncFeedDispatchSameThread(
+            positioningDryRun ? nullptr : &parsedBlock, currentPC)) return;
         const int sourceLineNumber = cachedLine->sourceLineNumber;
         const NCProgramCommitSnapshot commitTarget =
             MakeCurrentProgramCommitTarget(currentPC);
@@ -5066,21 +5215,81 @@ void NCManager::ProcessExecutionEngine()
             }
         };
 
+        const auto skipPositioningDryRunBlock = [&](bool mixedPositioning)
+        {
+            if (!m_blockLifecycleLedger.IsNextBlockSlotAvailable()) return;
+            if (mixedPositioning)
+            {
+                // Dropping G90/G91, WCS or another setting here can redirect a later G00.
+                const int alarm = AlarmManager::G_Code_Invalid_parameter;
+                markDispatchFailed(static_cast<std::uint32_t>(alarm));
+                RtPrintf("[NC-DRY-RUN] result=REJECT reason=POSITIONING_DRY_RUN_MIXED_COORDINATES line=%d\n",
+                    sourceLineNumber);
+                AlarmManager::GetInstance().Trigger(alarm, sourceLineNumber);
+                m_state = NCState::ALARM;
+                return;
+            }
+            commitCurrentLine();
+            if (!lineCommitSucceeded) return;
+            ClearPreDispatchBarrier();
+            advancePC();
+        };
+
         if (parsedBlock.error != NCParseError::NONE)
         {
-            markDispatchFailed(
-                static_cast<std::uint32_t>(
-                    AlarmManager::SYNTAX_ERROR));
-            AlarmManager::GetInstance().Trigger(
-                AlarmManager::SYNTAX_ERROR,
-                sourceLineNumber);
+            const int alarm = NCPlcParseAlarm(parsedBlock.error);
+            markDispatchFailed(static_cast<std::uint32_t>(alarm));
+            AlarmManager::GetInstance().Trigger(alarm, sourceLineNumber);
             m_state = NCState::ALARM;
             return;
+        }
+
+        if (positioningDryRun && !m_ncPlcRow.active)
+        {
+            if (parsedBlock.isBlockSkip && m_isBlockSkipEnabled)
+            {
+                skipPositioningDryRunBlock(false);
+                return;
+            }
+            if (NCPositioningDryRun::SkipAuthored(parsedBlock))
+            {
+                skipPositioningDryRunBlock(NCPositioningDryRun::HasPositioningOrCoordinateG(parsedBlock));
+                return;
+            }
         }
 
         if(!rangeMarker.IsValid() && !ValidateRotarySpindleParsedScopeSameThread(parsedBlock,sourceLineNumber)) {
             markDispatchFailed(static_cast<std::uint32_t>(AlarmManager::G_Code_Invalid_parameter));
             return;
+        }
+
+        // Positioning owns its complete row. Diagnose it before resolver and M/T effects.
+        const bool helixPositionAuthored = NCMachiningTimePolicy::Contains(parsedBlock, 34) ||
+            NCMachiningTimePolicy::Contains(parsedBlock, 35);
+        const bool skipHelixPosition = helixPositionAuthored && parsedBlock.isBlockSkip &&
+            m_isBlockSkipEnabled && !m_ncPlcRow.active;
+        if (helixPositionAuthored && !skipHelixPosition)
+        {
+            NCBlock literal{};
+            int alarm=NCPreparedBlockQueueShadow::TryBuildLiteralBlock(parsedBlock,literal)
+                ? NCPositionHelix::LiteralAlarm(parsedBlock,literal) : AlarmManager::NC_HELIX_POSITION_LITERAL;
+            if(!alarm && m_rotarySpindle.active) alarm=AlarmManager::NC_HELIX_POSITION_SPINDLE_SCOPE;
+            if(alarm){
+                markDispatchFailed(static_cast<std::uint32_t>(alarm));
+                RejectHelixPositionSameThread(alarm,sourceLineNumber);
+                return;
+            }
+        }
+        // Reject a malformed literal G33 before generic time/macro handling or any M/T side effect.
+        if(NCMachiningTimePolicy::Contains(parsedBlock,33)){
+            NCBlock helix{};
+            const int alarm=NCPreparedBlockQueueShadow::TryBuildLiteralBlock(parsedBlock,helix)?
+                NCG33Source::LiteralAlarm(parsedBlock,helix):AlarmManager::EDM_ADMIT_LITERAL;
+            if(alarm){
+                markDispatchFailed(static_cast<std::uint32_t>(alarm));
+                AlarmManager::GetInstance().Trigger(alarm,sourceLineNumber);
+                ChangeState(NCState::HOLD);return;
+            }
         }
 
         // EDM355: G76 L cannot be consumed by a macro/tool/ordinary CNC owner.
@@ -5218,15 +5427,36 @@ void NCManager::ProcessExecutionEngine()
         // BASE58-PARSED-BEGIN: these branches never enter ExecuteBlock.
         // Reject before optional skip advances PC or control expressions are
         // evaluated. Variable reads inside allowed XYZ words remain supported.
+        const bool skipHelixOnPositioningRun = skipHelixPosition && !currentIsMacro &&
+            !m_edm94.latched && !m_edm171Air->selected && !m_rotarySpindle.active &&
+            !m_g76Sphere->active && !m_g76Orbit->active;
         if (CoordSys.IsTranslationRunFrozen() && !rangeMarker.IsValid() &&
             (parsedBlock.controlType != NCParsedControlType::NONE || parsedBlock.isBlockSkip) &&
-            !edm140AssignmentCandidate)
+            !edm140AssignmentCandidate && !skipHelixOnPositioningRun)
         {
             const NCTranslationSnapshot controlSource = CoordSys.GetTranslationSnapshot();
             std::uint32_t controlPresentMask = NCXYZFeedPresentMask(controlSource.axisIdentity);
             for (int axis = 3; axis < 8; ++axis)
                 if (m_motion.GetAxisContext(axis).isExist) controlPresentMask |= 1U << axis;
-            if ((controlPresentMask & ~7U) != 0U)
+            bool admittedControl = false;
+            if ((controlPresentMask & ~7U) && !currentIsMacro && !m_edm94.latched && !m_rotarySpindle.active &&
+                CoordSys.IsTranslationRunCurrent() && m_motion.MatchesNCTranslation(controlSource) &&
+                parsedBlock.controlType != NCParsedControlType::NONE && !parsedBlock.isBlockSkip)
+            {
+                if (m_g76Confirmation.physicalG76PC < 0 && IsEDM171AirGrantCurrentSameThread(true))
+                    admittedControl = NCPhysicalProgramControl::Scoped(*currentProgram, m_g76Confirmation.firstPC,
+                        m_g76Confirmation.terminalPC, currentPC);
+                if (!admittedControl)
+                {
+                    if (m_controlProofCache != currentProgram->GetGeneration())
+                    {
+                        m_controlsOnlyProgram = NCPhysicalProgramControl::SupportsOnlyControls(*currentProgram);
+                        m_controlProofCache = currentProgram->GetGeneration();
+                    }
+                    admittedControl = m_controlsOnlyProgram;
+                }
+            }
+            if ((controlPresentMask & ~7U) != 0U && !admittedControl)
             {
                 NCBlock controlGuard{};
                 controlGuard.isEmpty = false;
@@ -5248,7 +5478,80 @@ void NCManager::ProcessExecutionEngine()
         // BASE58-PARSED-END: original three-axis control branches follow.
 
         // 選擇性跳躍開啟時，整行不求值、不 Commit 任何 Macro Side Effect。
-        if (parsedBlock.isBlockSkip && m_isBlockSkipEnabled)
+        const bool skipControl = parsedBlock.isBlockSkip && m_isBlockSkipEnabled && !m_ncPlcRow.active;
+        const bool plcWrite = parsedBlock.controlType == NCParsedControlType::PLC_WRITE;
+        const bool plcWait = parsedBlock.controlType == NCParsedControlType::PLC_WAIT;
+        const bool usesPlc = plcWrite || plcWait || !parsedBlock.plcReads.empty();
+        NCPlcRowReader plcReader(MathParser);
+        const auto plcFail = [&](int alarm)
+        {
+            const auto address = plcReader.hasAddress() ? plcReader.lastAddress() :
+                (plcWrite ? parsedBlock.plcDestination :
+                    (parsedBlock.plcReads.empty() ? NCPlcAddress{} : parsedBlock.plcReads.front()));
+            const char* bank = address.bank == NCPlcBank::I ? "I" : address.bank == NCPlcBank::O ? "O" :
+                address.bank == NCPlcBank::R ? "R" : "DR";
+            RtPrintf("[NC-PLC] line=%d pc=%d alarm=%d address=%s%u lastValue=%.9g sampled=%u ticket=%llu elapsedMs=%llu\n",
+                sourceLineNumber, currentPC, alarm, bank, static_cast<unsigned>(address.index),
+                plcReader.lastValue(), plcReader.hasAddress() && plcReader.result() == NCPlcResult::Ok ? 1U : 0U,
+                static_cast<unsigned long long>(m_ncPlcRow.ticket), static_cast<unsigned long long>(m_ncPlcRow.elapsedMs));
+            markDispatchFailed(static_cast<std::uint32_t>(alarm));
+            m_ncPlcRow.dispatch = 0; // Already marked with the specific alarm.
+            RetireNCPlcRowSameThread();
+            AlarmManager::GetInstance().Trigger(alarm,sourceLineNumber);
+            m_state = NCState::ALARM;
+        };
+        const std::uint64_t plcRun = m_pathCoreLiveBookkeeping.currentRunToken;
+        if (m_ncPlcRow.active)
+        {
+            if (!usesPlc || !m_ncPlcRow.Matches(commitTarget,plcRun))
+            {
+                RetireNCPlcRowSameThread();
+                plcFail(AlarmManager::NC_PLC_TRANSACTION);
+                return;
+            }
+            if (m_ncPlcRow.dispatch) blockDispatchId = m_ncPlcRow.dispatch;
+        }
+        if (usesPlc && !skipControl)
+        {
+            if (parsedBlock.controlType == NCParsedControlType::NONE)
+            {
+                plcFail(AlarmManager::NC_PLC_PLACEMENT);
+                return;
+            }
+            const std::uint64_t depth = m_motion.GetQueueSize();
+            const bool drained = m_motion.IsGroupNCDrained();
+            if (depth || !drained)
+            {
+                ObservePreDispatchBarrier(NCPreDispatchBarrierKind::MACRO_DEPENDENCY,currentPC,sourceLineNumber,-1,depth,drained);
+                return;
+            }
+            ClearPreDispatchBarrier();
+            if (m_state != NCState::RUN || AlarmManager::GetInstance().HasAlarm() ||
+                m_motion.HasPendingSafetyOrRecoveryRequests() || !m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease))
+                return;
+            if (!m_ncPlcRow.active)
+            {
+                m_ncPlcRow.active = true;
+                m_ncPlcRow.target = commitTarget;
+                m_ncPlcRow.run = plcRun;
+            }
+            if (!m_ncPlcRow.ObserveClock(NCPlcClockMs()))
+            {
+                plcFail(AlarmManager::NC_PLC_UNAVAILABLE);
+                return;
+            }
+            if (!parsedBlock.plcReads.empty() && !m_ncPlcRow.valueReady)
+            {
+                const auto snapshot = plcReader.Begin();
+                if (snapshot != NCPlcResult::Ok)
+                {
+                    if (snapshot == NCPlcResult::Busy && m_ncPlcRow.elapsedMs < (plcWait ? parsedBlock.plcTimeoutMs : 2000U)) return;
+                    plcFail(snapshot == NCPlcResult::Busy ? AlarmManager::NC_PLC_UNAVAILABLE : NCPlcResultAlarm(snapshot));
+                    return;
+                }
+            }
+        }
+        if (skipControl)
         {
             blockSkippedBySwitch = true;
             // 直接略過，由共用收網邏輯推進 PC。
@@ -5273,6 +5576,70 @@ void NCManager::ProcessExecutionEngine()
                 if (rangeMarker.code == 182) m_executionRecords.OpenRange(rangeMarker.id, sourceLineNumber);
                 else m_executionRecords.CloseRange(rangeMarker.id, sourceLineNumber);
             }
+        }
+        else if (plcWrite || plcWait)
+        {
+            NCExpressionResolveError error = NCExpressionResolveError::NONE;
+            if (plcWrite)
+            {
+                if (!m_ncPlcRow.valueReady)
+                {
+                    if (!NCExpressionResolver::ResolvePlcWrite(parsedBlock,MathParser,m_ncPlcRow.value,error))
+                    {
+                        plcFail(PlcExpressionAlarm(plcReader,error));
+                        return;
+                    }
+                    m_ncPlcRow.plcEpoch = parsedBlock.plcReads.empty() ? NCPlcExchange::Instance().Epoch() : plcReader.epoch();
+                    m_ncPlcRow.valueReady = true;
+                    plcReader.End(); // Submit checks destination liveness under its own acquisition.
+                }
+                if (!m_ncPlcRow.ticket && m_ncPlcRow.elapsedMs >= 2000U)
+                {
+                    plcFail(AlarmManager::NC_PLC_WRITE_TIMEOUT);
+                    return;
+                }
+                // Reserve the program-side ledger before the PLC can accept an externally observable write.
+                if (!m_ncPlcRow.dispatch)
+                {
+                    if (!m_blockLifecycleLedger.IsNextBlockSlotAvailable()) return;
+                    m_ncPlcRow.dispatch = ensureBlockLifecycle();
+                    if (!m_ncPlcRow.dispatch) { plcFail(AlarmManager::NC_PLC_TRANSACTION); return; }
+                }
+                auto& exchange = NCPlcExchange::Instance();
+                const auto status = m_ncPlcRow.ticket ? exchange.Poll(m_ncPlcRow.ticket) :
+                    exchange.Submit(parsedBlock.plcDestination,m_ncPlcRow.value,m_ncPlcRow.ticket,m_ncPlcRow.plcEpoch);
+                if (status == NCPlcResult::Pending || status == NCPlcResult::Busy)
+                {
+                    if (m_ncPlcRow.elapsedMs >= 2000U) plcFail(AlarmManager::NC_PLC_WRITE_TIMEOUT);
+                    return;
+                }
+                if (status != NCPlcResult::Ok)
+                {
+                    plcFail(NCPlcResultAlarm(status));
+                    return;
+                }
+                m_ncPlcRow.ticket = 0; // Poll returned an already-published applied snapshot.
+            }
+            else
+            {
+                bool satisfied = false;
+                if (!NCExpressionResolver::ResolvePlcWait(parsedBlock,MathParser,satisfied,error))
+                {
+                    plcFail(PlcExpressionAlarm(plcReader,error));
+                    return;
+                }
+                // A later TRUE sample cannot prove that the condition was met before the deadline.
+                if (m_ncPlcRow.elapsedMs >= parsedBlock.plcTimeoutMs)
+                {
+                    plcFail(AlarmManager::NC_PLC_WAIT_TIMEOUT);
+                    return;
+                }
+                if (!satisfied) return;
+            }
+            InvalidatePathCoreReturnCursorSameThread();
+            ClearPathCoreReplayHistorySameThread();
+            InvalidatePathCoreHoldSameThread();
+            singleBlockCandidateKind = NCSingleBlockCandidateKind::PROGRAM_CONTROL;
         }
         else if (parsedBlock.controlType == NCParsedControlType::ASSIGNMENT)
         {
@@ -5326,7 +5693,7 @@ void NCManager::ProcessExecutionEngine()
                 assignment,
                 resolveError))
             {
-                const int alarmCode =
+                const int alarmCode = plcReader.result() != NCPlcResult::Ok ? NCPlcResultAlarm(plcReader.result()) :
                     resolveError == NCExpressionResolveError::INVALID_VARIABLE_INDEX
                     ? AlarmManager::MACRO_VARIABLE_INDEX_OUT_OF_RANGE
                     : AlarmManager::MATH_ERROR;
@@ -5341,10 +5708,10 @@ void NCManager::ProcessExecutionEngine()
 
             if (!MacroVariableRules::IsWritableIndex(assignment.prefix, assignment.index))
             {
-                RtPrintf("[TUNE01] event=VARIABLE_WRITE result=REJECT index=%d line=%d reason=READ_ONLY_TUNING_RESULT applied=0\n",
+                RtPrintf("[NC-MACRO] event=VARIABLE_WRITE result=REJECT index=%d line=%d reason=READ_ONLY applied=0\n",
                     assignment.index, sourceLineNumber);
-                markDispatchFailed(static_cast<std::uint32_t>(AlarmManager::MATH_ERROR));
-                AlarmManager::GetInstance().Trigger(AlarmManager::MATH_ERROR, sourceLineNumber);
+                markDispatchFailed(static_cast<std::uint32_t>(AlarmManager::NC_MACRO_READ_ONLY));
+                AlarmManager::GetInstance().Trigger(AlarmManager::NC_MACRO_READ_ONLY, sourceLineNumber);
                 m_state = NCState::ALARM;
                 return;
             }
@@ -5426,7 +5793,9 @@ void NCManager::ProcessExecutionEngine()
                 resolveError))
             {
                 int alarmCode = AlarmManager::MATH_ERROR;
-                if (resolveError == NCExpressionResolveError::INVALID_VARIABLE_INDEX)
+                if (plcReader.result() != NCPlcResult::Ok)
+                    alarmCode = NCPlcResultAlarm(plcReader.result());
+                else if (resolveError == NCExpressionResolveError::INVALID_VARIABLE_INDEX)
                 {
                     alarmCode = AlarmManager::MACRO_VARIABLE_INDEX_OUT_OF_RANGE;
                 }
@@ -5460,9 +5829,11 @@ void NCManager::ProcessExecutionEngine()
                     return;
                 }
 
+                const auto previousEpoch = m_motion.GetCurrentExecutionEpoch();
+                const auto branchReceipts = CapturePhysicalBranchRecipeSameThread(currentPC,targetPC,previousEpoch);
                 BeginLifecycleInterruptionShadow(
                     NCLifecycleInterruptionCause::GOTO_EPOCH,
-                    true);
+                    true, false, branchReceipts != 0U);
                 setPC(targetPC);
                 const MotionExecutionEpoch gotoEpoch =
                     m_motion.BeginNewExecutionEpoch(
@@ -5472,6 +5843,7 @@ void NCManager::ProcessExecutionEngine()
                     markDispatchFailed(
                         static_cast<std::uint32_t>(
                             AlarmManager::GROUP_GOTO_EPOCH));
+                    if (branchReceipts) RetainEDMRecipeSelectionSameThread();
                     TriggerMappingIntegrityAlarmOnce(AlarmManager::GROUP_GOTO_EPOCH, sourceLineNumber);
                     m_state = NCState::ALARM;
                     return;
@@ -5484,11 +5856,15 @@ void NCManager::ProcessExecutionEngine()
                     markDispatchFailed(
                         static_cast<std::uint32_t>(
                             AlarmManager::GROUP_GOTO_ARM));
+                    if (branchReceipts) RetainEDMRecipeSelectionSameThread();
                     TriggerMappingIntegrityAlarmOnce(AlarmManager::GROUP_GOTO_ARM, sourceLineNumber);
                     m_state = NCState::ALARM;
                     return;
                 }
+                CarryPhysicalBranchRecipeSameThread(branchReceipts,previousEpoch,gotoEpoch);
                 m_programChanged = true;
+                // Complete the new epoch rebase before a single-block stop can release this branch.
+                m_waitCallback = WaitAndClearQueueCallback;
             }
 
             singleBlockCandidateKind =
@@ -5844,6 +6220,25 @@ void NCManager::ProcessExecutionEngine()
                 }
             }
 
+            if (positioningDryRun && NCPositioningDryRun::SkipResolved(block))
+            {
+                skipPositioningDryRunBlock(NCPositioningDryRun::HasPositioningOrCoordinateG(block));
+                return;
+            }
+
+            // Reject resolved helix aliases before a mixed row can publish a
+            // coordinate transition or another motion side effect.
+            if (NCGCodeSemantics::Contains(block, 34) || NCGCodeSemantics::Contains(block, 35))
+            {
+                const int alarm = NCPositionHelix::LiteralAlarm(parsedBlock, block);
+                if (alarm != AlarmManager::NONE)
+                {
+                    markDispatchFailed(static_cast<std::uint32_t>(alarm));
+                    RejectHelixPositionSameThread(alarm, sourceLineNumber);
+                    return;
+                }
+            }
+
             // Computed G words cannot acquire record or motion authority as a marker.
             if (NCGCodeSemantics::Contains(block, 182) || NCGCodeSemantics::Contains(block, 183))
             {
@@ -5902,7 +6297,7 @@ void NCManager::ProcessExecutionEngine()
                 }
             }
             if(m_holdPolicy.declared&&(NCGCodeSemantics::Contains(block,1)||NCGCodeSemantics::Contains(block,2)||
-                NCGCodeSemantics::Contains(block,3)||NCGCodeSemantics::Contains(block,76))&&
+                NCGCodeSemantics::Contains(block,3)||NCGCodeSemantics::Contains(block,33)||NCGCodeSemantics::Contains(block,76))&&
                 !IsDeclaredHoldRecoveryPathSupportedSameThread(block)){
                 markDispatchFailed(static_cast<std::uint32_t>(AlarmManager::G_Code_Invalid_parameter));
                 RtPrintf("[HOLD] build=EDM332 event=SOURCE_REJECT pc=%d line=%d reason=HOLD_RECOVERY_UNSUPPORTED_LANE declaredPreviousParents=%u beforeFrame=1\n",
@@ -5938,15 +6333,6 @@ void NCManager::ProcessExecutionEngine()
 
             singleBlockCandidateKind =
                 ClassifySingleBlockCandidate(block);
-
-            if (block.mCount > 0)
-            {
-                const int singleBlockMCode = block.mCode[0];
-                singleBlockExplicitStopBypass =
-                    singleBlockMCode == 0 ||
-                    (singleBlockMCode == 1 &&
-                        m_isOptionalStopEnabled);
-            }
 
             bool isBarrier = false;
             if (block.mCount > 0)
@@ -6094,9 +6480,13 @@ void NCManager::ProcessExecutionEngine()
                 // racing missed exchange. A busy publication waits at the existing block barrier.
                 const bool baselineReadable=!physicalEDMDispatch || !m_edmProcessProfile.maxMissedPdoCycles ||
                     m_edmDispatchRetry.dispatch || m_edmDispatchStartTick;
+                // An EDM row sharing a spindle must use the qualified positional
+                // ACK. Missing scope cannot fall back to the group queue drain.
+                const bool concurrentEDM=physicalEDMDispatch&&m_rotarySpindle.active;
                 const bool groupStandstill = positionalDrained && baselineReadable &&
-                    (!(coordinateTransition || physicalEDMDispatch) || m_motion.HasExactExecutionDrainAcknowledgement(
-                        m_motion.GetCurrentExecutionEpoch(), m_programMotionLease));
+                    (!concurrentEDM||(m_rotarySpindle.concurrentEDM&&spindleXYZBarrier)) &&
+                    (!(coordinateTransition || physicalEDMDispatch || NCPositionHelix::IsCode(block.gCode)) || spindleXYZBarrier ||
+                        m_motion.HasExactExecutionDrainAcknowledgement(m_motion.GetCurrentExecutionEpoch(),m_programMotionLease));
                 preparedCutoverContext.legacyDrainSatisfied =
                     commandQueueDepth == 0ULL && groupStandstill;
                 if (commandQueueDepth > 0ULL || !groupStandstill)
@@ -6359,6 +6749,16 @@ void NCManager::ProcessExecutionEngine()
                     sourceLineNumber,
                     dispatchId);
                 TraceG76SphereStartupSameThread(34U,"AFTER_EXECUTE_BLOCK");
+            }
+            if (block.mCount > 0)
+            {
+                const int singleBlockMCode = block.mCode[0];
+                singleBlockExplicitStopBypass =
+                    singleBlockMCode == 0 ||
+                    (singleBlockMCode == 1 &&
+                        m_gmBlockTransaction.snapshot.active &&
+                        m_gmBlockTransaction.snapshot.dispatchId == dispatchId &&
+                        m_gmBlockTransaction.optionalStopAtDispatch);
             }
             m_currentExecutingBlockDispatchId =
                 NC_BLOCK_DISPATCH_ID_INVALID;
@@ -6844,6 +7244,15 @@ void NCManager::ProcessExecutionEngine()
         // Block Skip、Assignment、GOTO 與空白行會在這裡提交；
         // 一般 G/M Block 已先提交，重複呼叫由 lambda 保護。
         commitCurrentLine();
+        if (usesPlc && !skipControl)
+        {
+            if (!lineCommitSucceeded)
+            {
+                plcFail(AlarmManager::NC_PLC_TRANSACTION);
+                return;
+            }
+            m_ncPlcRow = {}; // GOTO can now invoke the same PC as a new transaction.
+        }
 
         // NC-0.2I.4 Single Block Controlled Cutover。
         //
@@ -7361,6 +7770,8 @@ WaitConditionFunc NCManager::DispatchSingleGCode(
     const NCBlock& sourceBlock,
     int gCode)
 {
+    if (IsPositioningDryRunActive() && !NCPositioningDryRun::AllowsG(gCode))
+        return nullptr;
     BeginExecutionRecordBlockSameThread(gCode);
     if (gCode == 76) PrintNCG76StartCheckpoint("DISPATCH_ENTRY", GetActiveDispatchPC());
     NCBlock block = sourceBlock;
@@ -7376,7 +7787,7 @@ WaitConditionFunc NCManager::DispatchSingleGCode(
 
     // EDM382 manual-external-power mode must never silently fall back to
     // fixed-feed CNC/SIM when its confirmed physical-GAP source is absent.
-    if(EDM382::SelectedOrInvalid()&&(gCode==1||gCode==2||gCode==3||gCode==76)&&
+    if(EDM382::SelectedOrInvalid()&&(NCFinishPolicy::IsProcessCode(gCode)||gCode==76)&&
        (EDM382::Current().configurationInvalid||
         (gCode==76?!IsG76SphereBlock(block):!IsEDMProcessPathCandidateSameThread(block)))){
         const int configAlarm=EDM382::FileAlarm(EDM382::Current(),0);
@@ -7390,7 +7801,7 @@ WaitConditionFunc NCManager::DispatchSingleGCode(
         return nullptr;
     }
     NCGCodeDescriptor edm137Descriptor{};
-    if (gCode != 1 && gCode != 2 && gCode != 3 && gCode != 180 && gCode != 38 && gCode != 39 &&
+    if (!NCFinishPolicy::IsProcessCode(gCode) && gCode != 180 && gCode != 38 && gCode != 39 &&
         NCGCodeSemantics::TryGetDescriptor(gCode, edm137Descriptor) &&
         edm137Descriptor.role == NCGCodeRole::PRIMARY_ACTION)
         ForceEDMPLCOutputsOffSameThread("NON_EDM_ACTION_DISPATCH");
@@ -7400,12 +7811,18 @@ WaitConditionFunc NCManager::DispatchSingleGCode(
     {
     case 0:
         return GCodeHandlers::Handle_G00(block, this);
+    case 34: case 35:
+        return StartHelixPositionSameThread(block);
     case 80:
         return StartG80SameThread(block);
     case 76: // Physical implemented contours and the existing native SIM sources.
         if (IsG76SphereBlock(block)) return StartG76SphereSameThread(block);
         ClearMachiningTimeTelemetrySameThread(); // Passive UI boundary; legacy motion remains unchanged.
         return StartG76OrbitSameThread(block);
+    case 33:
+        if(IsEDMProcessPathCandidateSameThread(block))return StartEDMProcessPathSameThread(block);
+        RejectG76SphereSameThread("G33_PHYSICAL_EDM_GRANT_REQUIRED",AlarmManager::EDM_ADMIT_GRANT);
+        return nullptr;
     case 1: // EDM307: explicitly confirmed EDM paths use the shared analytic parent.
         if (IsEDMProcessPathCandidateSameThread(block)) {
             TraceG76SphereStartupSameThread(36U,"BEFORE_SOURCE_START");
@@ -7537,6 +7954,292 @@ WaitConditionFunc NCManager::DispatchSingleGCode(
     }
 }
 
+bool NCManager::RejectHelixPositionSameThread(int alarm, int line)
+{
+    ForceEDMPLCOutputsOffSameThread("HELIX_POSITION_REJECT");
+    m_helixPositionIdentity = {};
+    m_helixPositionDispatch = NC_BLOCK_DISPATCH_ID_INVALID;
+    RtPrintf("[HELIX-POSITION] event=REJECT alarm=%d line=%d\n", alarm, line);
+    AlarmManager::GetInstance().Trigger(alarm, line);
+    ChangeState(NCState::ALARM);
+    return false;
+}
+
+bool NCManager::ValidateHelixPositionRowSameThread(const NCBlock& block, int pc, int line)
+{
+    if (m_mode != NCOperationMode::MEMORY || m_state != NCState::RUN ||
+        !m_macroStack.empty() || m_isG66Active)
+        return RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_LITERAL, line);
+
+    const auto* row = GetBaseProgramCache().TryGetLine(pc);
+    if (!row || pc != GetActiveDispatchPC() || (line != 0 && row->sourceLineNumber != line))
+        return RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_LITERAL, line);
+
+    const int alarm = NCPositionHelix::LiteralAlarm(row->parsedBlock, block);
+    if (alarm != AlarmManager::NONE)
+        return RejectHelixPositionSameThread(alarm, row->sourceLineNumber);
+    if (m_rotarySpindle.active)
+        return RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_SPINDLE_SCOPE,
+            row->sourceLineNumber);
+    return true;
+}
+
+void NCManager::CaptureFixedTranslationTravelSameThread()
+{
+    for (unsigned slot = 0U; slot < m_fixedTranslationTravel.size(); ++slot)
+    {
+        const auto& axis = m_motion.GetAxisContext(static_cast<int>(slot));
+        auto& saved = m_fixedTranslationTravel[slot];
+        saved.minimum[0] = axis.travelLimit1Negative_unit;
+        saved.minimum[1] = axis.travelLimit2Negative_unit;
+        saved.minimum[2] = axis.travelLimit3Negative_unit;
+        saved.maximum[0] = axis.travelLimit1Positive_unit;
+        saved.maximum[1] = axis.travelLimit2Positive_unit;
+        saved.maximum[2] = axis.travelLimit3Positive_unit;
+        saved.enabled[0] = axis.travelLimit1Enable;
+        saved.enabled[1] = axis.travelLimit2Enable;
+        saved.enabled[2] = axis.travelLimit3Enable;
+        saved.homed = axis.isHomed;
+        saved.positionalRotary = axis.isExist && axis.axisType == AxisType::ROTARY;
+        saved.shortestPath = axis.useShortestPath;
+        saved.rotaryModulo = axis.rotaryModulo;
+        saved.maximumVelocity = axis.maxVel_PPS;
+        saved.accelerationTime = axis.G00_acc_time;
+        saved.decelerationTime = axis.G00_dec_time;
+        saved.stopDecelerationTime = axis.Stop_dec_time;
+    }
+    m_fixedTranslationTravelGeneration = CoordSys.GetTranslationSnapshot().generation;
+}
+
+bool NCManager::PrepareHelixPositionSameThread(const NCBlock& block)
+{
+    const int pc = GetActiveDispatchPC();
+    const auto* row = GetBaseProgramCache().TryGetLine(pc);
+    const int line = row ? row->sourceLineNumber : 0;
+    if (!ValidateHelixPositionRowSameThread(block, pc, line)) return false;
+
+    const auto& rotary = m_motion.GetAxisContext(3);
+    if (!rotary.isExist || m_axisNames[3] != 'C')
+        return RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_AXIS_UNAVAILABLE, line);
+    if (rotary.axisType != AxisType::ROTARY)
+        return RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_AXIS_NOT_ROTARY, line);
+
+    const auto& lease = m_programMotionLease;
+    const auto epoch = m_motion.GetCurrentExecutionEpoch();
+    if (!lease.IsValid() || lease.owner != MotionOwner::AUTO ||
+        !m_motion.IsMotionOwnerLeaseCurrent(lease) ||
+        !m_motion.HasExactExecutionDrainAcknowledgement(epoch, lease) ||
+        !m_motion.IsGroupNCDrained() || !m_motion.IsGroupDone() ||
+        m_motion.HasPendingSafetyOrRecoveryRequests() ||
+        m_motion.GetMotionFeedbackOverflowCount() != 0ULL ||
+        m_motion.GetMotionFeedbackProducerNoticeOverflowCount() != 0ULL ||
+        m_motionFeedbackSequenceGapCount != 0ULL || Close_System_Com_flag ||
+        AlarmManager::GetInstance().HasAlarm() || Homing.IsActive() || IsFeedHoldActive())
+        return RejectHelixPositionSameThread(AlarmManager::PATH_EXECUTION_NOT_READY, line);
+
+    if (m_g80.active || m_g76Sphere->active || m_g76Orbit->active || m_edm94.latched ||
+        m_edm171Air->selected || m_pathFeed.pending || m_pathArc.pending ||
+        m_cncFeed.active || m_cncFeed.selected || m_cncFeed.count != 0U ||
+        m_pathHold.armed || m_pathHold.bound || m_pathReplay.pending ||
+        m_gapDryRun.active || m_gapPath.active || m_gapWindow.active || m_cutterLine.leadOutRequired ||
+        CoordSys.IsManualFrameEnabled() || CoordSys.currentDCode != 0 ||
+        !CoordSys.IsTranslationRunBound() || !CoordSys.IsTranslationRunCurrent())
+        return RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_FRAME, line);
+
+    const NCTranslationSnapshot candidate = CoordSys.GetTranslationSnapshot();
+    if (candidate.axisIdentity.exists[3] == 0U || candidate.axisIdentity.address[3] != 'C')
+        return RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_AXIS_UNAVAILABLE, line);
+    if (candidate.axisIdentity.nativeUnit[3] != 2U)
+        return RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_AXIS_NOT_ROTARY, line);
+    if (!MotionPositionHelix::Frame(candidate))
+        return RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_FRAME, line);
+    if (!IsPathCoreLiveNativeConfigCurrentSameThread())
+        return RejectHelixPositionSameThread(AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY, line);
+
+    for (unsigned slot = 0U; slot < MotionPositionHelix::AxisCount; ++slot)
+    {
+        const auto& axis = m_motion.GetAxisContext(static_cast<int>(slot));
+        if (!axis.isExist || axis.isVirtualAxis || axis.axisIndex != static_cast<int>(slot) ||
+            (slot < 3U && (axis.axisType != AxisType::LINEAR || m_axisNames[slot] != "XYZ"[slot])))
+            return RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_FRAME, line);
+        if (CoordSys.GetInvalidSoftwareTravelLimitMask(axis) != 0U)
+            return RejectHelixPositionSameThread(AlarmManager::SOFTWARE_TRAVEL_LIMIT_INVALID_CONFIG, line);
+    }
+
+    if (CoordSys.IsTranslationRunFrozen())
+    {
+        if (!IsFixedTranslationTravelCurrentSameThread() || !m_motion.MatchesNCTranslation(candidate))
+            return RejectHelixPositionSameThread(AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY, line);
+        return true;
+    }
+    if (!CoordSys.FreezeTranslationRun() ||
+        !SameNCTranslationSnapshot(candidate, CoordSys.GetTranslationSnapshot()) ||
+        !m_motion.PublishNCTranslation(candidate))
+        return RejectHelixPositionSameThread(AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY, line);
+
+    CaptureFixedTranslationTravelSameThread();
+    return true;
+}
+
+WaitConditionFunc NCManager::StartHelixPositionSameThread(const NCBlock& block)
+{
+    const int pc = GetActiveDispatchPC();
+    const auto* row = GetBaseProgramCache().TryGetLine(pc);
+    const int line = row ? row->sourceLineNumber : 0;
+    // PrepareFixedTranslationMotionSameThread established the frame before
+    // CapturePendingCommandState attached that same frame to the producer call.
+    if (!CoordSys.IsTranslationRunFrozen() ||
+        m_currentExecutingBlockDispatchId == NC_BLOCK_DISPATCH_ID_INVALID)
+    {
+        RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_LITERAL, line);
+        return nullptr;
+    }
+
+    const auto& frame = CoordSys.GetTranslationSnapshot();
+    std::array<double, MotionPositionHelix::AxisCount> start{};
+    auto targets = start;
+    for (unsigned slot = 0U; slot < start.size(); ++slot)
+    {
+        const auto& axis = m_motion.GetAxisContext(static_cast<int>(slot));
+        const double pulses = axis.logicalCmdPos.Load();
+        const double ppu = axis.resolution_PPR / axis.finalLead;
+        if (!std::isfinite(ppu) || ppu <= 0.0 || !std::isfinite(pulses) ||
+            !std::isfinite(start[slot] = pulses / ppu))
+        {
+            RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_PRECISION, line);
+            return nullptr;
+        }
+
+        targets[slot] = start[slot];
+        if (slot < 3U && block.has("XYZ"[slot]))
+        {
+            const double xyz = block.val("XYZ"[slot]);
+            const double offset = frame.distanceMode == 90 ?
+                NCTranslationAxisOffsetMM(frame, slot) : start[slot];
+            targets[slot] = xyz + offset;
+            if (!std::isfinite(targets[slot]) ||
+                (frame.distanceMode == 91 && xyz != 0.0 && targets[slot] == start[slot]))
+            {
+                RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_PRECISION, line);
+                return nullptr;
+            }
+        }
+    }
+
+    const double distance = MotionPositionHelix::XYZLength(start, targets);
+    if (distance == 0.0)
+    {
+        RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_LINEAR_TRAVEL, line);
+        return nullptr;
+    }
+    if (!MotionPositionHelix::EndC(start[3], distance, block.val('K'), targets[3]))
+    {
+        RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_PRECISION, line);
+        return nullptr;
+    }
+
+    for (unsigned slot = 0U; slot < targets.size(); ++slot)
+    {
+        const auto& axis = m_motion.GetAxisContext(static_cast<int>(slot));
+        if (!CoordSys.IsTargetWithinSoftwareTravelLimit(axis, start[slot]) ||
+            !CoordSys.IsTargetWithinSoftwareTravelLimit(axis, targets[slot]))
+        {
+            RejectHelixPositionSameThread(
+                CoordSys.GetSoftwareTravelLimitAlarmCode(axis, AlarmManager::PROGRAMMED_OVER_TRAVEL), line);
+            return nullptr;
+        }
+    }
+
+    ForceEDMPLCOutputsOffSameThread("HELIX_POSITION");
+    MotionExecutionIdentity identity{};
+    const std::vector<int> axes{0, 1, 2, 3};
+    const std::vector<double> nativeTargets(targets.begin(), targets.end());
+    if (!m_motion.TryHelixPositioningTransactionalTail(block.gCode, axes, nativeTargets,
+            block.has('F') ? block.val('F') : 0.0, block.val('K'), start.data(),
+            CoordSys.commandedMCS, &identity))
+    {
+        if (AlarmManager::GetInstance().HasAlarm())
+        {
+            ChangeState(NCState::ALARM);
+            return nullptr;
+        }
+        RejectHelixPositionSameThread(AlarmManager::NC_HELIX_POSITION_GEOMETRY, line);
+        return nullptr;
+    }
+    if (!identity.IsAssigned() || identity.source != MotionCommandSource::NC_MEMORY ||
+        identity.sourceBlockId != static_cast<MotionSourceBlockId>(pc) ||
+        identity.epoch != m_motion.GetCurrentExecutionEpoch())
+    {
+        m_motion.RequestEmergencyStopAllAxes();
+        RejectHelixPositionSameThread(AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY, line);
+        return nullptr;
+    }
+
+    m_helixPositionIdentity = identity;
+    m_helixPositionDispatch = m_currentExecutingBlockDispatchId;
+    m_motion.InvalidateHoldRecoveryContinuation();
+    CommitPositioningHandoffSameThread(block.gCode);
+    return &NCManager::WaitHelixPositionCallback;
+}
+
+bool NCManager::WaitHelixPositionCallback(NCManager* nc)
+{
+    if (!nc || nc->m_state != NCState::RUN || nc->IsFeedHoldActive() ||
+        AlarmManager::GetInstance().HasAlarm())
+        return false;
+
+    const auto identity = nc->m_helixPositionIdentity;
+    const auto dispatch = nc->m_helixPositionDispatch;
+    const int pc = nc->GetActiveDispatchPC(); // The engine advances only after both completion checks.
+    const auto& cache = nc->GetBaseProgramCache();
+    const auto* row = cache.TryGetLine(pc);
+    const int line = row ? row->sourceLineNumber : 0;
+    const auto reject = [nc,line]() {
+        nc->m_motion.RequestEmergencyStopAllAxes();
+        return nc->RejectHelixPositionSameThread(AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY, line);
+    };
+
+    if (nc->m_mode != NCOperationMode::MEMORY || !row || !identity.IsAssigned() ||
+        dispatch == NC_BLOCK_DISPATCH_ID_INVALID || dispatch != nc->m_waitingBlockDispatchId ||
+        identity.sourceBlockId != static_cast<MotionSourceBlockId>(pc) ||
+        identity.source != MotionCommandSource::NC_MEMORY ||
+        identity.epoch != nc->m_motion.GetCurrentExecutionEpoch() ||
+        !nc->m_motion.IsMotionOwnerLeaseCurrent(nc->m_programMotionLease) ||
+        nc->m_motion.HasPendingSafetyOrRecoveryRequests() ||
+        nc->m_motion.GetMotionFeedbackOverflowCount() != 0ULL ||
+        nc->m_motion.GetMotionFeedbackProducerNoticeOverflowCount() != 0ULL ||
+        nc->m_motionFeedbackSequenceGapCount != 0ULL ||
+        !nc->CoordSys.IsTranslationRunCurrent() ||
+        !nc->m_motion.MatchesNCTranslation(nc->CoordSys.GetTranslationSnapshot()))
+        return reject();
+
+    auto& ledger = nc->m_ncDispatchScratch->readAheadLedger;
+    if (!nc->m_blockLifecycleLedger.TryGetSnapshot(dispatch, ledger) || ledger.dispatchId != dispatch ||
+        !ledger.programCommitted || !ledger.programCommit.IsValid() || ledger.ncDispatchFailed ||
+        ledger.programCommit.scope != NCProgramScope::MEMORY ||
+        ledger.programCommit.frameId != NC_PROGRAM_FRAME_ID_INVALID ||
+        ledger.programCommit.sourcePC != pc || ledger.sourceLineNumber != line ||
+        ledger.programCommit.cacheGeneration != cache.GetGeneration() ||
+        ledger.motionCaptureOverflow || ledger.motionSegmentCount != 1U ||
+        ledger.motionFailedCount != 0U || ledger.terminalFailure)
+        return reject();
+
+    const auto& segment = ledger.motionSegments[0];
+    if (!segment.identity.Matches(identity) || segment.identity.source != identity.source ||
+        segment.identity.sourceBlockId != identity.sourceBlockId || !segment.producerAccepted)
+        return reject();
+    if (!segment.terminal) return false;
+    if (!segment.completed || !segment.runtimeAccepted || !segment.started ||
+        segment.owner != nc->m_programMotionLease.owner ||
+        segment.ownerGeneration != nc->m_programMotionLease.generation)
+        return reject();
+    if (!nc->m_motion.IsGroupNCDrained() || !nc->m_motion.IsGroupDone() ||
+        !nc->m_motion.HasExactExecutionDrainAcknowledgement(identity.epoch, nc->m_programMotionLease))
+        return false;
+
+    return true;
+}
+
 void NCManager::ExecuteBlock(
     const NCBlock& inputBlock,
     int sourcePC,
@@ -7544,6 +8247,10 @@ void NCManager::ExecuteBlock(
     NCBlockDispatchId dispatchId)
 {
     m_waitCallback = nullptr;
+    if (IsPositioningDryRunActive() && NCPositioningDryRun::SkipResolved(inputBlock))
+        return;
+    if ((NCGCodeSemantics::Contains(inputBlock,34) || NCGCodeSemantics::Contains(inputBlock,35)) &&
+        !ValidateHelixPositionRowSameThread(inputBlock,sourcePC,sourceLineNumber)) return;
     // EDM355: retain the exact inspection declaration before any side effect.
     if(NCOrbitCompletionPolicy::Requests(inputBlock)){
         const auto* source=GetBaseProgramCache().TryGetLine(sourcePC);std::uint32_t rounds=0U;
@@ -7592,7 +8299,7 @@ void NCManager::ExecuteBlock(
         (void)CommitHoldPolicySameThread(inputBlock,sourcePC,sourceLineNumber);return;
     }
     if(m_holdPolicy.declared&&(NCGCodeSemantics::Contains(inputBlock,1)||NCGCodeSemantics::Contains(inputBlock,2)||
-        NCGCodeSemantics::Contains(inputBlock,3)||NCGCodeSemantics::Contains(inputBlock,76))&&
+        NCGCodeSemantics::Contains(inputBlock,3)||NCGCodeSemantics::Contains(inputBlock,33)||NCGCodeSemantics::Contains(inputBlock,76))&&
         !IsDeclaredHoldRecoveryPathSupportedSameThread(inputBlock)){
         RtPrintf("[HOLD] build=EDM332 event=SOURCE_REJECT pc=%d line=%d reason=HOLD_RECOVERY_UNSUPPORTED_LANE declaredPreviousParents=%u\n",
             sourcePC,sourceLineNumber,m_holdPolicy.previousSegments);
@@ -7609,6 +8316,12 @@ void NCManager::ExecuteBlock(
         !ValidateG80BlockSameThread(inputBlock,sourcePC,sourceLineNumber))return;
     if(IsG76SphereBlock(inputBlock)&&
         !ValidateG76SphereBlockSameThread(inputBlock,sourcePC,sourceLineNumber))return;
+    if(NCGCodeSemantics::Contains(inputBlock,33)&&!IsEDMProcessPathCandidateSameThread(inputBlock)){
+        const auto* row=GetBaseProgramCache().TryGetLine(sourcePC);
+        const int alarm=row?NCG33Source::LiteralAlarm(row->parsedBlock,inputBlock):AlarmManager::EDM_ADMIT_SOURCE_ROW;
+        RejectG76SphereSameThread("G33_PHYSICAL_EDM_GRANT_REQUIRED",alarm?alarm:AlarmManager::EDM_ADMIT_GRANT,sourceLineNumber);
+        return;
+    }
     if(IsEDMProcessPathCandidateSameThread(inputBlock)&&
         !ValidateEDMProcessPathBlockSameThread(inputBlock,sourcePC,sourceLineNumber))return;
     // TUNE01: reject the full authored row before any EDM/settings/output side effect.
@@ -8703,6 +9416,7 @@ void NCManager::ClearPendingProgramRunStart(bool cancelled) noexcept
 {
     if (cancelled && m_programRunStartPending)
     {
+        m_positioningDryRun = false;
         ++m_startDiagnosticCancelled;
         m_startDiagnosticFinish = "CANCELLED";
     }
@@ -9474,6 +10188,7 @@ void NCManager::FinalizeProgramEnd()
     if (m_state.compare_exchange_strong(expectedState, endState,
         std::memory_order_acq_rel, std::memory_order_acquire))
     {
+        m_positioningDryRun = false;
         EndExecutionRecordRunSameThread(NCExecutionRecordWire::Completed);
         CommitEDMPhysicalSequenceEndSameThread();
         CompleteEDM94ProgramEndSameThread(edmEnd, releaseSample.executionEpoch);
@@ -10053,6 +10768,9 @@ void NCManager::BeginGMBlockTransaction(
     snapshot.mWaitComplete = mCallback == nullptr;
     snapshot.fromMainProgram = fromMainProgram;
 
+    // The single-block gate and the M01 post-action share the dispatch-time panel level.
+    m_gmBlockTransaction.optionalStopAtDispatch =
+        postAction == NCGMBlockPostAction::OPTIONAL_STOP_M01 && m_isOptionalStopEnabled;
     m_gmBlockTransaction.snapshot = snapshot;
     m_gmBlockTransaction.gCallback = gCallback;
     m_gmBlockTransaction.mCallback = mCallback;
@@ -10152,7 +10870,7 @@ bool NCManager::FinalizeGMBlockTransaction()
     switch (snapshot.postAction)
     {
     case NCGMBlockPostAction::PROGRAM_STOP_M00:
-        if (snapshot.fromMainProgram)
+        if (snapshot.fromMainProgram && !IsPositioningDryRunActive())
         {
             CaptureEDM149ConfirmationSameThread(snapshot.sourcePC,snapshot.dispatchId);
             CaptureG76OrbitConfirmationSameThread(snapshot.sourcePC,snapshot.dispatchId);
@@ -10164,7 +10882,7 @@ bool NCManager::FinalizeGMBlockTransaction()
 
     case NCGMBlockPostAction::OPTIONAL_STOP_M01:
         ++m_gmBlockTransactionCounters.m01Stops;
-        if (m_isOptionalStopEnabled)
+        if (m_gmBlockTransaction.optionalStopAtDispatch)
         {
             m_pauseAfterBlock = true;
         }
@@ -10540,6 +11258,8 @@ bool NCManager::ApplyControlledSingleBlockHold() noexcept
     m_pauseAfterBlock = false;
     m_legacySingleBlockPausePending = false;
     PausePathCoreLiveRetentionSameThread();
+    m_ncPlcHoldCause = NCPlcRuntimeFeedback::HoldCause::SingleBlock;
+    RecordNCPLCCompletedBoundarySameThread(boundary.sourceLineNumber);
     m_state = NCState::HOLD;
     m_waitCallback = WaitForCycleStartCallback;
     return true;
@@ -11327,8 +12047,11 @@ bool NCManager::ApplyProgramHoldResume(
     ClearHoldResumeAlarmAdmission(
         HoldResumeAdmissionKind::PROGRAM_HOLD);
     ResumePathCoreLiveRetentionSameThread();
-    CommitEDM149ConfirmationResumeSameThread();
-    CommitG76OrbitConfirmationResumeSameThread();
+    if (!IsPositioningDryRunActive())
+    {
+        CommitEDM149ConfirmationResumeSameThread();
+        CommitG76OrbitConfirmationResumeSameThread();
+    }
     // FIX15: successful admission/override commit, never a button-receive log.
     if (m_g76Orbit->active && m_g76Orbit->bound && m_g76Orbit->sourceG==76 && m_g76Orbit->mode==0U)
     {

@@ -7,8 +7,22 @@
 // EDM88: simulation-only acquisition qualification. The producer timestamp and
 // sequence are immutable evidence; observing a held conversion never refreshes
 // either. No clock read, I/O, allocation, output permission or borrowed pointer.
+class MotionCore;
 namespace EDM88
 {
+// Only the physical RT owner can issue elapsed time for a continuously
+// observed, position-parked spindle ramp in this exact machining session.
+class SpindleRecoveryDwell
+{
+public:
+    SpindleRecoveryDwell() noexcept=default;
+    std::uint64_t Us() const noexcept {return us_;}
+    bool Matches(std::uint64_t session) const noexcept {return !us_||(session&&session==session_);}
+private:
+    friend class ::MotionCore;
+    SpindleRecoveryDwell(std::uint64_t session,std::uint64_t us) noexcept:session_(session),us_(us){}
+    std::uint64_t session_=0ULL,us_=0ULL;
+};
 enum class SourceKind : std::uint8_t { None, Simulation, Physical };
 struct Identity
 {
@@ -166,12 +180,12 @@ public:
         evidence_.lastFrame=frame; ++evidence_.freshFrames; return true;
     }
     bool RequalifyPhysicalAfterTransportGap(const Frame& frame,std::uint64_t nowUs,
-        std::uint64_t maxTransportGapUs=100000ULL) noexcept
+        std::uint64_t maxTransportGapUs=100000ULL,SpindleRecoveryDwell spindleDwell={}) noexcept
     {
         if (!maxTransportGapUs || maxTransportGapUs > 5000000ULL || !active_ || !physical_ || evidence_.faulted || !evidence_.freshFrames ||
             !nowUs || nowUs <= lastObserverUs_ ||
             nowUs < evidence_.lastFrame.capturedAtUs ||
-            nowUs - evidence_.lastFrame.capturedAtUs > maxTransportGapUs) return Fail(Reason::ObserverClock);
+            nowUs - evidence_.lastFrame.capturedAtUs > maxTransportGapUs+spindleDwell.Us()) return Fail(Reason::ObserverClock);
         if (!SameIdentity(frame.identity,config_.identity)) return Fail(Reason::Identity);
         if (!frame.valid || !std::isfinite(frame.voltageV) || frame.voltageV < 0.0 || frame.voltageV > 300.0)
             return Fail(Reason::Invalid);

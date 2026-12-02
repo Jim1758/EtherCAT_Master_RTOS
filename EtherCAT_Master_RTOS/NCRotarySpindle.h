@@ -126,6 +126,30 @@ public:
         Publish();return true;
     }
 
+    // Rebase only an already-owned spindle after the physical EDM adapter
+    // has measured standstill and an adjacent, accepted zero on every member.
+    // Preserve all speed requests, stop/reversal intents and ownership.
+    bool RebaseTransportStop(const Input& in,const std::array<unsigned,Count>& zeroSamples) noexcept
+    {
+        if(!m_active||m_snapshot.fault!=Code::None||!in.scope.Same(m_scope)||in.tick<=m_tick||
+           in.tick!=in.physicalSequence||!in.pdoValid||!in.configurationCurrent||
+           !in.memoryProgram||!in.programCommitted||in.lifecycle!=Lifecycle::Run)return false;
+        for(unsigned i=0;i<Count;++i)if(m_config[i].enabled){
+            const auto& a=in.axis[i];
+            if(!a.sourceValid||a.positioningActive||!std::isfinite(a.actualRpm)||
+               std::fabs(a.actualRpm)>m_config[i].stoppedToleranceRpm||
+               !a.finalZeroSent||a.zeroSendTick!=in.tick-1ULL||
+               a.zeroSendRequestSequence!=m_axis[i].out.requestSequence||zeroSamples[i]<RequiredSamples)return false;
+        }
+        for(unsigned i=0;i<Count;++i)if(m_config[i].enabled){
+            auto& a=m_axis[i];a.out.commandRpm=a.out.pulsesPerSecond=0.0;
+            a.out.zeroDemand=true;a.out.ready=false;a.readySamples=0U;
+            a.zeroSamples=RequiredSamples;a.lastZeroDemandTick=in.tick;a.lastZeroSequence=a.out.requestSequence;
+            if(a.out.phase==Phase::Running)a.out.phase=Phase::Ramping;
+        }
+        m_tick=in.tick;m_physicalSequence=in.physicalSequence;Publish();return true;
+    }
+
     // A premature START is consumed as a floor. Reusing its sequence after
     // standstill cannot restart a spindle. This only stages a restart intent;
     // the next fresh Run sample must revalidate every source and scope.

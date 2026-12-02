@@ -32,6 +32,8 @@ constexpr unsigned CircleSegments = 24U;
 constexpr unsigned LayerSegments = CircleSegments + 3U;
 constexpr unsigned MaximumLayers = 4096U;
 constexpr double MaximumNativeFeedMmMin = 100000.0;
+// Coordinate equivalence used by the frozen frame and P50 orientation.
+constexpr double CoordinateMappingToleranceMm = 1.e-9;
 constexpr double Pi = 3.14159265358979323846264338327950288;
 
 enum class RadiusLaw : std::uint8_t { Linear = 0U, TrueSphere = 1U };
@@ -284,19 +286,33 @@ inline bool Derive(const Input& input, const Limits& limits, Descriptor& out) no
     if (!FinitePoint(out.axis) || !Finite(out.travelMm) || out.travelMm < limits.minimumTravelMm ||
         out.travelMm > limits.maximumTravelMm || !Normalize(out.axis)) return false;
 
-    // Keep the signed machining axis. Only the basis normal is canonicalized,
-    // so changing +Z to -Z does not accidentally reverse the retreat direction.
+    // A G90 inverse transform can leave a residual when the program repeats
+    // its current X/Y coordinates. Keep the exact axis for all positions and
+    // retreats. Use tolerance only to choose the discrete orientation of a ring.
+    // Bound the tie by coordinate resolution and by angular roundoff for short
+    // moves. Exact axial directions retain their original cardinal basis.
+    double coordinateMagnitude = out.travelMm;
+    for (unsigned i = 0U; i < 3U; ++i)
+        coordinateMagnitude = (std::max)(coordinateMagnitude,
+            (std::max)(std::fabs(input.start[i]),std::fabs(input.end[i])));
+    const double epsilon = std::numeric_limits<double>::epsilon();
+    const double coordinateTolerance = (std::max)(CoordinateMappingToleranceMm,
+        64.0 * epsilon * coordinateMagnitude);
+    const double directionTolerance = (std::min)(std::sqrt(epsilon),
+        coordinateTolerance / out.travelMm);
     Point3 normal = out.axis;
     for (int i = 2; i >= 0; --i)
-        if (normal[static_cast<unsigned>(i)] != 0.0)
+        if (std::fabs(normal[static_cast<unsigned>(i)]) > directionTolerance)
         {
             if (normal[static_cast<unsigned>(i)] < 0.0)
                 for (unsigned j=0U;j<3U;++j) normal[j] = -normal[j];
             break;
         }
+    const double smallest = (std::min)(std::fabs(normal[0]),
+        (std::min)(std::fabs(normal[1]),std::fabs(normal[2])));
     unsigned least = 0U;
-    for (unsigned i = 1U; i < 3U; ++i)
-        if (std::fabs(normal[i]) < std::fabs(normal[least])) least = i;
+    while (least < 2U && std::fabs(normal[least]) > smallest + directionTolerance)
+        ++least;
     Point3 reference{}; reference[least] = 1.0;
     out.u = Cross(reference,normal);
     if (!Normalize(out.u)) return false;

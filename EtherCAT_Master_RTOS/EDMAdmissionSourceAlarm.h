@@ -20,9 +20,14 @@ inline int Rejected(const NCParsedBlock& parsed,const NCBlock& block,bool physic
         return AlarmManager::EDM_ADMIT_LITERAL;
     if(block.gCode==76){
         const double p=block.val('P');
+        const bool expansionMode=NCG76ExpansionPolicy::Applies(p);
+        NCG76ExpansionPolicy::Options expansion{};
+        if(expansionMode&&(!NCG76ExpansionPolicy::Resolve(block,expansion)||
+           (block.has('I')&&!ExactUnsignedWord(parsed,block,'I',1U))))return AlarmManager::EDM_ADMIT_SOURCE_WORDS;
+        const bool hasTaperMode=block.has('I')&&!expansionMode;
         unsigned taper=0U,quadrant=0U;double angle=0.0;
-        if(!NCG76TaperPolicy::Resolve(p,physical,block.has('I'),block.val('I'),block.has('A'),block.val('A'),taper,angle)||
-           (block.has('I')&&!ExactUnsignedWord(parsed,block,'I',1U)))return AlarmManager::EDM_ADMIT_TAPER_OPTION;
+        if(!NCG76TaperPolicy::Resolve(p,physical,hasTaperMode,block.val('I'),block.has('A'),block.val('A'),taper,angle)||
+           (hasTaperMode&&!ExactUnsignedWord(parsed,block,'I',1U)))return AlarmManager::EDM_ADMIT_TAPER_OPTION;
         if(!NCG76QuadrantPolicy::Resolve(p,physical,block.has('J'),block.val('J'),quadrant)||
            (block.has('J')&&!ExactUnsignedWord(parsed,block,'J',1234U)))return AlarmManager::EDM_ADMIT_QUADRANT;
         if(NCMachiningTimePolicy::PolygonMode(p)&&(!block.has('Q')||block.val('Q')<3.0||

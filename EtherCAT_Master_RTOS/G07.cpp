@@ -125,7 +125,7 @@ namespace GCodeHandlers
             nc->ChangeState(NCState::HOLD);
             return nullptr;
         }
-        nc->MacroSys.SetVar('$', 1, profileCode);
+        nc->MacroSys.SetSysVar(1, profileCode);
         nc->CommitPositioningHandoffSameThread(profileCode);
         return CheckPositioningMotionDone;
     }

@@ -147,7 +147,7 @@ namespace EDMConditionStartupIO
             std::string defaults;
             for (const auto& f : c.fields) {
                 s << ",F" << f.id; defaults += ',';
-                if (!f.enabled) continue;
+                if (!f.enabled || EDMRecipe::IsReservedConditionField(c, f.id)) continue;
                 if (!f.stages.empty()) defaults += "S:" + std::to_string(f.stages.front().id);
                 else {
                     const EDMRecipe::Value value = EDMSpecialGapGainDefinition::Exact(f)?
@@ -193,20 +193,24 @@ namespace EDMConditionStartupIO
         }
         inline bool BootstrapDefinitions(const std::string& directory, StartupResult& state) {
             const char* const names[] = { "Fields.csv", "Stages.csv", "Catalog.ini" };
-            const char* const values[] = { EDMConditionDefaults::Fields, EDMConditionDefaults::Stages, EDMConditionDefaults::Catalog };
-            bool anyMissing = false;
+            const char* const legacy[] = { EDMConditionDefaults::Fields, EDMConditionDefaults::Stages, EDMConditionDefaults::Catalog };
+            const auto current = EDMConditionDefaults::CurrentDefinitionBytes();
+            bool anyMissing = false, matchesCurrent = true, matchesLegacy = true;
             for (unsigned i = 0U; i < 3U; ++i) {
                 const Presence presence = Probe(Join(directory, names[i]));
                 if (presence == Presence::Missing) anyMissing = true;
                 else {
                     std::string existing;
                     // An interrupted first bootstrap may have created an exact seed subset.
-                    if (!ReadBytes(Join(directory, names[i]), existing, 128U * 1024U) || existing != values[i]) return false;
+                    if (!ReadBytes(Join(directory, names[i]), existing, 128U * 1024U)) return false;
+                    matchesCurrent = matchesCurrent && existing == current[i];
+                    matchesLegacy = matchesLegacy && existing == legacy[i];
                 }
             }
-            if (!anyMissing || !EnsureDirectory(directory)) return false;
+            if (!anyMissing || (!matchesCurrent && !matchesLegacy) || !EnsureDirectory(directory)) return false;
             for (unsigned i = 0U; i < 3U; ++i)
-                if (Probe(Join(directory, names[i])) == Presence::Missing && !WriteBytes(Join(directory, names[i]), values[i], true)) return false;
+                if (Probe(Join(directory, names[i])) == Presence::Missing &&
+                    !WriteBytes(Join(directory, names[i]), matchesCurrent ? current[i] : legacy[i], true)) return false;
             state.generated = true; state.recovered = true; return true;
         }
     }
@@ -317,6 +321,7 @@ namespace EDMConditionStartupIO
                     state.allowPersistence&&!state.emergencyDisplay))return false;
                 if(!EDMRecipeConfigIO::FinalizeSpecialGapGainCompatibility(base,*candidate,state.diagnostic,
                     state.allowPersistence&&!state.emergencyDisplay))return false;
+                EDMRecipe::RetireConditionFields(*candidate);
                 if ((!goodIndex || indexedNames != loadedNames) && state.allowPersistence) {
                     const std::string indexPath = Detail::Join(base, "ConditionIndex.csv");
                     // Startup is not cyclic. Preserve the previous valid index before replacing it.

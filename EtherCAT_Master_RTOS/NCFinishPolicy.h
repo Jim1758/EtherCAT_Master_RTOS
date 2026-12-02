@@ -13,7 +13,7 @@ namespace NCFinishPolicy
 {
 constexpr char CountAddress='L';
 constexpr std::uint32_t MaximumForcedFlushes=99U;
-inline bool IsProcessCode(int code) noexcept {return code==1||code==2||code==3;}
+inline bool IsProcessCode(int code) noexcept {return code==1||code==2||code==3||code==33;}
 inline bool LiteralNumber(const std::string& text,double& output) noexcept
 {
     if(text.find('\0')!=std::string::npos)return false;
@@ -39,7 +39,7 @@ inline bool Requests(const NCParsedBlock& parsed) noexcept
     for(int i=0;i<parsed.gCount&&i<NC_MAX_G_CODES_PER_BLOCK;++i){
         double code=0.0;
         if(LiteralNumber(parsed.gExpressions[static_cast<std::size_t>(i)],code)&&
-           (code==1.0||code==2.0||code==3.0))return true;
+           (code==1.0||code==2.0||code==3.0||code==33.0))return true;
     }
     return false;
 }

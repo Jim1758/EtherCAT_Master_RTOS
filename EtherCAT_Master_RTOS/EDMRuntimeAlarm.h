@@ -148,7 +148,7 @@ inline bool AlreadyReported(const MotionG76SphereFeedback* receipt,std::uint64_t
 inline bool IsRuntimeDetail(int code) noexcept
 {
     return (code>=AlarmManager::RT_INPUT && code<=AlarmManager::RT_OBSERVER_INVALID) ||
-        (code>=AlarmManager::RT_PARENT_BINDING && code<=AlarmManager::RT_RETURN_ADVANCE);
+        (code>=AlarmManager::RT_PARENT_BINDING && code<=AlarmManager::RT_SPINDLE_SPEED_REQUAL);
 }
 inline int Process(NCG76SphereGapProcess::Reason reason) noexcept
 {

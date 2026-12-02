@@ -169,6 +169,41 @@ namespace EDMRecipe
         std::vector<FieldDefinition> fields;
         std::vector<Table> tables;
     };
+    // These numeric columns remain part of the profile-1 file layout. They are
+    // field IDs, independent of the E1..E1000 row number.
+    inline bool IsReservedConditionField(const Catalog& catalog, std::uint16_t id) noexcept
+    {
+        return catalog.schemaVersion == 2U && catalog.profileId == 1U && (id == 14U || id == 28U);
+    }
+
+    // Boot/background only, after validating the original schema and all cells.
+    // Disk files retain authored values for use with earlier versions.
+    inline void RetireConditionFields(Catalog& catalog) noexcept
+    {
+        for (std::size_t i = 0U; i < catalog.fields.size(); ++i)
+        {
+            auto& field = catalog.fields[i];
+            if (!IsReservedConditionField(catalog, field.id)) continue;
+            const char* reservedKey = field.id == 14U ? "Reserved014" : "Reserved028";
+            // Semantic keys are unique even for disabled fields. A custom
+            // definition may already own this display placeholder elsewhere.
+            bool keyAvailable = true;
+            for (const auto& other : catalog.fields)
+                if (other.id != field.id && std::strcmp(other.semanticKey, reservedKey) == 0)
+                    keyAvailable = false;
+            if (keyAvailable) std::strcpy(field.semanticKey, reservedKey);
+            std::strcpy(field.name, field.id == 14U ? "\xe5\x82\x99\xe7\x94\xa8 014" : "\xe5\x82\x99\xe7\x94\xa8 028");
+            std::strcpy(field.unit, "raw");
+            field.enabled = field.unitConfirmed = false;
+            field.decimals = 6U;
+            field.minimum = field.maximum = 0LL;
+            field.stages.clear();
+            for (auto& table : catalog.tables)
+                for (std::size_t row = 0U; row < RowsPerTable; ++row)
+                    table.cells[row * catalog.fields.size() + i] = Cell{};
+        }
+    }
+
     struct Validation
     {
         Error error = Error::None;
@@ -327,6 +362,7 @@ namespace EDMRecipe
             Validation diagnostic{};
             if (!candidate || !ValidateCatalog(*candidate, diagnostic))
             { m_error = candidate ? diagnostic.error : Error::InvalidCatalog; return false; }
+            RetireConditionFields(*candidate);
             m_catalog = std::move(candidate);
             m_ready = true;
             m_error = Error::None;
@@ -343,6 +379,11 @@ namespace EDMRecipe
             std::unique_ptr<const Catalog>& retired) noexcept
         {
             if (!candidate || retired) return false;
+            // The worker projects reserved fields out before publishing. Reject
+            // a legacy candidate that skipped that step without scanning rows
+            // or modifying the live catalog on the NC owner thread.
+            for (const auto& field : candidate->fields)
+                if (field.enabled && IsReservedConditionField(*candidate, field.id)) return false;
             retired.swap(m_catalog);
             m_catalog.reset(candidate.release()); // m_catalog is empty after swap.
             m_attempted = m_ready = true; m_error = Error::None;

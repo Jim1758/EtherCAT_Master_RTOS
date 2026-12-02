@@ -30,13 +30,14 @@ bool ParseText(const std::string& text,Config& output,std::string& errorKey)
 {
     errorKey="FILE_SIZE";if(text.size()>MaximumFileBytes)return false;
     Config candidate{};
-    const std::array<const char*,10U> names{{"retreatFeedMmMin","resumeFeedMmMin","jogRecoveryFeedMmMin",
+    constexpr std::array<const char*,11U> names{{"retreatFeedMmMin","resumeFeedMmMin","jogRecoveryFeedMmMin",
         "retreatAccelSeconds","retreatDecelSeconds","resumeAccelSeconds","resumeDecelSeconds",
-        "jogAccelSeconds","jogDecelSeconds","historyMaxPrevious"}};
-    const std::array<double*,9U> targets{{&candidate.retreatFeedMmMin,&candidate.resumeFeedMmMin,
+        "jogAccelSeconds","jogDecelSeconds","trackingWindowMm","historyMaxPrevious"}};
+    const std::array<double*,10U> targets{{&candidate.retreatFeedMmMin,&candidate.resumeFeedMmMin,
         &candidate.jogRecoveryFeedMmMin,&candidate.retreatAccelSeconds,&candidate.retreatDecelSeconds,
-        &candidate.resumeAccelSeconds,&candidate.resumeDecelSeconds,&candidate.jogAccelSeconds,&candidate.jogDecelSeconds}};
-    std::array<bool,10U> seen{};
+        &candidate.resumeAccelSeconds,&candidate.resumeDecelSeconds,&candidate.jogAccelSeconds,&candidate.jogDecelSeconds,
+        &candidate.trackingWindowMm}};
+    std::array<bool,names.size()> seen{};
     const bool bom=text.size()>=3U&&static_cast<unsigned char>(text[0])==0xEFU&&
         static_cast<unsigned char>(text[1])==0xBBU&&static_cast<unsigned char>(text[2])==0xBFU;
     std::istringstream input(bom?text.substr(3U):text);std::string line;
@@ -51,8 +52,11 @@ bool ParseText(const std::string& text,Config& output,std::string& errorKey)
         errorKey=key.empty()?"EMPTY_KEY":key;
         if(field==names.size()||seen[field])return false;
         double value=0.0;if(!Number(Trim(line.substr(equal+1U)),value))return false;
-        if(field==9U){if(value!=15.0)return false;candidate.historyMaxPrevious=15U;}
-        else *targets[field]=value;
+        if(field==targets.size()){if(value!=15.0)return false;candidate.historyMaxPrevious=15U;}
+        else{
+            if(targets[field]==&candidate.trackingWindowMm&&value<0.0)return false;
+            *targets[field]=value;
+        }
         seen[field]=true;
     }
     errorKey="PROFILE";if(!Valid(candidate))return false;

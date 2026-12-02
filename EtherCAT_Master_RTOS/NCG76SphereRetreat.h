@@ -119,6 +119,13 @@ inline bool ContourLocate(const Geometry& g,double station,bool reverse,Span& ou
     if(!ContourTotal(g,total)||!std::isfinite(station)||station<0.0||station>total)return false;
     const double probe=reverse&&station>0.0?std::nextafter(station,-std::numeric_limits<double>::infinity()):station;
     if(probe<ContourApproachLength(g)){
+        if(NCG76OrbitContour::Detail::AnalyticSpiral(g)){
+            const auto& cache=g.orbit.coarsePrefix;
+            const unsigned growth=NCG76OrbitContour::Detail::SpiralIndex(g);
+            const unsigned index=probe<cache[1]?0U:probe<cache[2]?growth:growth+1U;
+            return ContourSpan(g,Stage::ContourNominal,index,out)&&
+                probe>=out.start&&probe<out.end&&station>=out.start&&station<=out.end;
+        }
         if(NCG76OrbitContour::IsRadial(g)){
             // Procedural layer counts may exceed the legacy seven cached prefixes.
             // All half-open boundaries use the same immutable vertex station.
@@ -339,6 +346,8 @@ inline bool Evaluate(const Geometry& g,const Span& span,double fraction,Point8& 
         if(!ContourSpan(g,span.stage,span.layer,expected)||span.start!=expected.start||
            span.end!=expected.end||span.length!=expected.length)return false;
         if(span.stage==Stage::ContourNominal){
+            if(NCG76OrbitContour::IsSpiralLeg(g,span.layer))
+                return NCG76OrbitContour::SpiralAt(g,fraction,point,center,tangent,curvature);
             double length=0.0,prefix=0.0;
             if(!NCG76OrbitContour::NominalLegAt(g,span.layer,begin,end,center,length,prefix)||
                !NCG76OrbitContour::NominalCenterAt(g,span.layer,fraction,center))return false;

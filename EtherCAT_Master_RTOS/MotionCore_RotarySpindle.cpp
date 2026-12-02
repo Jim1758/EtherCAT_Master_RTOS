@@ -119,11 +119,37 @@ bool MotionCore::IsRotarySpindleXYZFeedCommandAllowed(const MotionCommand& comma
         IsRotarySpindleXYZFeedCommandAllowed(command,frozen);
 }
 
-bool MotionCore::IsRotarySpindleXYZGroupAllowed() const noexcept
+bool MotionCore::IsRotarySpindleConcurrentCommandAllowed(const MotionCommand& cmd) const noexcept
+{
+    if(!IsMotionEDMCommissioningMarkerEncodingValid(cmd))return false;
+    if(!cmd.g76SphereAir)return !cmd.edmSpindleAxisMask&&IsRotarySpindleXYZFeedCommandAllowed(cmd);
+    const auto mask=static_cast<std::uint32_t>(cmd.edmSpindleAxisMask);
+    if(!mask||(mask&~0x38U)||!cmd.execution.IsAssigned()||cmd.execution.source!=MotionCommandSource::NC_MEMORY||
+       cmd.ownerLease.owner!=MotionOwner::AUTO||cmd.axisCount<3||cmd.axisCount>6||
+       cmd.mode!=InterpolationMode::LINEAR||cmd.commandPathMode!=MotionCommandPathMode::EXACT_STOP)return false;
+    EDMSpindlePermit p{};
+    if(!m_edmSpindlePermit.Read(p).Ready()||!p.run||!p.session||p.spindleMask!=mask||
+       p.identity.epoch!=cmd.execution.epoch||p.identity.segmentId!=cmd.execution.segmentId||
+       p.identity.sourceBlockId!=cmd.execution.sourceBlockId||p.identity.source!=cmd.execution.source||
+       !p.owner.Matches(cmd.ownerLease)||m_g76SphereClaim.load(std::memory_order_acquire)!=p.session||
+       m_g76SpherePhysicalClaim.load(std::memory_order_acquire)!=p.session||
+       m_rotarySpindleClaim.load(std::memory_order_acquire)!=p.run||
+       GetRotarySpindleConcurrentAxisMask(cmd.execution.epoch,cmd.ownerLease)!=mask)return false;
+    std::uint32_t positions=0U;
+    for(int i=0;i<cmd.axisCount;++i){
+        const int axis=cmd.axisIndices[i];if(axis<0||axis>5||(positions&(1U<<axis)))return false;
+        positions|=1U<<axis;
+    }
+    return (positions&7U)==7U&&positions==p.positionMask&&!(positions&mask)&&
+        (positions|mask)==EDM384Axes::ExistingMask(cmd.sourceTranslation.axisIdentity);
+}
+
+bool MotionCore::IsRotarySpindleConcurrentGroupAllowed() const noexcept
 {
     const auto& r=m_rotarySpindle;
     if(!m_Group.isActive||!r.loaded||r.fault||
-       !IsRotarySpindleXYZFeedCommandAllowed(m_Group.currentCmd,r.frozen)||
+       !IsRotarySpindleConcurrentCommandAllowed(m_Group.currentCmd)||
+       (m_Group.currentCmd.g76SphereAir&&(!m_g76SphereRunning||!IsG76SpindleScopeCurrent(m_g76SphereFrozen)))||
        m_Group.mode!=InterpolationMode::LINEAR||m_Group.pathMode!=PathMode::EXACT_STOP||
        m_Group.enableHistory||m_Group.enableTransform||m_Group.jumpManager.state!=JumpState::IDLE||
        m_Group.axisCount!=m_Group.currentCmd.axisCount)return false;
@@ -142,7 +168,7 @@ bool MotionCore::IsRotarySpindleXYZQueueAllowed() const noexcept
     if(!r.loaded||r.fault||!r.frozen.allowXYZFeed||queued!=1U||
         GetCommandIngressSize()!=1U||GetCommandReplaySize())return false;
     MotionCommand next{};
-    return m_Group.cmdQueue.ConsumerTryPeek(next)&&IsRotarySpindleXYZFeedCommandAllowed(next,r.frozen);
+    return m_Group.cmdQueue.ConsumerTryPeek(next)&&IsRotarySpindleConcurrentCommandAllowed(next);
 }
 
 bool MotionCore::IsRotarySpindleAuthorityCurrent(const RotarySpindleFrozen& f) const noexcept
@@ -190,6 +216,7 @@ bool MotionCore::BeginRotarySpindleSession(const NCSpindleDispatch::Authority& a
     const NCSpindleDispatch::Config& config,bool allowXYZFeed) noexcept
 {
     if(!authority.Valid()||authority.scope.runToken<=m_rotarySpindleProducerRun||IsRotarySpindleSessionClaimed()||
+        m_g76SphereBarrier.load(std::memory_order_acquire)||
         authority.scope.epoch>UINT32_MAX||authority.scope.ownerGeneration>UINT32_MAX||
         !m_pContexts||!m_pDrives||m_pContexts->size()!=m_pDrives->size()||m_pContexts->size()>8U)return false;
     RotarySpindleFrozen f{};f.authority=authority;f.config=config;f.slots=static_cast<std::uint32_t>(m_pDrives->size());
@@ -317,11 +344,20 @@ void MotionCore::ObserveRotarySpindleRuntimeInput() noexcept
         (!previousTick||r.tick==previousTick+1ULL);
     const bool configuration=IsRotarySpindleConfigurationCurrent(r.frozen);
     const bool authority=IsRotarySpindleAuthorityCurrent(r.frozen);
-    if(!fresh)ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Source,true);
+    const bool quarantined=r.initialized&&!r.fault&&m_g76Dropout.active&&G76DropoutOutputScopeCurrent()&&
+        r.frozen.authority.scope.runToken==m_g76SphereFrozen.spindleRun&&r.frozen.axisMask==m_g76SphereFrozen.request.concurrentSpindleMask;
+    const bool park=quarantined&&!G76DropoutSpindleRampActive();
+    if(park&&!r.transportStopped){
+        r.transportStopped=true;r.commandRpm.fill(0.0);r.hardwarePps.fill(0);r.zeroSamples.fill(0U);
+        r.qualifiedSequence.fill(0ULL);r.deadlineSequence.fill(0ULL);r.deadlineTick.fill(0ULL);
+        r.handback=false;r.feedback.handbackReady=false;r.feedback.allStopped=false;
+        for(unsigned i=0;i<3U;++i){r.sent[i]={};r.speedWindow[i].Reset();r.feedback.receipt[i]={};}
+    }
+    if(!fresh&&!park)ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Source,true);
     if(!configuration)ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Configuration,true);
     if(!authority)ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Authority,
         GetMotionOwnerLease().owner!=MotionOwner::SAFETY&&!HasPendingSafetyOrRecoveryRequests());
-    const bool xyzGroup=IsRotarySpindleXYZGroupAllowed();
+    const bool xyzGroup=IsRotarySpindleConcurrentGroupAllowed();
     bool allSource=fresh&&configuration,allStopMotion=true;
     NCRotarySpindle::Input input{};input.scope=r.frozen.authority.scope;input.tick=r.tick;input.physicalSequence=r.tick;
     input.lifecycle=NCRotarySpindle::Lifecycle::Run;input.pdoValid=fresh;input.configurationCurrent=configuration;
@@ -329,7 +365,11 @@ void MotionCore::ObserveRotarySpindleRuntimeInput() noexcept
     for(unsigned i=0;i<3U;++i){
         const auto& c=r.frozen.config[i];if(!c.enabled)continue;
         std::int32_t diagnosticRawDelta=0;bool diagnosticRawDeltaValid=false;double rawRpm=0.0;
-        bool valid=fresh&&configuration&&ReadMotionServoInputCompatibilitySnapshotBySlot(static_cast<int>(c.axisSlot),r.input[i]);
+        const bool seedAfterMiss=park&&m_ncSettleRuntimeCycleValid&&!m_ncSettleRuntimeCycleContiguous;
+        bool valid=configuration&&((fresh&&ReadMotionServoInputCompatibilitySnapshotBySlot(static_cast<int>(c.axisSlot),r.input[i]))||
+            (seedAfterMiss&&ReadG76DropoutCurrentServoInput(static_cast<int>(c.axisSlot),r.input[i])));
+        if(park&&m_ncSettleRuntimeCycleValid&&(!valid||(r.input[i].StatusWord&0x006fU)!=0x0027U||
+            r.input[i].ModesOfOperationDisplay!=9))ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Source,true);
         if(valid){
             const auto& a=(*m_pContexts)[c.axisSlot];const auto& p=r.input[i];
             valid=!a.isFirstCycle&&(p.StatusWord&0x006FU)==0x0027U&&p.ModesOfOperationDisplay==9&&
@@ -351,6 +391,7 @@ void MotionCore::ObserveRotarySpindleRuntimeInput() noexcept
                 unwrap=std::isfinite(maximumGapPulse)&&maximumGapPulse<2147483648.0&&raw-r.previousRaw[i]!=0x80000000U;
                 if(unwrap)r.rawUnwrapped[i]+=static_cast<double>(MotionRotarySpindleProof::RawDelta(raw,r.previousRaw[i]));
             }
+            if(park&&(!unwrap||!valid||!std::isfinite(r.rawUnwrapped[i])))ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Source,true);
             if(unwrap){r.previousRaw[i]=raw;r.rawTick[i]=r.tick;}
             r.rawSeen[i]=unwrap;rawRpm=rpm;
             r.actualPulse[i]=r.rawUnwrapped[i]*(a.isReverse!=a.Axis_Reverse?-1.0:1.0)-a.machineCoordinateOffsetPulse;
@@ -450,7 +491,7 @@ void MotionCore::ObserveRotarySpindleRuntimeInput() noexcept
     // authorize motion, invalidate HOME or contribute a physical stop sample.
     if(!r.initialized&&allSource&&allStopMotion&&authority&&!r.fault){
         r.initialized=r.controller.Begin(input.scope,r.frozen.config,input);
-    }else if(r.initialized&&!r.fault&&!allSource){
+    }else if(r.initialized&&!r.fault&&!allSource&&!park){
         ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Source,true);
     }
     if(!r.initialized&&!r.fault&&r.tick-r.beginTick>20000ULL)
@@ -459,7 +500,7 @@ void MotionCore::ObserveRotarySpindleRuntimeInput() noexcept
         ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Positioning,true);
     if(!r.fault&&m_pContexts)for(const auto& axis:*m_pContexts)if(axis.isExist){
         bool xyzMember=false;
-        if(xyzGroup&&axis.axisIndex>=0&&axis.axisIndex<3)
+        if(xyzGroup&&axis.axisIndex>=0&&axis.axisIndex<6)
             for(int slot=0;slot<m_Group.axisCount;++slot)
                 xyzMember=xyzMember||m_Group.axisIndices[slot]==axis.axisIndex;
         const bool admittedState=xyzMember&&(axis.state==MotionState::MotionState_INTERPOLATING||
@@ -467,6 +508,15 @@ void MotionCore::ObserveRotarySpindleRuntimeInput() noexcept
         if(axis.homeRuntime.active||axis.isFault||axis.isLagAlarm||
             (axis.state!=MotionState::MotionState_IDLE&&!admittedState))
             ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Positioning,true);
+    }
+    if(park&&!r.fault){
+        r.feedback.active=true;PublishRotarySpindleRuntime();return;
+    }
+    if(r.transportStopped&&!r.fault){
+        if(!quarantined||!G76DropoutSpindleRampActive()||
+           !r.controller.RebaseTransportStop(input,r.zeroSamples)){
+            ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Source,true);
+        }else r.transportStopped=false;
     }
     std::array<NCRotarySpindle::Request,3> requests{};std::array<bool,3> present{};
     std::array<NCSpindleDispatch::Packet,3> incoming{};
@@ -615,7 +665,7 @@ bool MotionCore::ApplyRotarySpindleAxis(AxisContext& axis,const MotionServoInput
     unsigned i=0;for(;i<3U;++i)if(r.frozen.config[i].enabled&&r.frozen.config[i].axisSlot==static_cast<unsigned>(axis.axisIndex))break;
     if(i==3U)return false;
     const bool firstDeltaPending=!r.initialized&&r.rawSeen[i]&&m_ncSettleRuntimeCycleValid&&m_ncSettleRuntimeCycleContiguous;
-    if(r.tick!=m_ncSettleRuntimeCycleTick||(!r.sourceValid[i]&&!firstDeltaPending)||input.ActualPosition!=r.input[i].ActualPosition||
+    if(r.tick!=m_ncSettleRuntimeCycleTick||(!r.sourceValid[i]&&!firstDeltaPending&&!(r.transportStopped&&G76DropoutOutputScopeCurrent()))||input.ActualPosition!=r.input[i].ActualPosition||
         input.StatusWord!=r.input[i].StatusWord||input.ModesOfOperationDisplay!=r.input[i].ModesOfOperationDisplay||
         !IsRotarySpindleConfigurationCurrent(r.frozen))ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Source,true);
     if(!IsRotarySpindleAuthorityCurrent(r.frozen))ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Authority,
@@ -669,10 +719,10 @@ bool MotionCore::ValidateRotarySpindleSend(const ServoOutputFrameReservation& re
     bool valid=r.loaded&&reservation.rotarySpindleRun==claim&&r.frozen.authority.scope.runToken==claim&&
         reservation.rotarySpindleTick==r.tick&&r.tick==m_ncSettleRuntimeCycleTick&&reservation.handoff.sourceTick==r.tick&&
         IsRotarySpindleConfigurationCurrent(r.frozen);
-    const bool xyzGroup=valid&&!r.fault&&IsRotarySpindleXYZGroupAllowed();
+    const bool xyzGroup=valid&&!r.fault&&IsRotarySpindleConcurrentGroupAllowed();
     if(valid&&!r.fault)for(const auto& axis:*m_pContexts)if(axis.isExist){
         bool xyzMember=false;
-        if(xyzGroup&&axis.axisIndex>=0&&axis.axisIndex<3)
+        if(xyzGroup&&axis.axisIndex>=0&&axis.axisIndex<6)
             for(int slot=0;slot<m_Group.axisCount;++slot)
                 xyzMember=xyzMember||m_Group.axisIndices[slot]==axis.axisIndex;
         const bool admittedState=xyzMember&&(axis.state==MotionState::MotionState_INTERPOLATING||
@@ -772,7 +822,13 @@ void MotionCore::ObserveRotarySpindleSend(const ServoOutputFrameReservation& res
             sample.epoch==r.frozen.authority.scope.epoch&&sample.owner==static_cast<std::uint32_t>(MotionOwner::AUTO)&&
             sample.ownerGeneration==r.frozen.authority.scope.ownerGeneration&&sample.copiedVelocity[slot]==0&&
             r.sourceValid[i]&&IsRotarySpindleAuthorityCurrent(r.frozen);
-        if(!sent.exact&&r.initialized&&!r.fault&&(!temporaryZero||r.outputMissTicks[i]>=32U))
+        // A quarantined zero may have no current receive sample. It earns no
+        // receipt. The independent position/encoder recovery deadline still applies.
+        const bool quarantineZero=r.transportStopped&&G76DropoutOutputScopeCurrent()&&
+            reservation.rotarySpindleSerializedExact&&sample.attempted&&sample.apiAccepted&&
+            sample.sourceTick==r.tick&&reservation.rotarySpindleHardwarePps[i]==0&&
+            sample.copiedVelocity[slot]==0;
+        if(!sent.exact&&r.initialized&&!r.fault&&!quarantineZero&&(!temporaryZero||r.outputMissTicks[i]>=32U))
             ContainRotarySpindleRuntime(MotionRotarySpindle::Fault::Output,true);
     }
 }

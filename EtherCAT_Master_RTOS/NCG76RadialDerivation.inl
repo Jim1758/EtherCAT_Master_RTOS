@@ -6,7 +6,9 @@ inline bool DeriveRadial(Geometry& g,double depth,unsigned mask,const char** rea
         if(reason)*reason=text;
         return false;
     };
-    if(!std::isfinite(depth)||depth<=0.0||!NCG76QuadrantGeometry::ValidMask(mask))return reject("RADIAL_DEPTH");
+    const bool zeroDepth=IsZeroDepthExpansion(g);
+    if(!std::isfinite(depth)||(zeroDepth?depth!=0.0:depth<=0.0)||!NCG76QuadrantGeometry::ValidMask(mask))
+        return reject("RADIAL_DEPTH");
     const unsigned slots=Radial::DirectionSlots(g);
     if(slots<3U||slots>12U)return reject("RADIAL_DIRECTIONS");
     unsigned arms=0U;
@@ -46,13 +48,14 @@ inline bool DeriveRadial(Geometry& g,double depth,unsigned mask,const char** rea
     // All parallel layers are translations of one path. Check the first and
     // final groups (including a partial final axial step). The axial centers
     // between them interpolate monotonically inside the same signed bounds.
-    const unsigned group=Radial::Taper(g)?count:2U*arms+1U;
+    const unsigned group=zeroDepth||Radial::Taper(g)?count:2U*arms+1U;
     const auto& source=g.orbit.source;
     Point3 delta{};
-    for(unsigned a=0U;a<3U;++a)delta[a]=source.end[a]-source.start[a];
+    if(!zeroDepth)for(unsigned a=0U;a<3U;++a)delta[a]=source.end[a]-source.start[a];
     const double programDepth=std::hypot(std::hypot(delta[0],delta[1]),delta[2]);
     NCG76::Detail::OrbitBasis programBasis{};
-    if(!(programDepth>0.0)||!NCG76::Detail::BuildOrbitBasis(source,delta,programBasis))
+    if((!zeroDepth&&!(programDepth>0.0))||
+       !NCG76::Detail::BuildOrbitBasis(source,zeroDepth?source.end:delta,programBasis))
         return reject("RADIAL_PROGRAM_BASIS");
     const auto matchesProgramVertex=[&](unsigned index,const Point8& native) noexcept {
         unsigned ray=0U;bool outward=false;
@@ -64,7 +67,7 @@ inline bool DeriveRadial(Geometry& g,double depth,unsigned mask,const char** rea
             const unsigned layer=index/group+1U;
             if(layer<Radial::Layers(g))fraction=(layer*g.layerStepMm)/programDepth;
         }
-        Point3 program=source.end;
+        Point3 program=zeroDepth?source.start:source.end;
         if(fraction!=1.0)
             for(unsigned a=0;a<3;++a)program[a]=source.start[a]+delta[a]*fraction;
         if(tip){

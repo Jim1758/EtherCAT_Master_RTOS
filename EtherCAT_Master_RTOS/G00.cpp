@@ -45,7 +45,7 @@ namespace GCodeHandlers
             nc->ChangeState(NCState::ALARM);
             return [](NCManager*) { return true; };
         }
-        nc->MacroSys.SetVar('$', 1, 0);//設定群組1變數
+        nc->MacroSys.SetSysVar(1, 0);//設定群組1變數
 
 
         // 🌟 1. 判斷公英制倍率 (G20英制 = 25.4, G21公制 = 1.0)

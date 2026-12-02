@@ -2,6 +2,7 @@
 #include "NCMachiningTime.h"
 #include "NC_Types.h"
 #include "GCodeParser.h"
+#include "NCG76ExpansionPolicy.h"
 #include "NCG76TaperPolicy.h"
 #include "NCG76QuadrantPolicy.h"
 #include <cerrno>
@@ -20,7 +21,7 @@ namespace NCMachiningTimePolicy
 using Config=NCMachiningTime::Config;
 constexpr char TotalAddress='D',AdditionalAddress='H';
 constexpr std::uint64_t MillionthsPerMinute=1000000ULL,UsPerMillionthMinute=60ULL;
-inline bool IsProcessCode(int code) noexcept {return code==1||code==2||code==3||code==76;}
+inline bool IsProcessCode(int code) noexcept {return code==1||code==2||code==3||code==33||code==76;}
 inline bool FixedRadiusMode(double mode) noexcept
 {return mode>=1.0&&mode<=7.0&&std::floor(mode)==mode;}
 inline bool TimedContourMode(double mode) noexcept
@@ -32,8 +33,10 @@ inline bool AllowedAddress(int code,char a,double mode=0.0) noexcept
 {
     if(a=='N'||a=='F'||a=='B'||a==TotalAddress||a==AdditionalAddress||a=='X'||a=='Y'||a=='Z')return true;
     // Auxiliary native position words belong only to a coordinated G01.
+    if(code==33) return a=='K'||a=='Q'||a=='L';
     if(code==1&&(a=='C'||a=='U'||a=='V'))return true;
     return code==76?(a=='L'||a=='P'||a=='R'||a=='K'||(a=='J'&&NCG76QuadrantPolicy::Applies(mode))||(a=='Q'&&PolygonMode(mode))||
+        (a=='I'&&NCG76ExpansionPolicy::Applies(mode))||
         (NCG76TaperPolicy::Applies(mode)&&(a=='I'||a=='A'))):
         (a=='L'||((code==2||code==3)&&(a=='I'||a=='J'||a=='K'||a=='R')));
 }
@@ -93,14 +96,15 @@ template<class Block> inline bool LegacyOwner(const Block& block,char address) n
 inline bool TimedP11Intent(const NCBlock& block) noexcept
 {
     return Contains(block,76)&&block.has('P')&&TimedContourMode(block.val('P'))&&
-        (block.has(TotalAddress)||block.has(AdditionalAddress)||block.has('L'));
+        (block.has(TotalAddress)||block.has(AdditionalAddress)||block.has('L')||
+         (block.has('I')&&NCG76ExpansionPolicy::Applies(block.val('P'))));
 }
 inline bool TimedP11Intent(const NCParsedBlock& block) noexcept
 {
-    if(!Contains(block,76)||!block.has('P')||
-       !(block.has(TotalAddress)||block.has(AdditionalAddress)||block.has('L')))return false;
+    const bool hasTiming=block.has(TotalAddress)||block.has(AdditionalAddress)||block.has('L');
+    if(!Contains(block,76)||!block.has('P')||(!hasTiming&&!block.has('I')))return false;
     for(unsigned mode:{1U,2U,3U,4U,5U,6U,7U,11U,12U,13U,14U,15U,16U,17U,21U,22U,23U,24U,25U,26U,27U})
-        if(ExactIntegerLiteral(block.expression('P'),mode))return true;
+        if((hasTiming||NCG76ExpansionPolicy::Applies(mode))&&ExactIntegerLiteral(block.expression('P'),mode))return true;
     return false;
 }
 template<class Block> inline bool RequestsImpl(const Block& block) noexcept
@@ -113,7 +117,7 @@ template<class Block> inline bool RequestsImpl(const Block& block) noexcept
     const bool words=(block.has(TotalAddress)&&!LegacyOwner(block,TotalAddress))||
         (block.has(AdditionalAddress)&&!LegacyOwner(block,AdditionalAddress));
     if(!words)return false;
-    for(int code:{1,2,3,76})if(Contains(block,code))return true;
+    for(int code:{1,2,3,33,76})if(Contains(block,code))return true;
     return false;
 }
 inline bool Requests(const NCBlock& block) noexcept {return RequestsImpl(block);}
@@ -165,8 +169,11 @@ inline bool ResolvedOwner(const NCBlock& block,bool physicalInput=false) noexcep
        block.gCodes[0]!=block.gCode||!IsProcessCode(block.gCode)||block.mCount!=0||block.gotoTarget!=-1||
        (block.gCode==76&&(!block.has('P')||(block.val('P')!=50.0&&!TimedContourMode(block.val('P'))))))return false;
     if(block.gCode==76){
+        NCG76ExpansionPolicy::Options expansion{};
+        if(!NCG76ExpansionPolicy::Resolve(block,expansion))return false;
         unsigned taperMode=0U;double taperAngle=0.0;
-        if(!NCG76TaperPolicy::Resolve(block.val('P'),physicalInput,block.has('I'),block.val('I'),
+        const bool hasTaperMode=block.has('I')&&!NCG76ExpansionPolicy::Applies(block.val('P'));
+        if(!NCG76TaperPolicy::Resolve(block.val('P'),physicalInput,hasTaperMode,block.val('I'),
             block.has('A'),block.val('A'),taperMode,taperAngle))return false;
         unsigned quadrantMask=NCG76QuadrantPolicy::FullMask;
         if(!NCG76QuadrantPolicy::Resolve(block.val('P'),physicalInput,block.has('J'),block.val('J'),quadrantMask))return false;
@@ -197,7 +204,7 @@ inline bool Decode(const NCParsedBlock& parsed,const NCBlock& block,Config& outp
     if(block.gCode==76&&TimedContourMode(block.val('P'))&&
         (!ExactIntegerLiteral(parsed.gExpressions[0],76U)||
          !ExactIntegerLiteral(parsed.expression('P'),static_cast<unsigned>(block.val('P')))))return false;
-    if(block.gCode==76&&NCG76TaperPolicy::Applies(block.val('P'))&&block.has('I')&&
+    if(block.gCode==76&&block.has('I')&&
        !ExactIntegerLiteral(parsed.expression('I'),static_cast<unsigned>(block.val('I'))))return false;
     if(block.gCode==76&&block.has('J')&&
        !ExactIntegerLiteral(parsed.expression('J'),static_cast<unsigned>(block.val('J'))))return false;

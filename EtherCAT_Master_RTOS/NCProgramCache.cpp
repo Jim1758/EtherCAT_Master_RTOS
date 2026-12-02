@@ -1,4 +1,5 @@
 #include "NCProgramCache.h"
+#include "NCPhysicalProgramControl.h"
 
 #include <atomic>
 #include <limits>
@@ -51,6 +52,7 @@ bool NCProgramCache::Build(
 
             // Pure Parse exactly once for this source line.
             line.parsedBlock = parser.ParseLine(line.rawLine);
+            line.physicalControl = NCPhysicalProgramControl::CheckSyntax(line.parsedBlock);
             line.rangeMarker = NCExecutionRangeMarker::Decode(line.parsedBlock);
 
             if (firstParseErrorPC < 0 &&

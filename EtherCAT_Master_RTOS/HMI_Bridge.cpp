@@ -10,6 +10,7 @@
 #include "NCPLCMap.h"
 #include "RotarySpindleTelemetry.h"
 #include "NCHoldTelemetry.h"
+#include "NCMacroView.h"
 #include "NCMachiningTelemetry.h"
 #include "EDMRuntimeLogPolicy.h"
 #include "EDMAnalogInput.h"
@@ -3076,18 +3077,35 @@ namespace HMI_Bridge
 
         // --- HMI 控制指令交握 ---
         const bool variableWriteRequested = pShm->varCmd.writeReq;
+        if (variableWriteRequested) MemoryBarrier();
         const char variableWritePrefix = pShm->varCmd.prefix;
         const int variableWriteIndex = pShm->varCmd.index;
         const double variableWriteValue = pShm->varCmd.writeValue;
         if (variableWriteRequested)
         {
-            if (variableWritePrefix == '$' &&
+            if (variableWritePrefix == 'L')
+            {
+                auto* page = NCMacroView::Get();
+                if (page && page->request && page->request != page->ack) {
+                    const bool applied = page->magic == NCMacroView::Magic &&
+                        page->requestedSession == page->session &&
+                        std::isfinite(variableWriteValue) &&
+                        nc->MacroSys.SetCurrentLocalIfFrame(page->requestedDepth, page->requestedFrame,
+                            variableWriteIndex, variableWriteValue);
+                    page->outcome = applied ? 1U : 2U;
+                    MemoryBarrier();
+                    page->ack = page->request;
+                }
+            }
+            else if (variableWritePrefix == '#')
+                RtPrintf("[NC-MACRO] Rejected local write without a frame token; update the API.\n");
+            else if (variableWritePrefix == '$' &&
                 MacroVariableRules::IsReadOnlySystemIndex(variableWriteIndex))
             {
                 // TUNE01: reject without stopping unrelated machine motion.
                 // The legacy write ABI has no error ACK; expose the reason and
                 // refresh the unchanged authoritative system-variable value.
-                RtPrintf("[TUNE01] event=VARIABLE_WRITE result=REJECT index=%d reason=READ_ONLY_TUNING_RESULT applied=0\n",
+                RtPrintf("[TUNE01] event=VARIABLE_WRITE result=REJECT index=%d reason=READ_ONLY_SYSTEM_VARIABLE applied=0\n",
                     variableWriteIndex);
                 pShm->varCmd.refresh_system = true;
             }
@@ -3095,6 +3113,7 @@ namespace HMI_Bridge
             {
                 nc->MacroSys.SetVar(variableWritePrefix, variableWriteIndex, variableWriteValue);
             }
+            MemoryBarrier();
             pShm->varCmd.writeReq = false;
         }
         // CJ LOAD FIX1: consume the request group before dispatching START.
@@ -3105,6 +3124,10 @@ namespace HMI_Bridge
         const bool modeRequested = pShm->NC_Command.reqChangeMode;
         const bool loadRequested = pShm->NC_Command.loadProgramReq;
         const bool startRequested = pShm->NC_Command.cycleStart;
+        const auto& plcWrite = pShm->PLC_Command;
+        const bool dryRunSelectionPending = plcWrite.writeReq &&
+            plcWrite.regionPrefix[0] == 'C' && plcWrite.regionPrefix[1] == '\0' &&
+            plcWrite.index == NCPLC::C::POSITIONING_DRY_RUN;
         if (startRequested) pShm->NC_Command.cycleStart = false;
         // BASE65 START_DIAG1: log the already-consumed request and its priority.
         if (startRequested)
@@ -3141,60 +3164,6 @@ namespace HMI_Bridge
         }
 
         ConsumeHoldInspectionCommandSameThread(*nc,*pShm,closeRequested||resetRequested||holdRequested||modeRequested||loadRequested||startRequested);
-
-        if (loadRequested)
-        {
-            const size_t safeLength = strnlen(
-                pShm->NC_Command.loadprogramName,
-                sizeof(pShm->NC_Command.loadprogramName));
-            const std::string requestedName(
-                pShm->NC_Command.loadprogramName, safeLength);
-            const std::string requestedPath =
-                GlobalConfig::GetInstance().NCProgramDir + requestedName + ".nc";
-            const char* priorityReason = closeRequested ? "CLOSE_REQUEST" :
-                resetRequested ? "RESET_REQUEST" :
-                holdRequested ? "HOLD_REQUEST" :
-                modeRequested ? "MODE_REQUEST" : nullptr;
-            const bool loaded = priorityReason != nullptr
-                ? nc->RejectProgramLoad(priorityReason, requestedPath)
-                : nc->LoadProgram(requestedPath);
-            RtPrintf("[HMI-LOAD-CJ] result=%s requested=%s actual=%s "
-                "startDiscarded=%u\n",
-                loaded ? "SUCCESS" : "REJECTED",
-                requestedName.c_str(), nc->m_mainProgramName.c_str(),
-                (startRequested || pShm->NC_Command.cycleStart) ? 1U : 0U);
-            pShm->NC_Command.loadProgramReq = false;
-            std::memset(pShm->NC_Command.loadprogramName, 0,
-                sizeof(pShm->NC_Command.loadprogramName));
-            // START published before LOAD finishes also needs a fresh press.
-            pShm->NC_Command.cycleStart = false;
-        }
-        else if (startRequested && !closeRequested && !resetRequested &&
-            !holdRequested && !modeRequested &&
-            !pShm->NC_Command.Close_System && !pShm->NC_Command.reset &&
-            !pShm->NC_Command.feedHold && !pShm->NC_Command.reqChangeMode &&
-            !pShm->NC_Command.loadProgramReq)
-        {
-            RtPrintf("[HMI-START-DIAG] DISPATCH\n");
-            nc->CycleStart();
-            nc->PrintProgramStartDiagnostic();
-        }
-        else if (startRequested)
-        {
-            RtPrintf("[HMI-START-DIAG] DISCARDED reason=PRIORITY_OR_LATE_CONTROL close=%u reset=%u hold=%u modeReq=%u load=%u\n",
-                pShm->NC_Command.Close_System ? 1U : 0U, pShm->NC_Command.reset ? 1U : 0U,
-                pShm->NC_Command.feedHold ? 1U : 0U, pShm->NC_Command.reqChangeMode ? 1U : 0U,
-                pShm->NC_Command.loadProgramReq ? 1U : 0U);
-        }
-        // EDM169: consume only this fresh HMI write event. Lifecycle priority
-        // discards its voltage meaning; the generic macro write above remains.
-        if (variableWriteRequested && variableWritePrefix == '@' && variableWriteIndex == 990 &&
-            !closeRequested && !resetRequested && !holdRequested && !modeRequested && !loadRequested &&
-            !pShm->NC_Command.Close_System && !pShm->NC_Command.reset && !pShm->NC_Command.feedHold &&
-            !pShm->NC_Command.reqChangeMode && !pShm->NC_Command.loadProgramReq)
-            (void)nc->SetEDM169ManualVoltageSameThread(variableWriteValue);
-        // CJ LOAD FIX1: end of ordered control request dispatch.
-
 
         //單步執行切換
         if (pShm->NC_Command.Set_isSingleBlockEnabled_ON)
@@ -3237,6 +3206,62 @@ namespace HMI_Bridge
             pShm->NC_Command.Set_isBlockSkipEnabled_OFF = false;
         }
 
+        if (loadRequested)
+        {
+            const size_t safeLength = strnlen(
+                pShm->NC_Command.loadprogramName,
+                sizeof(pShm->NC_Command.loadprogramName));
+            const std::string requestedName(
+                pShm->NC_Command.loadprogramName, safeLength);
+            const std::string requestedPath =
+                GlobalConfig::GetInstance().NCProgramDir + requestedName + ".nc";
+            const char* priorityReason = closeRequested ? "CLOSE_REQUEST" :
+                resetRequested ? "RESET_REQUEST" :
+                holdRequested ? "HOLD_REQUEST" :
+                modeRequested ? "MODE_REQUEST" : nullptr;
+            const bool loaded = priorityReason != nullptr
+                ? nc->RejectProgramLoad(priorityReason, requestedPath)
+                : nc->LoadProgram(requestedPath);
+            RtPrintf("[HMI-LOAD-CJ] result=%s requested=%s actual=%s "
+                "startDiscarded=%u\n",
+                loaded ? "SUCCESS" : "REJECTED",
+                requestedName.c_str(), nc->m_mainProgramName.c_str(),
+                (startRequested || pShm->NC_Command.cycleStart) ? 1U : 0U);
+            pShm->NC_Command.loadProgramReq = false;
+            std::memset(pShm->NC_Command.loadprogramName, 0,
+                sizeof(pShm->NC_Command.loadprogramName));
+            // START published before LOAD finishes also needs a fresh press.
+            pShm->NC_Command.cycleStart = false;
+        }
+        else if (startRequested && !dryRunSelectionPending && !closeRequested && !resetRequested &&
+            !holdRequested && !modeRequested &&
+            !pShm->NC_Command.Close_System && !pShm->NC_Command.reset &&
+            !pShm->NC_Command.feedHold && !pShm->NC_Command.reqChangeMode &&
+            !pShm->NC_Command.loadProgramReq)
+        {
+            RtPrintf("[HMI-START-DIAG] DISPATCH\n");
+            nc->CycleStart();
+            nc->PrintProgramStartDiagnostic();
+        }
+        else if (startRequested && dryRunSelectionPending)
+        {
+            RtPrintf("[HMI-START-DIAG] DISCARDED reason=DRY_RUN_SELECTION_PENDING\n");
+        }
+        else if (startRequested)
+        {
+            RtPrintf("[HMI-START-DIAG] DISCARDED reason=PRIORITY_OR_LATE_CONTROL close=%u reset=%u hold=%u modeReq=%u load=%u\n",
+                pShm->NC_Command.Close_System ? 1U : 0U, pShm->NC_Command.reset ? 1U : 0U,
+                pShm->NC_Command.feedHold ? 1U : 0U, pShm->NC_Command.reqChangeMode ? 1U : 0U,
+                pShm->NC_Command.loadProgramReq ? 1U : 0U);
+        }
+        // EDM169: consume only this fresh HMI write event. Lifecycle priority
+        // discards its voltage meaning; the generic macro write above remains.
+        if (variableWriteRequested && variableWritePrefix == '@' && variableWriteIndex == 990 &&
+            !closeRequested && !resetRequested && !holdRequested && !modeRequested && !loadRequested &&
+            !pShm->NC_Command.Close_System && !pShm->NC_Command.reset && !pShm->NC_Command.feedHold &&
+            !pShm->NC_Command.reqChangeMode && !pShm->NC_Command.loadProgramReq)
+            (void)nc->SetEDM169ManualVoltageSameThread(variableWriteValue);
+        // CJ LOAD FIX1: end of ordered control request dispatch.
 
 
         if (pShm->Coord_Command.reqSwitchWCS)
@@ -3749,6 +3774,26 @@ namespace HMI_Bridge
 
         // --- Macro 變數全廣播 (約 18KB) ---
         pShm->macroStatus.currentCallDepth = nc->MacroSys.GetCurrentDepth();
+        if (auto* page = NCMacroView::Get()) {
+            auto* seq = reinterpret_cast<volatile LONG*>(&page->sequence);
+            const auto writing = (page->sequence + 1U) | 1U;
+            InterlockedExchange(seq, static_cast<LONG>(writing));
+            MemoryBarrier();
+            page->depth = nc->MacroSys.GetCurrentDepth();
+            page->frame = nc->MacroSys.CurrentFrameRevision();
+            for (int d = 0; d <= page->depth; ++d)
+                std::memcpy(page->locals[d], nc->MacroSys.GetLocalVarsArray(d), sizeof(page->locals[d]));
+            for (unsigned i = 0; i < NCMacroView::Count; ++i)
+                page->extended[i] = MacroVariableRules::IsValidIndex('$', static_cast<int>(1001U + i)) ?
+                    nc->MacroSys.GetVar('$', static_cast<int>(1001U + i)) : (std::numeric_limits<double>::quiet_NaN)();
+            if (page->magic != NCMacroView::Magic) {
+                for (int i = 1; i <= 1000; ++i)
+                    page->readOnly[i] = MacroVariableRules::IsReadOnlySystemIndex(i) ? 1U : 0U;
+                page->magic = NCMacroView::Magic;
+            }
+            MemoryBarrier();
+            InterlockedExchange(seq, static_cast<LONG>(writing + 1U));
+        }
 
         if (pShm->varCmd.refresh_global)
         {
@@ -3770,7 +3815,9 @@ namespace HMI_Bridge
         {
             for (int i = 0; i < 8; i++)
             {
-                memcpy(pShm->macroStatus.localVars[i], nc->MacroSys.GetLocalVarsArray(i), sizeof(double) * 101);
+                const auto* frame = nc->MacroSys.GetLocalVarsArray(i);
+                if (frame) memcpy(pShm->macroStatus.localVars[i], frame, sizeof(double) * 101);
+                else for (double& value : pShm->macroStatus.localVars[i]) value = nc->MacroSys.MACRO_NULL;
             }
             pShm->varCmd.refresh_local = false;
         }

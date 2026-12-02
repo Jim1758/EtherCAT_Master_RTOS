@@ -140,18 +140,19 @@ void NCPLCManager::Process()
         }
     }
 
-    // Observe both levels even when the safety gate skips ProcessGlobalInputs.
-    // The original m_prevCycleStart and every dispatch gate remain untouched.
+    // Observe the physical START level even when command dispatch is blocked.
     const bool diagnosticStartLevel = m_plc.Get_C(NCPLC::C::CYCLE_START);
     if (diagnosticStartLevel != m_startDiagnosticLevel)
     {
         m_startDiagnosticLevel = diagnosticStartLevel;
-        RtPrintf("[PLC-START-DIAG] LEVEL C12=%u C11=%u safety=%u previousDispatchLevel=%u nc=%d\n",
+        RtPrintf("[PLC-START-DIAG] LEVEL C12=%u C11=%u safety=%u previousC12=%u nc=%d\n",
             diagnosticStartLevel ? 1U : 0U, m_plc.Get_C(NCPLC::C::SERVO_READY) ? 1U : 0U,
             safetyInputActive ? 1U : 0U, m_prevCycleStart ? 1U : 0U, static_cast<int>(m_nc.GetState()));
     }
     if (safetyInputActive)
     {
+        m_prevCycleStart = diagnosticStartLevel;
+        m_cycleStartRearmRequired = true;
         m_lastMPGCount = static_cast<int32_t>(m_plc.GetMemory("DR", NCPLC::DR::MPG_ENCODER_COUNT)); // Safety gate skips ProcessManualInputs(). Keep DR200 baseline synchronized so clearing safety cannot replay handwheel counts accumulated during the stop.
         SyncNCStateToPLC();
         return;
@@ -175,13 +176,44 @@ void NCPLCManager::ProcessGlobalInputs()
     m_servoReady = m_plc.Get_C(NCPLC::C::SERVO_READY); // C11 - Servo / Machine Ready (Level Signal)
     m_nc.SetExternalReadyInterlock(m_servoReady);
 
+    const bool reset = m_plc.Get_C(NCPLC::C::RESET);
+    const bool controlledStop = m_plc.Get_C(NCPLC::C::CONTROLLED_STOP);
+    if (reset && !m_prevReset)
+    {
+        m_nc.Reset();
+    }
+    else if (!reset && controlledStop && !m_prevControlledStop)
+    {
+        m_nc.FeedHold();
+    }
+    m_prevReset = reset;
+    m_prevControlledStop = controlledStop;
+
+    // Apply panel selections before evaluating a START from this PLC scan.
+    m_nc.SetSingleBlockEnabled(m_plc.Get_C(NCPLC::C::SINGLE_BLOCK));
+    m_nc.SetOptionalStopEnabled(m_plc.Get_C(NCPLC::C::OPTIONAL_STOP));
+    m_nc.SetBlockSkipEnabled(m_plc.Get_C(NCPLC::C::BLOCK_SKIP));
+    m_nc.SetPositioningDryRunRequested(m_plc.Get_C(NCPLC::C::POSITIONING_DRY_RUN));
+
     // =====================================================
     // C12 - Cycle Start (Rising Edge)
     // Cycle Start 必須確認：1. C11 Servo Ready 2. 沒有任何 Hard Limit 3. 不在任何 Manual Move Mode 4. 沒有 JOG Axis 還在動作
     // =====================================================
     const bool cycleStart = m_plc.Get_C(NCPLC::C::CYCLE_START);
+    // Following an interlock, START must first be seen released on a normal scan.
+    if (!cycleStart)
+    {
+        m_cycleStartRearmRequired = false;
+    }
 
-    if (cycleStart && !m_prevCycleStart)
+    const bool startEdge = cycleStart && !m_prevCycleStart;
+    const bool startInhibited = m_cycleStartRearmRequired || reset || controlledStop;
+    if (startEdge && startInhibited)
+    {
+        RtPrintf("[PLC-START-DIAG] EDGE result=DISCARDED rearm=%u reset=%u hold=%u\n",
+            m_cycleStartRearmRequired ? 1U : 0U, reset ? 1U : 0U, controlledStop ? 1U : 0U);
+    }
+    else if (startEdge)
     {
         // =================================================
         // HOME Resume Gate
@@ -281,13 +313,6 @@ void NCPLCManager::ProcessGlobalInputs()
     }
     m_prevCycleStart = cycleStart;
 
-    const bool reset = m_plc.Get_C(NCPLC::C::RESET); // C13 - NC Reset (Rising Edge)
-    if (reset && !m_prevReset)
-    {
-        m_nc.Reset();
-    }
-    m_prevReset = reset;
-
     const bool servoFaultReset = m_plc.Get_C(NCPLC::C::SERVO_FAULT_RESET); // C14 - Servo Fault Reset (Rising Edge) 不使用 ResetAllFaults() 避免清除 Group Command Queue。
     if (servoFaultReset && !m_prevServoFaultReset)
     {
@@ -306,24 +331,6 @@ void NCPLCManager::ProcessGlobalInputs()
         }
     }
     m_prevServoFaultReset = servoFaultReset;
-
-    const bool singleBlock = m_plc.Get_C(NCPLC::C::SINGLE_BLOCK); // C16 - Single Block (Level Signal)
-    m_nc.SetSingleBlockEnabled(singleBlock);
-
-    const bool optionalStop = m_plc.Get_C(NCPLC::C::OPTIONAL_STOP); // C17 - Optional Stop (Level Signal)
-    m_nc.SetOptionalStopEnabled(optionalStop);
-
-    const bool blockSkip = m_plc.Get_C(NCPLC::C::BLOCK_SKIP); // C18 - Block Skip (Level Signal)
-    m_nc.SetBlockSkipEnabled(blockSkip);
-
-
-    // EDM280 sampled before safety gate: m_edmProtectionBypass = m_plc.Get_C(NCPLC::C::EDM_PROTECTION_BYPASS); // C20 - EDM Protection Bypass: 只保存狀態。不能 bypass: Emergency, Hard Limit, Axis Protection, Servo Fault, Lag Alarm, Safety Chain
-    const bool controlledStop = m_plc.Get_C(NCPLC::C::CONTROLLED_STOP); // C4 - Controlled Stop / Feed Hold (Rising Edge)
-    if (controlledStop && !m_prevControlledStop)
-    {
-        m_nc.FeedHold();
-    }
-    m_prevControlledStop = controlledStop;
 }
 
 // =========================================================
@@ -2135,6 +2142,7 @@ void NCPLCManager::ProcessAuxiliaryHandshake()
 void NCPLCManager::SyncNCStateToPLC()
 {
     // Also executes on the PLC safety early-return path, before NC ProcessTask.
+    m_plc.SetPositioningDryRunStatus(m_nc.IsPositioningDryRunActive());
     m_plc.Set_S(NCPLC::S::G80_ACTIVE,m_nc.IsG80ActiveSameThread());
     m_plc.Set_S(NCPLC::S::SHORT_ACTIVE,m_collisionShortActive);
     m_plc.Set_S(NCPLC::S::EDM_PROTECTION_BYPASS_ACTIVE,m_edmProtectionBypass);

@@ -1,4 +1,8 @@
 ﻿#include "PLCManager.h"
+#include "NCPlcExchange.h"
+#include "PlcCore.h"
+
+#include <atomic>
 #include <fstream>
 #include <iostream>
 #include <cstring>
@@ -8,6 +12,27 @@
 #include "GlobalConfig.h" // 如果你有用到 DEBUG_PRINT 等功能
 #include "SHM_Types.h"
 
+
+namespace
+{
+    // Published during PLC startup. The NC and PLC callbacks must not enter
+    // the CRT's thread-safe local static initialization path in RTSS.
+    std::atomic<std::uint64_t> g_ncPlcQpcFrequency{ 0 };
+}
+
+std::uint64_t NCPlcTimeFromCounter(std::int64_t ticks) noexcept
+{
+    const auto frequency = g_ncPlcQpcFrequency.load(std::memory_order_acquire);
+    if (!frequency || ticks <= 0) return 0;
+    const auto q = static_cast<std::uint64_t>(ticks);
+    return 1 + (q / frequency) * 1000ULL + ((q % frequency) * 1000ULL) / frequency;
+}
+
+std::uint64_t NCPlcClockMs() noexcept
+{
+    LARGE_INTEGER c{};
+    return QueryPerformanceCounter(&c) ? NCPlcTimeFromCounter(c.QuadPart) : 0;
+}
 
 // ============================================================================
 // 🌟 專為 RTX64 設計的「自動解鎖」防呆機制 (RAII)
@@ -766,6 +791,8 @@ void PLCManager::Init()
     std::memset(m_F, 0, sizeof(m_F));
     std::memset(m_L, 0, sizeof(m_L));
 
+    ApplyNCRuntimeFeedback(NCPlcRuntimeFeedback{});
+
     // Stateful devices are reset through one shared implementation so Init and
     // Hot Reload cannot silently diverge.
     ResetAllStatefulDevices();
@@ -779,6 +806,8 @@ void PLCManager::Init()
     {
         m_scanCounterFrequency =
             static_cast<int64_t>(scanFrequency.QuadPart);
+        g_ncPlcQpcFrequency.store(static_cast<std::uint64_t>(scanFrequency.QuadPart),
+            std::memory_order_release);
     }
     else
     {
@@ -792,6 +821,7 @@ void PLCManager::Init()
 void PLCManager::Close_PLC()
 {
     Close_flag = 1;
+    NCPlcExchange::Instance().Stop();
     SaveDRValues(GlobalConfig::GetInstance().PLC_Dir + "PLC_DR.txt");
     std::memset(m_I, 0, sizeof(m_I));
     std::memset(m_O, 0, sizeof(m_O));
@@ -806,7 +836,7 @@ void PLCManager::Close_PLC()
     std::memset(m_F, 0, sizeof(m_F));
     std::memset(m_L, 0, sizeof(m_L));
     std::memset(m_CNT, 0, sizeof(m_CNT));
-
+    ApplyNCRuntimeFeedback(NCPlcRuntimeFeedback{});
 
 }
 
@@ -837,6 +867,7 @@ bool PLCManager::LoadLogicProgram(const std::string& filepath)
     // Atomic ownership handoff. Existing memory points are not changed.
     {
         AutoLockCS lock(&m_logicCS);
+        NCPlcExchange::Instance().NewProgram();
         m_tasks.swap(tempTasks);
         m_customVars.swap(tempVars);
         ResetAllStatefulDevices();
@@ -1044,7 +1075,7 @@ void PLCManager::SetOperandFromDouble(const PLCOperand& op, double val) {
     const int addr = op.payload.address;
     switch (op.region) {
     case 6: SetReg_R(addr, ClampDoubleToInt32(val)); break;
-    case 7: m_DR[addr] = ClampDoubleToInt32(val); break;
+    case 7: SetReg_DR(addr, ClampDoubleToInt32(val)); break;
     case 9: m_F[addr] = ClampDoubleToFloat(val); break;
     case 10:
         if (!std::isfinite(val)) {
@@ -1081,6 +1112,19 @@ void PLCManager::SetOperandFromBool(const PLCOperand& op, bool val) {
 // =========================================================
 void PLCManager::RunCycle(int delta_ms)
 {
+    AutoLockCS lock(&m_logicCS);
+    RunCycleLocked(delta_ms, 0);
+}
+void PLCManager::RunHardwareScan(int delta_ms, PlcCore& io)
+{
+    AutoLockCS lock(&m_logicCS);
+    std::uint64_t receivedMs = 0;
+    const bool valid = io.SyncPhysicalToVirtual(receivedMs);
+    RunCycleLocked(delta_ms, valid ? receivedMs : 0);
+    io.SyncVirtualToPhysical(); // Stage the same command image before external HMI writes can intervene.
+}
+void PLCManager::RunCycleLocked(int delta_ms, std::uint64_t ioStampMs)
+{
     if (delta_ms <= 0) {
         RecordRuntimeFault(PLCRuntimeFaultCode::InvalidTaskConfig);
         return;
@@ -1102,7 +1146,30 @@ void PLCManager::RunCycle(int delta_ms)
     PLC_RunCount += 1;
 
     // 🌟 使用我們自己寫的 AutoLockCS，傳入 m_logicCS 的記憶體位址
-    AutoLockCS lock(&m_logicCS);
+    auto& ncExchange = NCPlcExchange::Instance();
+    NCPlcRuntimeFeedback feedback{};
+    const auto feedbackStamp = m_ncRuntimeFeedback.Read(feedback);
+    if (feedbackStamp.Ready() && feedbackStamp.publication != m_ncRuntimeFeedbackPublication)
+    {
+        m_ncRuntimeFeedbackPublication = feedbackStamp.publication;
+        m_ncRuntimeFeedbackAgeMs = 0;
+        ApplyNCRuntimeFeedback(feedback);
+    }
+    else if (m_ncRuntimeFeedbackAgeMs < NCRuntimeFeedbackTimeoutMs)
+    {
+        m_ncRuntimeFeedbackAgeMs += (std::min)(delta_ms, NCRuntimeFeedbackTimeoutMs - m_ncRuntimeFeedbackAgeMs);
+        if (m_ncRuntimeFeedbackAgeMs == NCRuntimeFeedbackTimeoutMs)
+        {
+            // Keep the last verified boundary while withdrawing stale live levels.
+            NCPlcRuntimeFeedback expired{};
+            const auto line = NCPlcRuntimeFeedback::CompletedLine;
+            const auto sequence = NCPlcRuntimeFeedback::CompletionSequence;
+            expired.words[line] = m_R[NCPlcRuntimeFeedback::FirstR + line];
+            expired.words[sequence] = m_R[NCPlcRuntimeFeedback::FirstR + sequence];
+            ApplyNCRuntimeFeedback(expired);
+        }
+    }
+    ncExchange.BeginScan(m_R, m_DR);
 
     // Process all Timers. RunCycle is treated as a 1ms base call by system contract.
     // Existing TON behavior is preserved; V7.4.5 adds TOF / TP / RTO modes.
@@ -1238,6 +1305,8 @@ void PLCManager::RunCycle(int delta_ms)
             }
         }
     }
+
+    ncExchange.PublishScan(m_I, m_O, m_R, m_DR, ioStampMs, GetReg_R(1), GetReg_R(2));
 
     int64_t cycleEndCounter = 0;
 
@@ -2477,12 +2546,17 @@ int32_t PLCManager::GetReg_R(int index) const {
     return 0;
 }
 void PLCManager::SetReg_R(int index, int32_t value) {
+    if (NCPlcRuntimeFeedback::OwnsR(index)) return;
+    if (NCPlcExchange::Instance().OwnedWord(NCPlcBank::R, index)) return;
     if (index == 1 || index == 2) return; // EDM282: only NC may publish R1/R2.
     if (index >= 0 && index < MAX_PLC_R) m_R[index] = value;
 }
 
 int32_t PLCManager::GetReg_DR(int index) const { if (index >= 0 && index < MAX_PLC_DR) return m_DR[index]; return 0; }
-void PLCManager::SetReg_DR(int index, int32_t value) { if (index >= 0 && index < MAX_PLC_DR) m_DR[index] = value; }
+void PLCManager::SetReg_DR(int index, int32_t value) {
+    if (index >= 0 && index < MAX_PLC_DR && !NCPlcExchange::Instance().OwnedWord(NCPlcBank::DR, index))
+        m_DR[index] = value;
+}
 
 // =========================================================
 // 🌟 A 點與 S 點專屬高速讀寫 API 實作
@@ -2524,7 +2598,29 @@ void PLCManager::PublishRotarySpindleOutputs(unsigned mask) noexcept
     m_rotarySpindleOutputWord.store(mask & 7U, std::memory_order_release);
 }
 
+void PLCManager::SetPositioningDryRunStatus(bool active) noexcept
+{
+    m_positioningDryRunActive.store(active, std::memory_order_release);
+}
+
+void PLCManager::PublishNCRuntimeFeedback(const NCPlcRuntimeFeedback& feedback) noexcept
+{
+    (void)m_ncRuntimeFeedback.Publish(feedback);
+}
+
+// The PLC scan takes one snapshot before scanning rungs or publishing to NC.
+void PLCManager::ApplyNCRuntimeFeedback(const NCPlcRuntimeFeedback& feedback) noexcept
+{
+    for (int offset = 0; offset < NCPlcRuntimeFeedback::FlagCount; ++offset)
+        m_S[NCPlcRuntimeFeedback::FirstS + offset] =
+        (feedback.flags & (1U << offset)) != 0U ? 1 : 0;
+    std::copy(feedback.words.begin(), feedback.words.end(), m_R + NCPlcRuntimeFeedback::FirstR);
+}
+
 void PLCManager::Set_S(int index, bool value) {
+    if (index == NCPLC::S::POSITIONING_DRY_RUN_ACTIVE ||
+        index == NCPLC::S::POSITIONING_DRY_RUN_SUPPORTED ||
+        NCPlcRuntimeFeedback::OwnsS(index)) return;
     if (index >= NCPLC::S::ROTARY_SPINDLE_ACTIVE_BASE &&
         index < NCPLC::S::ROTARY_SPINDLE_ACTIVE_BASE + NCPLC::S::ROTARY_SPINDLE_COUNT) return;
     if (index == 51 || index == 52) return; // EDM282: NC-owned request levels.
@@ -2535,6 +2631,9 @@ void PLCManager::Set_S(int index, bool value) {
 }
 
 bool PLCManager::Get_S(int index) const {
+    if (index == NCPLC::S::POSITIONING_DRY_RUN_ACTIVE)
+        return m_positioningDryRunActive.load(std::memory_order_acquire);
+    if (index == NCPLC::S::POSITIONING_DRY_RUN_SUPPORTED) return true;
     if (index >= NCPLC::S::ROTARY_SPINDLE_ACTIVE_BASE &&
         index < NCPLC::S::ROTARY_SPINDLE_ACTIVE_BASE + NCPLC::S::ROTARY_SPINDLE_COUNT)
         return (m_rotarySpindleOutputWord.load(std::memory_order_acquire) &
@@ -2576,6 +2675,7 @@ bool PLCManager::Get_C(int index) const
 }
 
 double PLCManager::GetMemory(const std::string& prefix, int index) const {
+    AutoLockCS lock(&m_logicCS); // Serialize external word access with the PLC scan snapshot.
     if (prefix == "I" && index >= 0 && index < MAX_PLC_I) return m_I[index];
     if (prefix == "O" && index >= 0 && index < MAX_PLC_O) return m_O[index];
     if (prefix == "A" && index >= 0 && index < MAX_PLC_A) return m_A[index]; // 🌟 A 點
@@ -2591,6 +2691,7 @@ double PLCManager::GetMemory(const std::string& prefix, int index) const {
 }
 
 void PLCManager::SetMemory(const std::string& prefix, int index, double value) {
+    AutoLockCS lock(&m_logicCS); // Serialize external word access with the PLC scan snapshot.
     if (prefix == "HBR") {
         if (index == NCPLC::C::EDM_PROTECTION_BYPASS) m_hmiShortRequests.Write(value);
         return;
@@ -2601,7 +2702,7 @@ void PLCManager::SetMemory(const std::string& prefix, int index, double value) {
     else if (prefix == "S" && index >= 0 && index < MAX_PLC_S) Set_S(index, value != 0); // 🌟 S 點
     else if (prefix == "C" && index >= 0 && index < MAX_PLC_C) Set_C(index, value != 0);
     else if (prefix == "R" && index >= 0 && index < MAX_PLC_R) SetReg_R(index, ClampDoubleToInt32(value));
-    else if (prefix == "DR" && index >= 0 && index < MAX_PLC_DR) m_DR[index] = ClampDoubleToInt32(value);
+    else if (prefix == "DR" && index >= 0 && index < MAX_PLC_DR) SetReg_DR(index, ClampDoubleToInt32(value));
     else if (prefix == "F" && index >= 0 && index < MAX_PLC_F) m_F[index] = ClampDoubleToFloat(value);
     else if (prefix == "L" && index >= 0 && index < MAX_PLC_L) {
         if (!std::isfinite(value)) {
@@ -2713,6 +2814,7 @@ int32_t PLCManager::GetStableHashCpp(const std::string& str) const {
 void PLCManager::ExportPLCStatus(SHM_PLC_Status* pStatus) const
 {
     if (!pStatus) return;
+    AutoLockCS lock(&m_logicCS); // The HMI must see the same completed word transfer as the PLC.
 
     // 直接拷貝標準陣列
     std::memcpy(pStatus->I, m_I, sizeof(m_I));
@@ -2730,6 +2832,10 @@ void PLCManager::ExportPLCStatus(SHM_PLC_Status* pStatus) const
     const unsigned spindleWord = m_rotarySpindleOutputWord.load(std::memory_order_acquire);
     for (unsigned i = 0U; i < static_cast<unsigned>(NCPLC::S::ROTARY_SPINDLE_COUNT); ++i)
         pStatus->S[NCPLC::S::ROTARY_SPINDLE_ACTIVE_BASE + i] = (spindleWord & (1U << i)) != 0U;
+    pStatus->S[NCPLC::S::POSITIONING_DRY_RUN_ACTIVE] =
+        Get_S(NCPLC::S::POSITIONING_DRY_RUN_ACTIVE);
+    pStatus->S[NCPLC::S::POSITIONING_DRY_RUN_SUPPORTED] =
+        Get_S(NCPLC::S::POSITIONING_DRY_RUN_SUPPORTED);
     pStatus->S[51] = (auxiliaryWord & 1U) != 0U;
     pStatus->S[52] = (auxiliaryWord & 2U) != 0U;
     pStatus->R[1] = GetReg_R(1);
@@ -2783,6 +2889,7 @@ bool PLCManager::ReloadLogicProgram()
     {
         AutoLockCS lock(&m_logicCS);
 
+        NCPlcExchange::Instance().NewProgram();
         // O(1)-style ownership swap; old containers are released after lock exit.
         m_tasks.swap(tempTasks);
         m_customVars.swap(tempVars);

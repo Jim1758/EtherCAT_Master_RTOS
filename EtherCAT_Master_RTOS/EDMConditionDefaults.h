@@ -3,8 +3,9 @@
 #include "EDMConditionUnits.h"
 #include <memory>
 #include <cstring>
+#include <string>
 // EDM19 FIX4: exact schema-2 seed from the accepted 2026-10-05 user data.
-// Used only to create an absent definition set. Never replaces existing files.
+// Immutable original bytes also identify and recover an interrupted legacy bootstrap.
 namespace EDMConditionDefaults {
 static const char Catalog[] =
     "\xef\xbb\xbf\x53\x63\x68\x65\x6d\x61\x56\x65\x72\x73\x69\x6f\x6e\x3d\x32\x0d\x0a\x43\x61\x74\x61\x6c\x6f\x67\x52\x65\x76\x69\x73"
@@ -1500,6 +1501,32 @@ static const SeedStage SeedStages[] = {
     {27U, 100U, 99000000LL},
     {27U, 101U, 100000000LL},
 };
+// Build a fresh profile from the immutable seed. No files are overwritten.
+inline std::array<std::string, 3> CurrentDefinitionBytes() {
+    std::array<std::string, 3> bytes{{Fields, Stages, Catalog}};
+    auto& fields = bytes[0];
+    auto& stages = bytes[1];
+    const std::size_t stageCount = sizeof(SeedStages) / sizeof(SeedStages[0]);
+    std::size_t retiredStages = 0U;
+    for (const unsigned id : {14U, 28U}) {
+        const std::string prefix = "\r\n" + std::to_string(id) + ",";
+        const std::size_t row = fields.find(prefix) + 2U;
+        const std::string suffix = id == 14U ? "014" : "028";
+        const std::string reserved = std::to_string(id) + ",Reserved" + suffix +
+            ",\xe5\x82\x99\xe7\x94\xa8 " + suffix + ",raw,6,0,0,0,0";
+        fields.replace(row, fields.find("\r\n", row) - row, reserved);
+        std::size_t offset = stages.find(prefix);
+        while (offset != std::string::npos) {
+            stages.erase(offset, stages.find("\r\n", offset + 2U) - offset);
+            ++retiredStages;
+            offset = stages.find(prefix, offset);
+        }
+    }
+    const std::size_t countAt = bytes[2].find("StageCount=") + sizeof("StageCount=") - 1U;
+    bytes[2].replace(countAt, bytes[2].find("\r\n", countAt) - countAt, std::to_string(stageCount - retiredStages));
+    return bytes;
+}
+
 // A clearly flagged read-only E1 display if disk definitions cannot be trusted.
 // This catalog must never be persisted over the user's files.
 inline std::unique_ptr<EDMRecipe::Catalog> MakeEmergencyCatalog(std::uint32_t tableId = 1U) {
@@ -1528,6 +1555,8 @@ inline std::unique_ptr<EDMRecipe::Catalog> MakeEmergencyCatalog(std::uint32_t ta
         else { cell.kind = EDMRecipe::CellKind::Direct; cell.value = EDMSpecialGapGainDefinition::Exact(field)?EDMSpecialGapGainDefinition::DefaultValue(field):
             (field.minimum > 0LL ? field.minimum : (field.maximum < 0LL ? field.maximum : 0LL)); }
     }
-    c->tables.push_back(std::move(table)); return c;
+    c->tables.push_back(std::move(table));
+    EDMRecipe::RetireConditionFields(*c);
+    return c;
 }
 }

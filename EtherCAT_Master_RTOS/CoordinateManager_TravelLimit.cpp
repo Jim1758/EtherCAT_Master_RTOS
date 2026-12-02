@@ -153,7 +153,7 @@ void CoordinateManager::SetStoredStrokeCheckMode(int gCode, NCManager* nc)
         return;
     }
     m_programmableTravelLimitEnabled = enabled;
-    if (nc != nullptr) nc->MacroSys.SetVar('$', 4, static_cast<double>(gCode));
+    if (nc != nullptr) nc->MacroSys.SetSysVar(4, static_cast<double>(gCode));
 }
 
 // Direct power-on/runtime entry obeys the same mutation and optional-NC rules.

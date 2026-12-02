@@ -1,6 +1,7 @@
 ﻿#include "PositionPidService.h"
 #include "SHMManager.h"
 #include "NCHoldTelemetry.h"
+#include "NCMacroView.h"
 #include "NCMachiningTelemetry.h"
 #include "NCExecutionRecordRuntime.inl"
 #include "PositionAutoTuneJob.h"
@@ -18,6 +19,44 @@
 
 #include <cstring>
 
+
+namespace NCMacroView {
+    static HANDLE handle = NULL;
+    static Page* page = nullptr;
+    Page* Get() noexcept { return page; }
+
+    static void Open(const std::wstring& base) {
+        if (page) return;
+        void* location = nullptr;
+        handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(Page), (base + L".NC_MACRO_V1").c_str(), &location);
+        if (!handle || !location) {
+            if (handle) RtCloseHandle(handle);
+            handle = NULL;
+            DEBUG_PRINT("[NC-MACRO] Cannot create scoped macro view.\n");
+            return;
+        }
+        page = static_cast<Page*>(location);
+        auto seq = reinterpret_cast<volatile LONG*>(&page->sequence);
+        const auto writing = (page->sequence + 1U) | 1U;
+        InterlockedExchange(seq, static_cast<LONG>(writing));
+        MemoryBarrier();
+        LARGE_INTEGER ticks{};
+        RtQueryPerformanceCounter(&ticks);
+        auto generation = static_cast<std::uint64_t>(ticks.QuadPart);
+        if (!generation || generation == page->session) generation = page->session + 1ULL;
+        std::memset(reinterpret_cast<char*>(page) + 4, 0, sizeof(Page) - 4);
+        page->session = generation ? generation : 1ULL;
+        page->size = sizeof(Page);
+        MemoryBarrier();
+        InterlockedExchange(seq, static_cast<LONG>(writing + 1U));
+    }
+
+    static void Close() {
+        if (page) InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+        page = nullptr;
+        if (handle) { RtCloseHandle(handle); handle = NULL; }
+    }
+}
 
 namespace
 {
@@ -1699,6 +1738,7 @@ bool SHMManager::Initialize(
         InitializeEtherCatServiceSharedMemory();
 
         InitializeEDMDiagnosticSharedMemory();
+        NCMacroView::Open(std::wstring(shmName.begin(), shmName.end()));
         (void)NCHoldTelemetry::Initialize();
         (void)NCMachiningTelemetry::Initialize();
         if (!NCExecutionRecordWire::Initialize())
@@ -1798,6 +1838,7 @@ bool SHMManager::Initialize(
     InitializeEtherCatServiceSharedMemory();
 
     InitializeEDMDiagnosticSharedMemory();
+    NCMacroView::Open(wName);
     (void)NCHoldTelemetry::Initialize();
         (void)NCMachiningTelemetry::Initialize();
     if (!NCExecutionRecordWire::Initialize())
@@ -1820,6 +1861,7 @@ void SHMManager::Shutdown()
     NCExecutionRecordWire::Shutdown();
     NCMachiningTelemetry::Shutdown();
     NCHoldTelemetry::Shutdown();
+    NCMacroView::Close();
     ShutdownEDMDiagnosticSharedMemory();
 
     ShutdownEtherCatServiceSharedMemory();

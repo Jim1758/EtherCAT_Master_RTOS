@@ -64,6 +64,7 @@ struct NCProgramCacheLine
     std::string rawLine;
     NCParsedBlock parsedBlock{};
     NCExecutionRangeMarker rangeMarker{};
+    bool physicalControl = false;
     int firstNonMarkerPC = -1;
     int sourceLineNumber = 0;
 };

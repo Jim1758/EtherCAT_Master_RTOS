@@ -462,7 +462,7 @@ inline bool Valid(const Geometry& g) noexcept
         Geometry base{};
         if(!NCG76OrbitContour::BuildTimedContour(g.orbit.contourMode,g.frame,src.end,src.radiusMm,
             src.shapeAngleDeg,src.feedMmMin,g.orbit.finishEnabled,base,src.polygonSides,
-            g.orbit.taperMode,g.orbit.taperMode?src.TaperAngleDeg():0.0,g.layerStepMm))return false;
+            g.orbit.taperMode,g.orbit.taperMode?src.TaperAngleDeg():0.0,g.layerStepMm,src.zeroDepth))return false;
         if(g.quadrantMask!=15U&&!NCG76OrbitContour::DeriveRadial(base,base.arcNormal[0],g.quadrantMask,nullptr))return false;
         return matchesTopology(base);
     }
@@ -478,7 +478,7 @@ inline bool Valid(const Geometry& g) noexcept
             const auto& source=g.orbit.source;const unsigned mode=g.orbit.contourMode?g.orbit.contourMode:11U;
             if(!NCG76OrbitContour::BuildTimedContour(mode,g.frame,source.end,source.radiusMm,source.shapeAngleDeg,
                 source.feedMmMin,g.orbit.finishEnabled,base,source.polygonSides,g.orbit.taperMode,
-                g.orbit.taperMode?source.TaperAngleDeg():0.0,0.05))return false;
+                g.orbit.taperMode?source.TaperAngleDeg():0.0,0.05,source.zeroDepth))return false;
         }else return false;
         return ApplyQuadrants(base,g.quadrantMask,expected)&&matchesTopology(expected);
     }
@@ -486,6 +486,12 @@ inline bool Valid(const Geometry& g) noexcept
     if(!g.valid||g.version!=Version)return false;
     if(g.kind==Kind::OrbitContour){
         Geometry expected{};
+        if(g.orbit.source.zeroDepth){
+            const auto& source=g.orbit.source;
+            return NCG76OrbitContour::BuildTimedContour(g.orbit.contourMode,g.frame,source.end,source.radiusMm,
+                source.shapeAngleDeg,source.feedMmMin,g.orbit.finishEnabled,expected,source.polygonSides,
+                g.orbit.taperMode,source.TaperAngleDeg(),0.05,true)&&matchesTopology(expected);
+        }
         if(NCG76Mode::IsTaper(NCG76OrbitContour::ModeP(g)))
             return NCG76OrbitContour::BuildTimedTaper(NCG76OrbitContour::ModeP(g),g.frame,
                 g.orbit.source.end,g.orbit.source.radiusMm,g.orbit.source.shapeAngleDeg,
@@ -678,7 +684,10 @@ inline bool Ready(const Geometry& g) noexcept
         g.version==NCG76SphereRuntimeGeometry::Version&&g.orbit.valid&&g.orbit.version==Version&&
         NCG76SphereRuntimeGeometry::Detail::Positive(g.radiusMm)&&
         NCG76SphereRuntimeGeometry::Detail::Positive(g.orbit.nominalLengthMm)&&
-        RawMode(g)!=0U&&NCG76QuadrantGeometry::ValidMask(g.quadrantMask)&&g.orbit.source.targetAxis==(RawMode(g)!=11U)&&
+        RawMode(g)!=0U&&NCG76QuadrantGeometry::ValidMask(g.quadrantMask)&&
+        (!g.orbit.source.zeroDepth||(NCG76Mode::IsHoleExpansion(RawMode(g))&&g.startMCS==g.endMCS))&&
+        g.orbit.source.targetAxis==UsesTargetAxis(RawMode(g),g.frame.physicalZManual,
+            g.orbit.source.start,g.orbit.source.end)&&
         (g.orbit.taperMode==0U||(g.orbit.taperMode==1U&&NCG76Mode::IsTaper(RawMode(g))&&
             (g.frame.physicalZManual||IsRadial(g))&&NCG76TaperPolicy::ValidOptions(1U,g.orbit.source.TaperAngleDeg())&&
             std::isfinite(g.orbit.source.TaperLeadFraction())&&g.orbit.source.TaperLeadFraction()>=0.0&&
@@ -687,12 +696,47 @@ inline bool Ready(const Geometry& g) noexcept
 }
 inline bool SameFixed(const Point8& a,const Point8& b) noexcept
 {for(unsigned i=3U;i<8U;++i)if(std::memcmp(&a[i],&b[i],sizeof(double))!=0)return false;return true;}
+inline bool HasExpansionApproach(const Geometry& g) noexcept
+{return NCG76Mode::IsHoleExpansion(RawMode(g))&&!g.orbit.source.zeroDepth;}
+inline unsigned FullNominalCount(const Geometry& g) noexcept
+{
+    const bool hasExtraLeg=HasExpansionApproach(g)||NCG76Mode::IsFixedRadius(RawMode(g))||
+        (g.orbit.taperMode==1U&&g.orbit.source.TaperLeadFraction()>0.0);
+    return hasExtraLeg?26U:NominalLegCount;
+}
+// Full-circle, physical P11 with a specified taper has one continuously
+// differentiable conical spiral. Its 24 authored samples remain admission
+// witnesses. Leads, rim and return are separate stop-delimited features.
+// In an unrestricted orbit descriptor arcDirection is otherwise unused.
+constexpr int ContinuousSpiralDirection=-1;
+inline bool AnalyticSpiral(const Geometry& g) noexcept
+{
+    return g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+        g.quadrantMask==15U&&g.arcDirection==ContinuousSpiralDirection;
+}
+inline unsigned SpiralIndex(const Geometry& g) noexcept
+{return g.orbit.source.TaperLeadFraction()>0.0?1U:0U;}
+inline unsigned SpiralWitnessVertex(const Geometry& g,unsigned vertex) noexcept
+{
+    const unsigned grow=SpiralIndex(g);
+    return vertex<=grow?vertex:vertex+NCG76::GrowSegments-1U;
+}
+// Integral of sqrt(A^2 + (2*pi*R*t)^2) from zero to t. A is the
+// root-sum-square of axial growth and radial growth over one revolution.
+inline double SpiralDistance(double t,double a,double ratio) noexcept
+{
+    const double x=t*ratio;
+    const double x2=x*x;
+    if(x<0.001)return t*a*(1.0+x2*(1.0/6.0-x2/40.0));
+    const double root=std::sqrt(1.0+x2);
+    return 0.5*t*a*(root+std::log(x+root)/x);
+}
 inline unsigned RestrictedNominalCount(const Geometry& g) noexcept
 {
     if(!NCG76SphereRuntimeGeometry::QuadrantRestricted(g))return 0U;
     const unsigned samples=(static_cast<unsigned>(g.arcDirection)>>8U)&255U;
     if(!samples||samples>NCG76QuadrantGeometry::MaximumSamples)return 0U;
-    const bool approach=NCG76Mode::IsHoleExpansion(RawMode(g))||
+    const bool approach=HasExpansionApproach(g)||
         (g.orbit.taperMode==1U&&g.orbit.source.TaperLeadFraction()>0.0);
     return samples+1U+(approach||NCG76Mode::IsFixedRadius(RawMode(g))?1U:0U);
 }
@@ -702,7 +746,7 @@ inline bool RestrictedVertex(const Geometry& g,unsigned vertex,Point8& output,Po
     if(!count||vertex>count)return false;
     const bool expansion=NCG76Mode::IsHoleExpansion(mode),fixed=NCG76Mode::IsFixedRadius(mode);
     const double lead=g.orbit.taperMode==1U?g.orbit.source.TaperLeadFraction():0.0;
-    const bool approach=expansion||lead>0.0;
+    const bool approach=HasExpansionApproach(g)||lead>0.0;
     Point8 center=g.startMCS;
     if(vertex==0U){output=g.startMCS;if(centerOutput)*centerOutput=center;return true;}
     if(vertex==count){output=g.endMCS;if(centerOutput)*centerOutput=g.endMCS;return true;}
@@ -730,14 +774,15 @@ inline bool NativeVertex(const Geometry& g,unsigned vertex,Point8& output) noexc
     if(IsRadial(g))return Radial::Vertex(g,vertex,output);
     if(NCG76SphereRuntimeGeometry::QuadrantRestricted(g))return RestrictedVertex(g,vertex,output);
 
-    const bool expansion=RawMode(g)==21U||RawMode(g)==22U||RawMode(g)==23U||RawMode(g)==24U||RawMode(g)==25U||RawMode(g)==26U||RawMode(g)==27U;
+    const bool expansion=NCG76Mode::IsHoleExpansion(RawMode(g));
+    const bool expansionApproach=HasExpansionApproach(g);
     const bool fixedRadius=NCG76Mode::IsFixedRadius(RawMode(g));
     const bool angleTaper=g.orbit.taperMode==1U;
     const bool taperLead=angleTaper&&g.orbit.source.TaperLeadFraction()>0.0;
-    const unsigned count=expansion||fixedRadius||taperLead?26U:NominalLegCount;
+    const unsigned count=FullNominalCount(g);
     if(vertex>count)return false;
     if(vertex==0U){output=g.startMCS;return true;}
-    if(vertex==count||(expansion&&vertex==1U)){output=g.endMCS;return true;}
+    if(vertex==count||(expansionApproach&&vertex==1U)){output=g.endMCS;return true;}
     if(angleTaper){
         const unsigned k=vertex-(taperLead?1U:0U);
         const double t=static_cast<double>(k)/24.0;
@@ -768,7 +813,7 @@ inline bool NativeVertex(const Geometry& g,unsigned vertex,Point8& output) noexc
         return NCG76SphereRuntimeGeometry::Detail::Finite(output)&&SameFixed(output,g.startMCS);
     }
     if(expansion){
-        const unsigned k=vertex-1U;double x=0.0,y=0.0;
+        const unsigned k=vertex-(expansionApproach?1U:0U);double x=0.0,y=0.0;
         if(!NCG76Mode::UnitBoundary(RawMode(g),k,x,y,g.orbit.source.polygonSides))return false;
         const double t=static_cast<double>(k)/24.0;
         output=g.startMCS;
@@ -798,9 +843,7 @@ inline bool NativeFinishVertex(const Geometry& g,unsigned vertex,Point8& output)
     if(!straight||(NCG76Mode::IsPolygon(mode)&&!NCG76Mode::ValidPolygonSides(count))||vertex>count)return false;
     // Do not independently spell the seam; it is the exact released final
     // grow endpoint, including coordinate cancellation and signed zero bits.
-    if(vertex==0U||vertex==count)return NativeVertex(g,
-        (NCG76Mode::IsFixedRadius(mode)||NCG76Mode::IsHoleExpansion(mode)||
-         (g.orbit.taperMode==1U&&g.orbit.source.TaperLeadFraction()>0.0))?25U:24U,output);
+    if(vertex==0U||vertex==count)return NativeVertex(g,FullNominalCount(g)-1U,output);
     double x=0.0,y=0.0;
     if(NCG76Mode::IsPolygon(mode)){if(!NCG76Mode::PolygonVertex(count,vertex,x,y))return false;}
     else if(!NCG76Mode::UnitBoundary(mode,vertex*6U,x,y))return false;
@@ -824,9 +867,11 @@ inline unsigned NominalCoarseStride(const Geometry& g) noexcept
 inline unsigned NominalLegCountFor(const Geometry& g) noexcept
 {if(IsRadial(g))return Detail::Ready(g)?Radial::Count(g):0U;
 if(NCG76SphereRuntimeGeometry::QuadrantRestricted(g))return Detail::Ready(g)?Detail::RestrictedNominalCount(g):0U;
-const unsigned mode=ModeP(g);return NCG76Mode::IsFixedRadius(mode)||NCG76Mode::IsHoleExpansion(mode)||HasTaperLead(g)?26U:mode?NominalLegCount:0U;}
+return Detail::Ready(g)?(Detail::AnalyticSpiral(g)?Detail::SpiralIndex(g)+2U:Detail::FullNominalCount(g)):0U;}
 inline bool IsExpansionContour(const Geometry& g) noexcept
 {const unsigned mode=ModeP(g);return mode==21U||mode==22U||mode==23U||mode==24U||mode==25U||mode==26U||mode==27U;}
+inline bool IsZeroDepthExpansion(const Geometry& g) noexcept
+{return g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&g.orbit.source.zeroDepth&&NCG76Mode::IsHoleExpansion(g.orbit.contourMode);}
 inline bool IsFixedRadiusContour(const Geometry& g) noexcept
 {return NCG76Mode::IsFixedRadius(ModeP(g));}
 inline bool IsAngleTaperContour(const Geometry& g) noexcept
@@ -835,6 +880,7 @@ inline bool HasTaperLead(const Geometry& g) noexcept
 {return IsAngleTaperContour(g)&&g.orbit.source.TaperLeadFraction()>0.0;}
 inline bool IsCenterApproachLeg(const Geometry& g,unsigned index) noexcept
 {
+    if(IsZeroDepthExpansion(g))return false;
     if(IsRadial(g)){
         const unsigned n=RadialDirectionCount(g);
         if(index>=Radial::Count(g)||!n)return false;
@@ -851,8 +897,9 @@ inline double TaperAxialDepth(const Geometry& g) noexcept
 {
     if(!NCG76Mode::IsTaper(ModeP(g)))return 0.0;
     const auto& s=g.orbit.source;
-    const double depth=ModeP(g)==11U?std::fabs(s.end[2]-s.start[2]):
-        std::hypot(std::hypot(s.end[0]-s.start[0],s.end[1]-s.start[1]),s.end[2]-s.start[2]);
+    const double depth=s.targetAxis?
+        std::hypot(std::hypot(s.end[0]-s.start[0],s.end[1]-s.start[1]),s.end[2]-s.start[2]):
+        std::fabs(s.end[2]-s.start[2]);
     return depth*g.frame.nativeScale;
 }
 inline double TaperGrowDepth(const Geometry& g) noexcept
@@ -869,11 +916,75 @@ inline bool EndpointAt(const Geometry& g,unsigned vertex,Point8& output) noexcep
 {
     if(NCG76SphereRuntimeGeometry::Detail::Overlap(&g,sizeof(g),&output,sizeof(output)))return false;
     output=Point8{};
-    return Detail::Ready(g)&&Detail::NativeVertex(g,vertex,output)&&Detail::Within(g,output);
+    if(!Detail::Ready(g)||vertex>NominalLegCountFor(g))return false;
+    const unsigned witness=Detail::AnalyticSpiral(g)?Detail::SpiralWitnessVertex(g,vertex):vertex;
+    return Detail::NativeVertex(g,witness,output)&&Detail::Within(g,output);
 }
-// The negative of this unit vector is the physical B3/B4 lift direction.
-// P11 uses the program XY orbit and program +Z lift, including when its center
-// travels obliquely. All other contours orbit normal to their signed target axis.
+inline bool IsSpiralLeg(const Geometry& g,unsigned layer) noexcept
+{return Detail::AnalyticSpiral(g)&&layer==Detail::SpiralIndex(g);}
+inline double SpiralLength(const Geometry& g) noexcept {return g.orbit.coarsePrefix[4];}
+inline double SpiralCurvatureBound(const Geometry& g) noexcept
+{
+    // |K| <= |p''(t)|/|p'(t)|^2. With u=2*pi*t and k=R/A the
+    // dimensionless maximum of sqrt(4+u^2)/(1+k^2*u^2) occurs at zero
+    // or at sqrt(1/k^2-8), clamped to one revolution.
+    const double a=g.orbit.coarsePrefix[5],k=g.radiusMm/a;
+    const double w=NCG76SphereRuntimeGeometry::TwoPi;
+    const double u2=(std::min)(w*w,(std::max)(0.0,1.0/(k*k)-8.0));
+    return (1.0+16.0*NCG76SphereRuntimeGeometry::OrthonormalTolerance)*
+        (w*k/a)*std::sqrt(4.0+u2)/(1.0+k*k*u2);
+}
+inline bool SpiralAt(const Geometry& g,double fraction,Point8& point,Point8& center,
+    Point3& tangent,Point3& curvature) noexcept
+{
+    namespace Runtime=NCG76SphereRuntimeGeometry;
+    if(!Detail::AnalyticSpiral(g)||!g.valid||!std::isfinite(fraction)||fraction<0.0||fraction>1.0)return false;
+    const auto& cache=g.orbit.coarsePrefix;
+    const double length=cache[4],a=cache[5],ratio=cache[6];
+    if(!Runtime::Detail::Positive(length)||!Runtime::Detail::Positive(a)||!Runtime::Detail::Positive(ratio))return false;
+    double t=fraction;
+    if(t>0.0&&t<1.0){
+        // The monotone convex integral has derivative >= A and ratio <= 2*pi.
+        // Newton from the arc fraction reaches binary64 accuracy in <= 7 updates.
+        const double target=length*fraction;
+        for(unsigned i=0U;i<8U;++i){
+            const double residual=Detail::SpiralDistance(t,a,ratio)-target;
+            if(std::fabs(residual)<=8.0*std::numeric_limits<double>::epsilon()*target)break;
+            const double x=t*ratio;
+            t=(std::max)(0.0,(std::min)(1.0,t-residual/(a*std::sqrt(1.0+x*x))));
+        }
+    }
+    const double w=Runtime::TwoPi;
+    const double cosine=t==0.0||t==1.0?1.0:std::cos(w*t);
+    const double sine=t==0.0||t==1.0?0.0:std::sin(w*t);
+    const double lead=g.orbit.source.TaperLeadFraction();
+    const double z=lead+(1.0-lead)*t;
+    center=g.startMCS;point=g.startMCS;
+    Point3 first{},second{};
+    for(unsigned axis=0U;axis<3U;++axis){
+        const double delta=g.orbit.centerEndMCS[axis]-g.orbit.centerStartMCS[axis];
+        const double radial=g.u[axis]*cosine+g.v[axis]*sine;
+        const double angular=g.v[axis]*cosine-g.u[axis]*sine;
+        center[axis]=t==1.0?g.orbit.centerEndMCS[axis]:g.orbit.centerStartMCS[axis]+delta*z;
+        point[axis]=center[axis]+g.radiusMm*t*radial;
+        first[axis]=delta*(1.0-lead)+g.radiusMm*(radial+t*w*angular);
+        second[axis]=g.radiusMm*w*(2.0*angular-t*w*radial);
+    }
+    // Preserve immutable endpoint bits at lead/rim joins, including signed zero.
+    if(fraction==0.0||fraction==1.0){
+        const unsigned vertex=Detail::SpiralIndex(g)+(fraction==1.0?1U:0U);
+        if(!EndpointAt(g,vertex,point))return false;
+    }
+    const double speed=Runtime::Detail::Norm(first);
+    if(!Runtime::Detail::Positive(speed))return false;
+    for(unsigned axis=0U;axis<3U;++axis)tangent[axis]=first[axis]/speed;
+    const double tangential=Runtime::Detail::Dot(tangent,second);
+    for(unsigned axis=0U;axis<3U;++axis)curvature[axis]=(second[axis]-tangent[axis]*tangential)/(speed*speed);
+    return Detail::Within(g,point)&&Detail::Within(g,center)&&
+        Runtime::Detail::Finite(curvature)&&Runtime::Detail::Finite(tangent);
+}
+// The negative of the signed cutting axis is the physical B3/B4 lift.
+// Vertical P11 uses the exact mapped program axis to avoid lateral roundoff.
 inline bool CenterFlushAxis(const Geometry& g,Point3& machiningAxisNative) noexcept
 {
     namespace Runtime=NCG76SphereRuntimeGeometry;
@@ -882,11 +993,13 @@ inline bool CenterFlushAxis(const Geometry& g,Point3& machiningAxisNative) noexc
     if(!Detail::Ready(g)||(!g.frame.physicalZManual&&!IsRadial(g))||
        g.frame.translation.rotationPlane!=17)return false;
     Point3 axis=g.axis;
-    if(Detail::RawMode(g)==11U){
+    if(!g.orbit.source.targetAxis){
         // The frozen frame was already validated with this geometry. Use the
         // same vector transform as MapVector without copying that frame in RT.
+        const auto& source=g.orbit.source;
+        const double direction=source.end[2]>source.start[2]?1.0:-1.0;
         if(!Runtime::Detail::Positive(g.frame.nativeScale)||
-           !NCG76SphereCoordinates::Detail::RawVector(g.frame,Point3{{0.0,0.0,-1.0}},axis))return false;
+           !NCG76SphereCoordinates::Detail::RawVector(g.frame,Point3{{0.0,0.0,direction}},axis))return false;
         for(double& component:axis)component/=g.frame.nativeScale;
     }
     if(!Runtime::Detail::Finite(axis)||!Runtime::Detail::Finite(g.u)||!Runtime::Detail::Finite(g.v)||
@@ -903,6 +1016,20 @@ inline bool NominalCenterAt(const Geometry& g,unsigned index,double fraction,Poi
     if(NCG76SphereRuntimeGeometry::Detail::Overlap(&g,sizeof(g),&output,sizeof(output)))return false;
     output=Point8{};
     if(!Detail::Ready(g)||index>=NominalLegCountFor(g)||!std::isfinite(fraction)||fraction<0.0||fraction>1.0)return false;
+    if(Detail::AnalyticSpiral(g)){
+        if(IsSpiralLeg(g,index)){
+            Point8 point{};Point3 tangent{},curvature{};
+            return SpiralAt(g,fraction,point,output,tangent,curvature);
+        }
+        if(index>Detail::SpiralIndex(g)){output=g.endMCS;return true;}
+        Point8 apex{};
+        if(!EndpointAt(g,1U,apex))return false;
+        output=fraction==1.0?apex:g.startMCS;
+        if(fraction>0.0&&fraction<1.0)for(unsigned axis=0U;axis<3U;++axis)
+            output[axis]=g.startMCS[axis]+(apex[axis]-g.startMCS[axis])*fraction;
+        return Detail::Within(g,output);
+    }
+    if(IsZeroDepthExpansion(g)){output=g.startMCS;return Detail::Within(g,output);}
     if(IsRadial(g)){
         if(RadialHub(g,false,index,output))return Detail::Within(g,output);
         Point8 a{},b{};
@@ -973,6 +1100,15 @@ inline bool NominalLegAt(const Geometry& g,unsigned index,Point8& begin,Point8& 
         length=RadialNominalStation(g,index+1U)-prefix;
         return length>0.0&&std::isfinite(length)&&Detail::Within(g,begin)&&Detail::Within(g,end)&&
             NominalCenterAt(g,index,1.0,center);
+    }
+    if(Detail::AnalyticSpiral(g)){
+        if(!EndpointAt(g,index,begin)||!EndpointAt(g,index+1U,end))return false;
+        const auto& cache=g.orbit.coarsePrefix;
+        const unsigned growth=Detail::SpiralIndex(g);
+        prefix=index<growth?0.0:index==growth?cache[1]:cache[2];
+        length=index==growth?SpiralLength(g):Detail::Distance(begin,end);
+        center=index<growth?end:g.endMCS;
+        return NCG76SphereRuntimeGeometry::Detail::Positive(length)&&std::isfinite(prefix);
     }
     const unsigned stride=NominalCoarseStride(g),block=index/stride;
     prefix=g.orbit.coarsePrefix[block];
@@ -1098,19 +1234,22 @@ inline bool UsesLegacyRadiusLimit(unsigned modeP,bool physicalZManual) noexcept
 
 inline bool BuildTimedContourDiagnosed(unsigned modeP,const NCG76SphereCoordinates::FrozenFrame& inputFrame,const Point3& programTarget,
     double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,Geometry& output,unsigned polygonSides,
-    unsigned taperMode,double taperAngleDeg,const char** failureReason,double radialLayerStepMm=0.05) noexcept
+    unsigned taperMode,double taperAngleDeg,const char** failureReason,double radialLayerStepMm=0.05,
+    bool zeroDepth=false) noexcept
 {
     if(failureReason)*failureReason=nullptr;
     const auto reject=[failureReason](const char* reason) noexcept {
         if(failureReason)*failureReason=reason;
         return false;
     };
-    const auto frame=inputFrame;const Point3 target=programTarget;
+    const auto frame=inputFrame;const Point3 authored=programTarget;
+    const Point3 target=zeroDepth?Point3{{frame.programStart[0],frame.programStart[1],frame.programStart[2]}}:authored;
     const bool expansion=NCG76Mode::IsHoleExpansion(modeP),fixedRadius=NCG76Mode::IsFixedRadius(modeP);
     const bool circle=NCG76Mode::CanonicalContourMode(modeP)==11U;
     const double maximumFeedMmMin=frame.physicalZManual?NCG76Sphere::MaximumNativeFeedMmMin:NCG76::MaximumFeedMmMin;
     output=Geometry{};
     if(!NCG76Mode::IsRecognized(modeP))return reject("CONTOUR_MODE");
+    if(zeroDepth&&!expansion)return reject("ZERO_DEPTH_MODE");
     if(!NCG76TaperPolicy::ValidOptions(taperMode,taperAngleDeg)||
         (taperMode!=0U&&(!NCG76Mode::IsTaper(modeP)||(!frame.physicalZManual&&!NCG76Mode::IsVector(modeP)))))return reject("TAPER_OPTIONS");
     if(NCG76Mode::IsPolygon(modeP)?!NCG76Mode::ValidPolygonSides(polygonSides):polygonSides!=0U)
@@ -1122,12 +1261,17 @@ inline bool BuildTimedContourDiagnosed(unsigned modeP,const NCG76SphereCoordinat
     if(!std::isfinite(radiusMm)||radiusMm<=0.0||(limitRadius&&radiusMm>NCG76::MaximumRadiusMm))return reject("PROGRAM_RADIUS");
     if(!NCG76SphereRuntimeGeometry::Detail::Finite(target))return reject("NONFINITE_TARGET");
     NCG76::PlanInput source{};
-    for(unsigned a=0U;a<3U;++a){source.start[a]=frame.programStart[a];source.end[a]=target[a];}
+    for(unsigned a=0U;a<3U;++a){source.start[a]=frame.programStart[a];source.end[a]=authored[a];}
     source.radiusMm=radiusMm;source.feedMmMin=feedMmMin;source.shapeAngleDeg=shapeAngleDeg;
-    source.targetAxis=modeP!=11U;source.polygonSides=polygonSides;
+    source.targetAxis=UsesTargetAxis(modeP,frame.physicalZManual,source.start,source.end);
+    source.zeroDepth=zeroDepth;
+    source.polygonSides=polygonSides;
     Point3 sourceDelta{};double sourceEnvelope=0.0;
+    auto positionalSource=source;
+    positionalSource.end=target;
     const bool limitCenterTravel=UsesLegacyCenterTravelLimit(modeP,frame.physicalZManual);
-    if(!NCG76::Detail::ValidInput(source,sourceDelta,sourceEnvelope,false,maximumFeedMmMin,limitCenterTravel,limitRadius)){
+    if(!NCG76::Detail::ValidInput(positionalSource,sourceDelta,sourceEnvelope,false,maximumFeedMmMin,
+        limitCenterTravel,limitRadius,zeroDepth)){
         if(failureReason){
             if(!std::isfinite(feedMmMin)||feedMmMin<=0.0||feedMmMin>maximumFeedMmMin)return reject("PROGRAM_FEED");
             // ValidInput accumulates the XYZ distance with hypot in axis order.
@@ -1139,20 +1283,24 @@ inline bool BuildTimedContourDiagnosed(unsigned modeP,const NCG76SphereCoordinat
     if(taperMode!=0U){
         double axialDepth=0.0,growDepth=0.0,leadFraction=0.0;
         if(!ResolveTaperDepth(modeP,source.start,source.end,radiusMm,taperMode,taperAngleDeg,
-            axialDepth,growDepth,leadFraction))return reject("TAPER_DEPTH");
+            axialDepth,growDepth,leadFraction,frame.physicalZManual))return reject("TAPER_DEPTH");
         source.TaperLeadFraction()=leadFraction;source.TaperAngleDeg()=taperAngleDeg;
     }
     NCG76::Detail::OrbitBasis basis{};
-    if(!NCG76::Detail::BuildOrbitBasis(source,sourceDelta,basis))return reject("ORBIT_BASIS");
+    if(!NCG76::Detail::BuildOrbitBasis(source,zeroDepth?authored:sourceDelta,basis))
+        return reject(zeroDepth?"ZERO_DEPTH_DIRECTION":"ORBIT_BASIS");
     Geometry g{};g.kind=NCG76SphereRuntimeGeometry::Kind::OrbitContour;
     ::new(static_cast<void*>(&g.orbit)) Descriptor{};
     g.orbit.contourMode=modeP==11U?0U:static_cast<std::uint8_t>(modeP);
     g.frame=frame;g.startMCS=frame.startMCS;
-    if(NCG76SphereCoordinates::MapPoint(frame,target,g.endMCS)!=NCG76SphereCoordinates::Status::Ok)return reject("TARGET_MAPPING");
-    // G17's allowed affine frame keeps program Z separable. Preserve a
-    // deliberately stationary accepted Z exactly instead of rounding its
-    // inverse/forward spelling through fixed offsets a second time.
-    if(sourceDelta[2]==0.0)g.endMCS[2]=g.startMCS[2];
+    if(zeroDepth)g.endMCS=g.startMCS;
+    else{
+        if(NCG76SphereCoordinates::MapPoint(frame,target,g.endMCS)!=NCG76SphereCoordinates::Status::Ok)return reject("TARGET_MAPPING");
+        // G17's allowed affine frame keeps program Z separable. Preserve a
+        // deliberately stationary accepted Z exactly instead of rounding its
+        // inverse/forward spelling through fixed offsets a second time.
+        if(sourceDelta[2]==0.0)g.endMCS[2]=g.startMCS[2];
+    }
     g.orbit.source=source;g.orbit.finishEnabled=finish;g.orbit.version=Version;
     g.orbit.taperMode=static_cast<std::uint8_t>(taperMode);
     const auto rotatedU=NCG76::Detail::OrbitOffset(Point3{{1.0,0.0,0.0}},shapeAngleDeg,basis);
@@ -1175,7 +1323,14 @@ inline bool BuildTimedContourDiagnosed(unsigned modeP,const NCG76SphereCoordinat
     if(std::fabs(uu-1.0)>NCG76SphereRuntimeGeometry::OrthonormalTolerance||
         std::fabs(vv-1.0)>NCG76SphereRuntimeGeometry::OrthonormalTolerance||
         std::fabs(NCG76SphereRuntimeGeometry::Detail::Dot(g.u,g.v))>NCG76SphereRuntimeGeometry::OrthonormalTolerance)return reject("NATIVE_BASIS");
-    if(centerTravel>0.0)for(unsigned a=0U;a<3U;++a)g.axis[a]=centerDelta[a]/centerTravel;
+    if(zeroDepth){
+        Point3 programAxis{};
+        if(!NCG76::Detail::UnitDirection(authored,programAxis)||
+           NCG76SphereCoordinates::MapVector(frame,programAxis,g.axis)!=NCG76SphereCoordinates::Status::Ok)
+            return reject("ZERO_DEPTH_DIRECTION");
+        for(double& component:g.axis)component/=frame.nativeScale;
+        if(!NCG76SphereRuntimeGeometry::Detail::Basis(g))return reject("ZERO_DEPTH_BASIS");
+    }else if(centerTravel>0.0)for(unsigned a=0U;a<3U;++a)g.axis[a]=centerDelta[a]/centerTravel;
     else g.axis=NCG76SphereRuntimeGeometry::Detail::Cross(g.u,g.v);
     double envelope=0.0;
     for(unsigned a=0U;a<3U;++a){
@@ -1212,7 +1367,7 @@ inline bool BuildTimedContourDiagnosed(unsigned modeP,const NCG76SphereCoordinat
     // on the nested RT admission stack. Per-tick evaluation uses native data.
     Point8 previous=g.startMCS,current{},mapped{};double total=0.0,minimum=g.radiusMm;
     const bool taperLead=taperMode==1U&&source.TaperLeadFraction()>0.0;
-    const unsigned nominalCount=expansion||fixedRadius||taperLead?26U:NominalLegCount;
+    const unsigned nominalCount=Detail::FullNominalCount(g);
     for(unsigned i=0U;i<nominalCount;++i){
         if(i%CoarseStride==0U)g.orbit.coarsePrefix[i/CoarseStride]=total;
         if(!Detail::NativeVertex(g,i+1U,current))return reject("CONTOUR_VERTEX");
@@ -1235,8 +1390,9 @@ inline bool BuildTimedContourDiagnosed(unsigned modeP,const NCG76SphereCoordinat
                 const double center=k==0U?source.start[a]:k==24U?target[a]:source.start[a]+sourceDelta[a]*t;
                 program[a]=center+orbit[a];
             }
-        }else if(expansion&&i>0U&&i<25U){
-            const unsigned k=i;const double t=static_cast<double>(k)/24.0;double x=0.0,y=0.0;
+        }else if(expansion&&(zeroDepth||i>0U)&&i+1U<nominalCount){
+            const unsigned k=i+(zeroDepth?1U:0U);
+            const double t=static_cast<double>(k)/24.0;double x=0.0,y=0.0;
             if(!NCG76Mode::UnitBoundary(modeP,k,x,y,polygonSides))return reject("CONTOUR_BOUNDARY");
             const auto orbit=NCG76::Detail::OrbitOffset(Point3{{radiusMm*t*x,radiusMm*t*y,0.0}},shapeAngleDeg,basis);
             for(unsigned a=0U;a<3U;++a)program[a]=target[a]+orbit[a];
@@ -1256,6 +1412,27 @@ inline bool BuildTimedContourDiagnosed(unsigned modeP,const NCG76SphereCoordinat
         minimum=(std::min)(minimum,length);total+=length;previous=current;
     }
     if(g.coordinateErrorBoundMm>minimum/64.0)return reject("MINIMUM_FEATURE_PRECISION");
+    // A translated native frame with unusually large cancellation can still
+    // own its validated chords. Use the analytic arc-length metric only with
+    // a verified orthonormal basis; seal that decision in the frozen geometry.
+    if(modeP==11U&&frame.physicalZManual&&taperMode==1U&&NCG76SphereRuntimeGeometry::Detail::Basis(g)){
+        g.arcDirection=Detail::ContinuousSpiralDirection;
+        // Reuse the descriptor's seven coarse-search slots for the three
+        // analytic spans and arc integral constants; no RT bank growth.
+        Point8 apex{},rim{};
+        const unsigned grow=Detail::SpiralIndex(g);
+        if(!Detail::NativeVertex(g,grow,apex)||!Detail::NativeVertex(g,grow+NCG76::GrowSegments,rim))
+            return reject("SPIRAL_BASIS");
+        const double leadLength=Detail::Distance(g.startMCS,apex);
+        const double axialGrowth=centerTravel*(1.0-source.TaperLeadFraction());
+        const double a=std::hypot(g.radiusMm,axialGrowth);
+        const double ratio=NCG76SphereRuntimeGeometry::TwoPi*g.radiusMm/a;
+        const double length=Detail::SpiralDistance(1.0,a,ratio);
+        const double rimStation=leadLength+length;
+        total=rimStation+Detail::Distance(rim,g.endMCS);
+        if(!std::isfinite(total)||!(rimStation>leadLength)||!(total>rimStation))return reject("SPIRAL_LENGTH");
+        g.orbit.coarsePrefix={{0.0,leadLength,rimStation,total,length,a,ratio}};
+    }
     g.travelMm=g.orbit.nominalLengthMm=total;g.orbit.valid=true;
     g.minimumCircleRadiusMm=circle?g.radiusMm:0.0;
     g.maximumCircleArcLengthMm=circle?NCG76SphereRuntimeGeometry::TwoPi*g.radiusMm:0.0;
@@ -1272,11 +1449,11 @@ inline bool BuildTimedContourDiagnosed(unsigned modeP,const NCG76SphereCoordinat
     output=g;return true;
 }
 inline bool BuildTimedContour(unsigned modeP,const NCG76SphereCoordinates::FrozenFrame& frame,const Point3& target,
-    double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,Geometry& output,unsigned polygonSides=0U,
-    unsigned taperMode=0U,double taperAngleDeg=0.0,double radialLayerStepMm=0.05) noexcept
+    double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,Geometry& output,unsigned polygonSides,
+    unsigned taperMode,double taperAngleDeg,double radialLayerStepMm,bool zeroDepth) noexcept
 {
     return BuildTimedContourDiagnosed(modeP,frame,target,radiusMm,shapeAngleDeg,feedMmMin,finish,output,
-        polygonSides,taperMode,taperAngleDeg,nullptr,radialLayerStepMm);
+        polygonSides,taperMode,taperAngleDeg,nullptr,radialLayerStepMm,zeroDepth);
 }
 inline bool BuildTimedTaperDiagnosed(unsigned modeP,const NCG76SphereCoordinates::FrozenFrame& frame,const Point3& target,
     double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,Geometry& output,
@@ -1403,7 +1580,9 @@ inline bool ApplyQuadrants(const Geometry& input,unsigned mask,Geometry& output,
         source.start=g.descriptor.input.start;source.end=g.descriptor.input.end;
         source.targetAxis=true;
     }
-    Point3 delta{};for(unsigned a=0U;a<3U;++a)delta[a]=source.end[a]-source.start[a];
+    Point3 delta{};
+    if(NCG76OrbitContour::IsZeroDepthExpansion(g))delta=source.end;
+    else for(unsigned a=0U;a<3U;++a)delta[a]=source.end[a]-source.start[a];
     NCG76::Detail::OrbitBasis basis{};
     if(!NCG76::Detail::BuildOrbitBasis(source,delta,basis)||
        NCG76SphereCoordinates::MapVector(g.frame,basis.u,g.u)!=NCG76SphereCoordinates::Status::Ok||

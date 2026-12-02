@@ -45,7 +45,7 @@ void RTAPI GlobalTimerHandler_PLC(void* nContext)
     // 1. Shadow Input -> PLC Virtual I/O
     // =========================================================
 
-    pMaster->m_Plc.SyncPhysicalToVirtual();
+    // Input transfer is part of the PLC-owned scan and its NC snapshot.
 
 
     // =========================================================
@@ -54,7 +54,7 @@ void RTAPI GlobalTimerHandler_PLC(void* nContext)
 
     if (g_PLC != nullptr)
     {
-        g_PLC->RunCycle(1);
+        g_PLC->RunHardwareScan(1,pMaster->m_Plc);
     }
 
 
@@ -71,7 +71,7 @@ void RTAPI GlobalTimerHandler_PLC(void* nContext)
     // PDO Handler ·|²Î¤@ FlushOutputs¡C
     // =========================================================
 
-    pMaster->m_Plc.SyncVirtualToPhysical();
+    // Output staging is completed inside RunHardwareScan under the scan lock.
 
 
     pMaster->tickCount_PLC++;

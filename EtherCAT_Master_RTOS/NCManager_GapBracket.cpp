@@ -101,6 +101,7 @@ bool NCManager::IsEDM94TranslationBracketAllowedSameThread(const NCBlock& block)
 
 bool NCManager::InspectEDM94ProgramSameThread() noexcept
 {
+    if (IsPositioningDryRunActive() && !m_edm94.latched) return false;
     const auto& cache = GetBaseProgramCache();
     if (m_edm94.inspectedCache == cache.GetGeneration()) return m_edm94.program;
     if (m_edm94.latched) return true; // Live scope is never overwritten by a new image.
@@ -2216,6 +2217,7 @@ void NCManager::RejectEDM94SameThread(const char* reason, int line)
 
 bool NCManager::GuardEDM94BlockSameThread(const NCBlock& block, int pc, int line)
 {
+    if (IsPositioningDryRunActive() && !m_edm94.latched) return true;
     if(m_edm237.authorized)
     {
         const auto& q=m_edm237;const auto& state=m_edm94;

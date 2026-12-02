@@ -496,6 +496,11 @@ inline Status Evaluate(const Descriptor& p,const Cursor& cursor,Sample& output) 
             for(unsigned a=0U;a<3U;++a)sample.tangent[a]=delta[a]/norm;
         }
     }
+    else if(stage==Stage::ContourNominal&&NCG76OrbitContour::IsSpiralLeg(p.geometry,cursor.span.layerIndex)){
+        Point3 curvature{};
+        if(!NCG76OrbitContour::SpiralAt(p.geometry,cursor.fraction,sample.position,sample.center,
+            sample.tangent,curvature))return Status::InvalidGeometry;
+    }
     else if(p.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour){
         NCG76SphereRetreat::Span span{};const auto mapped=Detail::ContourRetreatStage(stage);
         if(!NCG76SphereRetreat::GetSpan(p.geometry,mapped,cursor.span.layerIndex,span)||

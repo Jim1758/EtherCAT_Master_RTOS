@@ -4,7 +4,11 @@
 #include "NCOrdinaryGeometryAlarm.h"
 #include "NCOrdinaryBlockAlarm.h"
 #include "EDMManualGapZConfig.h"
+#include "NCSpindleSource.h"
 #include "NCFinishPolicy.h"
+#include "NCG33Source.h"
+#include "NCPositionHelix.h"
+#include "NCPhysicalProgramControl.h"
 #include "NCMachiningTimePolicy.h"
 #include "NCEDMCoordinatedLineSource384.h"
 #include "NCG76TimedP11Source.h"
@@ -3734,7 +3738,9 @@ void NCManager::CaptureG76OrbitConfirmationSameThread(int pc,NCBlockDispatchId d
     m_g76Confirmation=G76Confirmation{};
     const auto& transaction=m_gmBlockTransaction.snapshot;
     const auto* authored=GetBaseProgramCache().TryGetLine(pc);
-    const int nextPC=GetBaseProgramCache().FirstNonMarkerPC(pc+1);
+    const int immediatePC=GetBaseProgramCache().FirstNonMarkerPC(pc+1);
+    const int nextPC=EDM382::Current().enabled ?
+        NCPhysicalProgramControl::FirstExecutableShape(GetBaseProgramCache(),pc+1) : immediatePC;
     const auto* next=GetBaseProgramCache().TryGetLine(nextPC);
     NCBlock stop{},orbit{};
     if (!transaction.active || !transaction.fromMainProgram || transaction.sourcePC!=pc || transaction.dispatchId!=dispatch ||
@@ -3751,15 +3757,16 @@ void NCManager::CaptureG76OrbitConfirmationSameThread(int pc,NCBlockDispatchId d
     // boundary. Legacy G76/P50 keeps its original continuous-only grant.
     if (m_isSingleBlockEnabled &&
         !(orbit.hasG && orbit.gCount==1 && orbit.mCount==0 &&
-            (orbit.gCode==1 || orbit.gCode==2 || orbit.gCode==3)))
+            (NCFinishPolicy::IsProcessCode(orbit.gCode) || NCPositionHelix::IsCode(orbit.gCode))))
     {
         if(orbit.hasG&&orbit.gCode==76)
             RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=REJECT reason=SINGLE_BLOCK line=%d discharge=0\n",
                 next->sourceLineNumber);
         return;
     }
-    const bool wholeProgram=IsEDM171AirProgramSameThread(pc+1);
-    if(!wholeProgram&&!IsSinglePhysicalG76GrantSourceSameThread(nextPC))
+    int terminalPC=-1;
+    const bool wholeProgram=IsEDM171AirProgramSameThread(pc+1,&terminalPC);
+    if(!wholeProgram && (nextPC!=immediatePC || !IsSinglePhysicalG76GrantSourceSameThread(nextPC)))
     {
         if(orbit.hasG&&orbit.gCode==76)
             RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=REJECT reason=PROGRAM_PREFLIGHT_AND_PHYSICAL_G76_SOURCE line=%d discharge=0\n",
@@ -3775,7 +3782,7 @@ void NCManager::CaptureG76OrbitConfirmationSameThread(int pc,NCBlockDispatchId d
         c.physicalG76Lease=m_programMotionLease;
     }
     c.run=m_pathCoreLiveBookkeeping.currentRunToken; c.cache=GetBaseProgramCache().GetGeneration();
-    c.dispatch=dispatch; c.firstPC=pc+1; c.startRequests=m_startDiagnosticRequests; c.waiting=true;
+    c.dispatch=dispatch; c.firstPC=pc+1; c.terminalPC=terminalPC; c.startRequests=m_startDiagnosticRequests; c.waiting=true;
     RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=WAIT_M00_START firstPC=%d run=%llu cache=%llu build=EDM309_FIX1 scope=%s nativePC=%d discharge=0\n",
         c.firstPC,static_cast<unsigned long long>(c.run),static_cast<unsigned long long>(c.cache),
         wholeProgram?"PROGRAM":"PHYSICAL_G76_BLOCK",c.physicalG76PC);
@@ -3792,12 +3799,15 @@ void NCManager::CommitG76OrbitConfirmationResumeSameThread() noexcept
         AlarmManager::GetInstance().HasAlarm() || m_motion.HasPendingSafetyOrRecoveryRequests() ||
         !m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease))
     { c=G76Confirmation{}; return; }
-    const int nextPC=GetBaseProgramCache().FirstNonMarkerPC(c.firstPC);
+    const int nextPC=EDM382::Current().enabled && c.physicalG76PC<0 ?
+        NCPhysicalProgramControl::FirstExecutableShape(GetBaseProgramCache(),c.firstPC) :
+        GetBaseProgramCache().FirstNonMarkerPC(c.firstPC);
     const auto* next=GetBaseProgramCache().TryGetLine(nextPC);
+    int terminalPC=-1;
     const bool scopeCurrent=c.physicalG76PC>=0?
         c.physicalG76PC==nextPC&&c.physicalG76Lease.Matches(m_programMotionLease)&&
             IsSinglePhysicalG76GrantSourceSameThread(nextPC):
-        IsEDM171AirProgramSameThread(c.firstPC);
+        IsEDM171AirProgramSameThread(c.firstPC,&terminalPC) && terminalPC==c.terminalPC;
     NCBlock orbit{};
     if (!next || next->parsedBlock.duplicateAddressMask || next->parsedBlock.dependsOnMacroState ||
         !NCPreparedBlockQueueShadow::TryBuildLiteralBlock(next->parsedBlock,orbit) || !scopeCurrent)
@@ -3807,7 +3817,7 @@ void NCManager::CommitG76OrbitConfirmationResumeSameThread() noexcept
     }
     if (m_isSingleBlockEnabled &&
         !(orbit.hasG && orbit.gCount==1 && orbit.mCount==0 &&
-            (orbit.gCode==1 || orbit.gCode==2 || orbit.gCode==3)))
+            (NCFinishPolicy::IsProcessCode(orbit.gCode) || NCPositionHelix::IsCode(orbit.gCode))))
     { c=G76Confirmation{}; return; }
     const auto speeds=GlobalConfig::GetInstance().GetG76CenterReturnSpeeds();
     if (!EDM171Config::ValidCenterReturnSpeeds(speeds)) {c=G76Confirmation{};return;}
@@ -4304,21 +4314,26 @@ bool NCManager::IsSinglePhysicalG76GrantSourceSameThread(int pc) const noexcept
 }
 
 NC_PATH_FEED_NOINLINE
-bool NCManager::IsEDM171AirProgramSameThread(int firstPC) const noexcept
+bool NCManager::IsEDM171AirProgramSameThread(int firstPC,int* terminalPC) const noexcept
 {
+    if(terminalPC)*terminalPC=-1;
+    NCPhysicalProgramControl::Branches branches;
     const bool physicalInput=EDM382::Current().enabled;
     if(EDM382::Current().configurationInvalid)return false;
     bool intent=false;
     if (firstPC < 0) return false;
     int nextPC = firstPC;
-    for (unsigned offset=0U;offset<96U;++offset)
+    for (unsigned offset=0U;offset<NCPhysicalProgramControl::Capacity;++offset)
     {
         const int pc = GetBaseProgramCache().FirstNonMarkerPC(nextPC);
         if (pc == (std::numeric_limits<int>::max)()) return false;
         const auto* row=GetBaseProgramCache().TryGetLine(pc);
-        nextPC = pc + 1;
         if (!row) return false;
+        if (pc!=nextPC) ++branches.group; // passive range begin/end is a branch boundary
+        nextPC=pc+1;
         const auto& parsed=row->parsedBlock;
+        if (!branches.Append(GetBaseProgramCache(),pc,parsed)) return false;
+        if (physicalInput && (row->physicalControl || NCPhysicalProgramControl::LabelOnly(parsed))) continue;
         if (parsed.error!=NCParseError::NONE || parsed.isBlockSkip || parsed.dependsOnMacroState ||
             parsed.duplicateAddressMask || parsed.controlType!=NCParsedControlType::NONE) return false;
         if (parsed.isEmpty) continue;
@@ -4327,7 +4342,9 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC) const noexcept
         if (b.gCount==0 && b.mCount==1 && b.mCode[0]==30)
         {
             for (char word='A';word<='Z';++word) if (b.has(word) && word!='N') return false;
-            return offset!=0U && intent;
+            if (offset==0U || !intent || !branches.CanFinish()) return false;
+            if (terminalPC) *terminalPC=pc;
+            return true;
         }
         // EDM309 FIX1: a later literal M00 pauses the already scoped main
         // program; it is not its end. Validate every suffix row through M30
@@ -4336,26 +4353,46 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC) const noexcept
         if (b.gCount==0 && b.mCount==1 && b.mCode[0]==0)
         {
             if (offset==0U || !intent) return false;
+            branches.FenceLast();
             for (char word='A';word<='Z';++word) if (b.has(word) && word!='N') return false;
             continue;
         }
+        // An exact standalone spindle command contributes no discharge intent.
+        // Its mapping, RPM, scope and actuator claim are checked by the spindle
+        // owner before the first command is published. Follow the whole suffix.
+        if(physicalInput&&NCSpindleSource::HasReservedM(parsed)){
+            branches.FenceLast();
+            NCSpindleSource::Words spin{};
+            if(NCSpindleSource::ValidateResolved(parsed,b,spin)!=NCSpindleSource::Status::Ok)return false;
+            continue;
+        }
         if(NCGCodeSemantics::Contains(b,NCHoldPolicy::DeclarationCode)){
+            branches.FenceLast();
             std::uint32_t ignored=0U;
             if(!NCHoldPolicy::DecodeAuthored(parsed,b,ignored))return false;
             continue;
         }
+        // A positioning row may separate machining blocks but cannot grant EDM.
+        if (NCPositionHelix::IsCode(b.gCode)) {
+            branches.FenceLast();
+            if (!physicalInput || CoordSys.isInchMode ||
+                NCPositionHelix::LiteralAlarm(parsed,b)!=AlarmManager::NONE) return false;
+            continue;
+        }
         if (b.gCount!=1 || !b.hasG || b.mCount!=0 || b.isGoto ||
-            (b.has('Q')&&!(b.gCode==76&&NCG76Mode::IsPolygon(FeedG76ModeValue273(b))))) return false;
+            (b.has('Q')&&b.gCode!=33&&!(b.gCode==76&&NCG76Mode::IsPolygon(FeedG76ModeValue273(b))))) return false;
         // EDM340/335: validate both policies against the complete original
         // authored row, then remove metadata only from one local geometry.
         // No parsed/string temporary is created for each lookahead row.
+        if(b.gCode==33&&(!physicalInput||CoordSys.isInchMode||NCG33Source::LiteralAlarm(parsed,b)!=AlarmManager::NONE))
+            return false;
         const bool timedP11=NCG76TimedP11Source::IsOptIn(b,physicalInput);
         NCBlock geometry=b;
         if(NCMachiningTimePolicy::Requests(b)){
             NCMachiningTime::Config timing{};
             if(!NCMachiningTimePolicy::StripValidated(parsed,b,geometry,timing,physicalInput))return false;
         }
-        if((b.gCode==1||b.gCode==2||b.gCode==3)&&b.has(NCFinishPolicy::CountAddress)){
+        if(NCFinishPolicy::IsProcessCode(b.gCode)&&b.has(NCFinishPolicy::CountAddress)){
             std::uint32_t finishCount=0U;
             if(!NCFinishPolicy::Decode(parsed,b,finishCount))return false;
             geometry.hasParam['L'-'A']=false;geometry.param['L'-'A']=0.0;
@@ -4368,7 +4405,7 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC) const noexcept
         const bool orbit=b.gCode==76;
         // EDM308: a literal B selector or a parameter-driven (no-F)
         // G01/G02/G03 suffix is explicit EDM intent under this M00 grant.
-        intent=intent || orbit || b.has('B') ||
+        intent=intent || orbit || b.gCode==33 || b.has('B') ||
             (!b.has('F')&&(b.gCode==1||b.gCode==2||b.gCode==3));
         if (b.has('B'))
         {
@@ -4397,6 +4434,7 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC) const noexcept
                     (status!=NCG76SphereSource::Status::Ok&&status!=NCG76SphereSource::Status::UnresolvedModalB))return false;
             }else if (!IsG76OrbitBlockShapeValid(b,true,CoordSys.isInchMode?20:21)) return false;
         }
+        else if(b.gCode==33) continue; // The immutable G33 word set was checked before metadata stripping.
         else if (b.gCode==1)
         { if (!NCEDMCoordinatedLine384::GeometryShape(b,true,CoordSys.isInchMode?20:21)) return false; }
         else if (b.gCode==2 || b.gCode==3)
@@ -4404,6 +4442,58 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC) const noexcept
         else return false;
     }
     return false;
+}
+
+// A taken branch creates a new motion epoch to rebase the drained queue. Only
+// already authorized recipe receipts may follow that exact program transition.
+NC_PATH_FEED_NOINLINE
+unsigned NCManager::CapturePhysicalBranchRecipeSameThread(int pc,int targetPC,
+    MotionExecutionEpoch previousEpoch) noexcept
+{
+    const auto& c=m_g76Confirmation;
+    const auto& cache=GetBaseProgramCache();
+    if (!EDM382::Current().enabled || !EDM382::Valid(EDM382::Current()) ||
+        !previousEpoch || previousEpoch!=m_motion.GetCurrentExecutionEpoch() ||
+        m_state!=NCState::RUN || GetBasePC()!=pc || c.physicalG76PC>=0 ||
+        !IsEDM171AirGrantCurrentSameThread(true) ||
+        !NCPhysicalProgramControl::Scoped(cache,c.firstPC,c.terminalPC,pc) ||
+        targetPC<c.firstPC || targetPC>c.terminalPC) return 0U;
+    const auto* row=cache.TryGetLine(pc);
+    int label=0,destination=-1;
+    if (!NCPhysicalProgramControl::TargetLabel(row->parsedBlock,label) ||
+        !cache.TryFindSequence(label,destination) || destination!=targetPC) return 0U;
+    EDMRecipe::Summary recipe{};
+    if (!ReadEDMRecipeSummarySameThread(recipe)) return 0U;
+    unsigned receipts=1U;
+    if (IsPhysicalLiveRecipeCarryScopeCurrentSameThread())
+    {
+        m_recipe.CopySnapshot(m_physicalLiveRecipeScratch);
+        if (NCG76SphereGapBinding::SameActiveRecipe(m_physicalLiveRecipeSnapshot,m_physicalLiveRecipeScratch))
+            receipts|=2U;
+    }
+    EDMRecipe::ParameterSnapshot e6{};
+    if (m_edm171Air->e6Epoch==previousEpoch && ReadEDM171AirE6SameThread(e6)) receipts|=4U;
+    return receipts;
+}
+
+NC_PATH_FEED_NOINLINE
+void NCManager::CarryPhysicalBranchRecipeSameThread(unsigned receipts,MotionExecutionEpoch previousEpoch,
+    MotionExecutionEpoch nextEpoch) noexcept
+{
+    if (!(receipts&1U) || !previousEpoch || !nextEpoch || previousEpoch==nextEpoch ||
+        nextEpoch!=m_motion.GetCurrentExecutionEpoch() || m_recipeEpoch!=previousEpoch ||
+        !IsPendingGotoQueueTailRebaseIdentityCurrent() || !IsEDM171AirGrantCurrentSameThread(true) ||
+        m_state!=NCState::RUN || m_recipeRecoveryDisplayOnly || m_recipeIdleSelection || m_recipeHoldSeen ||
+        !m_recipeLease.Matches(m_programMotionLease) || m_recipeRun!=m_g76Confirmation.run ||
+        m_recipeCache!=m_g76Confirmation.cache || m_motion.HasPendingSafetyIntent()) return;
+    // The new epoch is deliberately still awaiting its exact RT drain ack.
+    // A safety request or an unrelated pending epoch must never follow it.
+    if (m_pendingGotoQueueTailRebaseExecutionEpoch!=nextEpoch) return;
+    m_recipeEpoch=nextEpoch;
+    if ((receipts&2U) && m_physicalLiveRecipeEpoch==previousEpoch)
+        m_physicalLiveRecipeEpoch=nextEpoch;
+    if ((receipts&4U) && m_edm171Air->e6Epoch==previousEpoch)
+        m_edm171Air->e6Epoch=nextEpoch;
 }
 
 #undef NC_PATH_FEED_NOINLINE

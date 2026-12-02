@@ -91,7 +91,7 @@ namespace MotionG76SphereProcessSend
 inline bool ExactNonzeroSend(const MotionServoHandoffSample& sample,
     MotionExecutionEpoch epoch,const MotionOwnerLease& owner,std::uint32_t mask,
     std::uint64_t tick,bool physicalZManual=false,
-    std::uint32_t nominalMovingMask=0xffffffffU) noexcept
+    std::uint32_t nominalMovingMask=0xffffffffU,std::uint32_t sealedSpindles=0U) noexcept
 {
     (void)physicalZManual; // Mode/source authority is checked by the parent adapter.
     const bool allowedMask=(mask&7U)==7U&&(mask&~0x3fU)==0U;
@@ -99,6 +99,9 @@ inline bool ExactNonzeroSend(const MotionServoHandoffSample& sample,
     // identify this tick's nonzero nominal velocity axes; a PID holding
     // correction on a fixed axis must not earn discharge-work time.
     const std::uint32_t moving=nominalMovingMask==0xffffffffU?(mask&7U):nominalMovingMask;
+    if((sealedSpindles&~0x38U)||(sealedSpindles&mask)||
+       (sample.slotMask&sealedSpindles)!=sealedSpindles||(sample.observedMask&sealedSpindles)!=sealedSpindles||
+       (sample.sourceInputMask&sealedSpindles)!=sealedSpindles)return false;
     if(!epoch||!owner.IsValid()||!allowedMask||!moving||(moving&~mask)!=0U||!tick||!sample.sequence||!sample.frameGeneration||
        sample.sourceTick!=tick||sample.epoch!=epoch||sample.owner!=static_cast<std::uint32_t>(owner.owner)||
        sample.ownerGeneration!=owner.generation||sample.idleScope||sample.scrubbed||
@@ -110,6 +113,11 @@ inline bool ExactNonzeroSend(const MotionServoHandoffSample& sample,
     // mask is a superset of this parent's installed logical axes; those extra
     // slots must still carry zero proposed/copied velocity, never work credit.
     for(unsigned axis=0U;axis<8U;++axis){
+        if(sealedSpindles&(1U<<axis)){
+            if((sample.sourceStatusWord[axis]&0x006FU)!=0x0027U||sample.sourceMode[axis]!=9||
+               sample.proposedVelocity[axis]!=sample.copiedVelocity[axis])return false;
+            continue; // Spindle rotation never earns EDM distance or work time.
+        }
         if(!(mask&(1U<<axis))){
             if(sample.proposedVelocity[axis]!=0||sample.copiedVelocity[axis]!=0)return false;
             continue;
@@ -516,7 +524,11 @@ struct MotionG76SphereFeedback
     // Bounded misses use the existing padding before the double-aligned stations.
     std::uint8_t transportMissCount=0U,transportMissPeak=0U,transportMissLimit=0U;
     MotionG76TransportMissDisposition transportMissDisposition=MotionG76TransportMissDisposition::None;
+    // These observation fields fit the existing three-byte alignment gap.
+    std::int8_t macroGainRegion=0;
+    std::uint16_t macroAppliedE=0;
     double returnGapMachiningStartStationMm=0.0,returnGapMachiningEndStationMm=0.0;
+
 };
 static_assert(offsetof(MotionG76SphereFeedback,runtimeFault)==offsetof(MotionG76SphereFeedback,nominalKind)+4U,
     "RT alarm detail must fit the existing feedback alignment gap.");

@@ -1132,16 +1132,54 @@ namespace
         return valid;
     }
 
+    bool IsMotionHelixPositionGeometryValid(const MotionCommand& c, const std::vector<AxisContext>* contexts) noexcept
+    {
+        if (!MotionPositionHelix::Source(c) || !contexts || contexts->size()<4U ||
+            !std::isfinite(c.targetVel) || c.targetVel<1.0 ||
+            !std::isfinite(c.accTime) || c.accTime<=0.0 || !std::isfinite(c.decTime) || c.decTime<=0.0)
+            return false;
+        const auto p=MotionPositionHelix::Read(c);
+        const double length=MotionPositionHelix::XYZLength(p);
+        if (!MotionPositionHelix::ValidLead(p,length)) return false;
+        double distance=0.0, minSeconds=0.0;
+        bool linearCount=false, rotaryCount=false;
+        for(unsigned i=0;i<4U;++i){
+            const auto& a=(*contexts)[i];
+            double target=0.0;
+            if (!a.isExist || a.isVirtualAxis || a.axisIndex!=static_cast<int>(i) ||
+                static_cast<unsigned>(a.axisType)!=c.sourceTranslation.axisIdentity.axisType[i] ||
+                !MotionPositionHelix::Target(p,i,a,target) || target!=c.targetPos[i] ||
+                !std::isfinite(a.G00_PPS) || a.G00_PPS<=0.0 || !std::isfinite(a.maxVel_PPS) || a.maxVel_PPS<=0.0 ||
+                !std::isfinite(a.G00_acc_time) || !std::isfinite(a.G00_dec_time) ||
+                a.G00_acc_time<0.0 || a.G00_dec_time<0.0 ||
+                c.accTime<a.G00_acc_time || c.decTime<a.G00_dec_time) return false;
+            const double delta=target-p.startPulse[i];
+            const bool countsDiffer=std::round(target)!=std::round(p.startPulse[i]);
+            if(i<3U) linearCount=linearCount||countsDiffer; else rotaryCount=countsDiffer;
+            distance=std::hypot(distance,delta);
+            minSeconds=(std::max)(minSeconds,std::fabs(delta)/(std::min)(a.G00_PPS,a.maxVel_PPS));
+        }
+        if (p.feed>0.0) minSeconds=(std::max)(minSeconds,length/(p.feed/60.0));
+        return linearCount && rotaryCount && std::isfinite(distance) && distance>=1.e-5 &&
+            std::isfinite(minSeconds) && minSeconds>0.0 && c.targetVel<=
+            (distance/minSeconds)*(1.0+16.0*std::numeric_limits<double>::epsilon());
+    }
+
     bool IsMotionCommandConsumerGeometryValid(
         const MotionCommand& command,
         const std::vector<AxisContext>* contexts) noexcept
     {
         if(!IsMotionEDMCommissioningMarkerEncodingValid(command))return false;
+        if(MotionPositionHelix::IsCode(command.positioningOperation))
+            return IsMotionHelixPositionGeometryValid(command,contexts);
         if(command.g76SphereAir){
             if(!contexts||command.axisCount<3||command.axisCount>6||command.mode!=InterpolationMode::LINEAR||
                command.commandPathMode!=MotionCommandPathMode::EXACT_STOP)return false;
             const auto& identity=command.sourceTranslation.axisIdentity;
-            const std::uint32_t mask=EDM384Axes::ExistingMask(identity);
+            const std::uint32_t installed=EDM384Axes::ExistingMask(identity);
+            const std::uint32_t spindles=command.edmSpindleAxisMask;
+            if((spindles&~0x38U)||(spindles&~installed))return false;
+            const std::uint32_t mask=installed&~spindles;
             if((mask&7U)!=7U||(mask&~0x3fU)!=0U||identity.exists[6]||identity.exists[7])return false;
             unsigned count=0U;for(unsigned axis=0U;axis<6U;++axis)if(mask&(1U<<axis))++count;
             if(command.axisCount!=static_cast<int>(count))return false;
@@ -11084,17 +11122,23 @@ void MotionCore::ObservePbcXHomeCapture(const AxisContext& axis,
 }
 
 namespace {
-bool G76LineTransportZeroWire(const std::vector<EtherCatSlave>& slaves,
+bool G76FrameWireMatches(const std::vector<EtherCatSlave>& slaves,
     const std::vector<ENI_ServoDrive>& drives,const MotionServoHandoffSample& handoff,
-    const std::uint8_t* ioMap,std::size_t mapSize,const std::uint8_t* payload,std::size_t payloadSize) noexcept
+    const std::uint8_t* ioMap,std::size_t mapSize,const std::uint8_t* payload,std::size_t payloadSize,
+    std::uint32_t allowedMovingMask,bool verifyAllBindings=false) noexcept
 {
-    // Stage 7B built the drive list in XML slave order and checked these exact
-    // absolute byte spans. Do not infer the wire offset from pOutput alone.
-    if(!ioMap||!payload||mapSize!=payloadSize||!mapSize||slaves.empty()||slaves.size()>128U||
+    // Stage 7B built the drive list in XML slave order. Compare its absolute
+    // byte spans to ENI at the exact slave indices. A normal combined frame
+    // visits at most eight drives, regardless of the number of non-servo I/O
+    // stations. The transport all-zero interlock also audits the entire map.
+    if(!ioMap||!payload||mapSize!=payloadSize||!mapSize||slaves.empty()||(verifyAllBindings&&slaves.size()>128U)||
        drives.size()<3U||drives.size()>handoff.copiedVelocity.size()||!handoff.finalChecked)return false;
     const auto base=reinterpret_cast<std::uintptr_t>(ioMap);
     std::size_t slot=0U,previousEnd=0U;
-    for(std::size_t slaveIndex=0U;slaveIndex<slaves.size();++slaveIndex){
+    const auto count=verifyAllBindings?slaves.size():drives.size();
+    for(std::size_t index=0U;index<count;++index){
+        const auto slaveIndex=verifyAllBindings?index:static_cast<std::size_t>(drives[index].slaveIndex);
+        if(slaveIndex>=slaves.size())return false;
         const auto& slave=slaves[slaveIndex];
         const auto& binding=slave.runtimeProcessImageBinding;
         if(!binding.present)return false;
@@ -11111,11 +11155,20 @@ bool G76LineTransportZeroWire(const std::vector<EtherCatSlave>& slaves,
         std::memcpy(&wire,payload+offset+offsetof(ServoOutput,TargetVelocity),sizeof(wire));
         // A generic scrub may replace an old proposal. Only its actual zero
         // bytes may pass; it cannot earn the unscrubbed qualification receipt.
-        if(wire||handoff.copiedVelocity[slot]||(!handoff.scrubbed&&handoff.proposedVelocity[slot]))return false;
+        if(wire!=handoff.copiedVelocity[slot]||(!handoff.scrubbed&&wire!=handoff.proposedVelocity[slot])||
+           (wire&&!(allowedMovingMask&(1U<<slot))))return false;
         previousEnd=offset+sizeof(ServoOutput);++slot;
     }
     const auto mask=static_cast<std::uint32_t>((1U<<drives.size())-1U);
-    return slot==drives.size()&&(handoff.scrubbed||(handoff.slotMask==mask&&handoff.observedMask==mask));
+    return !(allowedMovingMask&~mask)&&slot==drives.size()&&
+        (handoff.scrubbed||(handoff.slotMask==mask&&handoff.observedMask==mask));
+}
+
+bool G76LineTransportZeroWire(const std::vector<EtherCatSlave>& slaves,
+    const std::vector<ENI_ServoDrive>& drives,const MotionServoHandoffSample& handoff,
+    const std::uint8_t* ioMap,std::size_t mapSize,const std::uint8_t* payload,std::size_t payloadSize) noexcept
+{
+    return G76FrameWireMatches(slaves,drives,handoff,ioMap,mapSize,payload,payloadSize,0U,true);
 }
 }
 
@@ -11130,7 +11183,33 @@ bool MotionCore::SealPbcXHomeProbeSerializedImage(ServoOutputFrameReservation& r
         serializedPayload, payloadSize)) return false;
     if (!SealRotarySpindleSerializedImage(reservation, ioMapBase, ioMapSize,
         serializedPayload, payloadSize)) return false;
-    if(m_g76Dropout.active){
+    auto& g=m_g76SphereFinalGuard;
+    g.spindleWireSequence=0ULL;
+    const auto spindleMask=m_g76SphereFrozen.request.concurrentSpindleMask;
+    const bool spindleRamp=m_g76Dropout.active && G76DropoutSpindleRampActive();
+    if(m_g76SphereRunning && spindleMask && (!m_g76Dropout.active||spindleRamp) && !reservation.handoff.scrubbed &&
+       reservation.handoff.owner==static_cast<std::uint32_t>(MotionOwner::AUTO) &&
+       !m_safetyControlledStopInProgress && !HasPendingSafetyOrRecoveryRequests() && !IsG76SphereResetOutputHeld()){
+        const auto* master=m_pEDMPhysicalSourceMaster;
+        if(!master||!master->m_pEni||!m_pDrives||!reservation.handoffPending||
+           master->m_IoMapSize<=0||static_cast<std::size_t>(master->m_IoMapSize)!=ioMapSize||
+           reinterpret_cast<const std::uint8_t*>(master->m_IoMap)!=ioMapBase)return false;
+        const bool scoped=CheckG76SpindleFrame(reservation);
+        // A superseded neutral image may still be sent. It earns no EDM zero,
+        // return, or work receipt. Every other unproved combined image fails.
+        if(!G76FrameWireMatches(master->m_pEni->GetSlaves(),*m_pDrives,reservation.handoff,
+               ioMapBase,ioMapSize,serializedPayload,payloadSize,
+               scoped ? (spindleRamp?spindleMask:(m_g76SphereFrozen.axisMask|spindleMask)) : 0U))return false;
+        if(scoped){
+            g.spindleWireSequence=reservation.handoff.sequence;g.spindleWireTick=reservation.handoff.sourceTick;
+            g.spindleWireFrame=reservation.handoff.frameGeneration;
+        }
+    }
+    if(m_g76Dropout.active && spindleRamp && g.spindleWireSequence){
+        // All positional slots were serialized at zero. Only the independent
+        // rotation axes may ramp; this receipt cannot advance the EDM clock.
+        m_g76Dropout.wireZeroSequence=g.spindleWireSequence;
+    }else if(m_g76Dropout.active){
         auto& pause=m_g76Dropout;
         pause.wireZeroSequence=0ULL;
         const auto* master=m_pEDMPhysicalSourceMaster;
@@ -12378,7 +12457,7 @@ bool MotionCore::ProcessNCSettleRequestsAndResetRebase() noexcept
                 tupleCurrent &&
                 (requestIdentityCurrent || pureProgramScope) &&
                 (concurrentSpindleMask == 0U || pureProgramScope ||
-                    IsRotarySpindleXYZFeedCommandAllowed(m_Group.currentCmd)) &&
+                    IsRotarySpindleConcurrentCommandAllowed(m_Group.currentCmd)) &&
                 tracker.scopeMask != 0U;
             if (!tracker.requestAccepted)
             {
@@ -17921,11 +18000,12 @@ bool MotionCore::IsEccentricCStartBindingCurrent(const MotionCommand& command,
 MotionRejectReason MotionCore::GetCommandAuthorizationFailure(
     const MotionCommand& command, EDM174Leaf::Sample* edm174Trace) const noexcept
 {
-    // EDM295: only the frozen, same-epoch MEMORY/AUTO native XYZ G01 lane
-    // may share a claimed C/U/V spindle session.  Its ordinary epoch, frame,
-    // geometry, compensation and safety authorization still runs below.
-    if (IsRotarySpindleSessionClaimed() &&
-        !IsRotarySpindleXYZFeedCommandAllowed(command))
+    // A marked EDM command always needs its frozen spindle permit, including
+    // if the other owner retired after publication.
+    if(command.edmSpindleAxisMask&&!IsMotionEDMCommissioningMarkerEncodingValid(command))return MotionRejectReason::NOT_READY;
+    if(command.edmSpindleAxisMask&&!command.g76SphereAir)return MotionRejectReason::OWNER_CONFLICT;
+    if ((command.edmSpindleAxisMask || IsRotarySpindleSessionClaimed()) &&
+        !IsRotarySpindleConcurrentCommandAllowed(command))
         return MotionRejectReason::OWNER_CONFLICT;
     // FIX6_AUTH_OBSERVATION_BEGIN: null producer callers access no RT recorder.
     EDM174Leaf::Scope edm174Total(edm174Trace);
@@ -17941,6 +18021,8 @@ MotionRejectReason MotionCore::GetCommandAuthorizationFailure(
     if (!IsMotionEDMCommissioningMarkerEncodingValid(command)) return MotionRejectReason::NOT_READY;
     if(!IsMotionPositioningOperationValid(command.positioningOperation)||
        (command.g80EdgeFind&&command.positioningOperation!=0U))return MotionRejectReason::INVALID_GEOMETRY;
+    if (MotionPositionHelix::IsCode(command.positioningOperation) && !MotionPositionHelix::Source(command))
+        return MotionRejectReason::INVALID_GEOMETRY;
     if (m_pbcXRetainRecoveryRequired.load(std::memory_order_acquire) ||
         HasPbcXUnresolvedActiveOutput()) return MotionRejectReason::NOT_READY;
     if (HasUnacknowledgedSafetyMotionRequest())
@@ -23375,6 +23457,27 @@ void MotionCore::UpdateAllMotion()//更新全部軸狀態 逐步激磁
         }
 
         m_pCoordMgr->UpdateActualMCS(tempMCS, tempUnwrappedMCS);
+        // Snapshot only on NC demand. Reuse the same compensated PDO position
+        // and existing tick/encoder qualification as the machining scope.
+        if (m_macroAxesRequested.load(std::memory_order_acquire) &&
+            m_macroAxesRequested.exchange(false,std::memory_order_acq_rel))
+        {
+            NCMacroProcess::Axes image{};
+            image.capturedUs=m_edmZClockValid?m_edmZMonotonicUs:0;
+            image.tick=m_ncSettleRuntimeCycleTick;
+            for (unsigned i=0;i<8U && i<m_pContexts->size();++i) {
+                const auto& axis=(*m_pContexts)[i];
+                if (!axis.isExist) continue;
+                image.installed|=1U<<i;
+                std::int32_t raw=0;
+                if (axis.resolution_PPR<=0 || !std::isfinite(axis.finalLead) || axis.finalLead<=0 ||
+                    !ReadMachiningScopeEncoderFromOwner(i,image.tick,raw)) continue;
+                image.valid|=1U<<i;
+                image.mcs[i]=tempMCS[i];
+                image.unwrapped[i]=tempUnwrappedMCS[i];
+            }
+            m_macroAxes.Publish(image);
+        }
     }
 
 
@@ -23397,10 +23500,27 @@ void MotionCore::UpdateAllMotion()//更新全部軸狀態 逐步激磁
     // ordinary drive/axis safety checks still run, then every mapped CSV is
     // fenced before the final proof, including axes outside the paused group.
     bool dropoutZeroComplete=false;
+    const bool dropoutSpindleRamp=m_g76SphereRunning && m_g76Dropout.active && G76DropoutSpindleRampActive();
     if(m_g76SphereRunning && m_g76Dropout.active){
         m_g76Dropout.zeroPreparedTick=0ULL;
-        dropoutZeroComplete=ZeroAllServoTargetVelocityForFrame();
-        if(!dropoutZeroComplete)FailG76SphereRuntime(3U,true);
+        if(dropoutSpindleRamp){
+            // Positions remain at the same frozen point until every spindle
+            // has regained the proved speed. Other installed slots stay zero.
+            dropoutZeroComplete=m_pDrives && m_pContexts && m_pDrives->size()<=MAX_AXES &&
+                m_pDrives->size()==m_pContexts->size();
+            for(std::size_t i=0;dropoutZeroComplete && i<m_pDrives->size();++i){
+                const auto& drive=(*m_pDrives)[i];
+                dropoutZeroComplete=drive.pOutput && (*m_pContexts)[i].axisIndex==static_cast<int>(i);
+                if(dropoutZeroComplete && !(m_g76SphereFrozen.request.concurrentSpindleMask&(1U<<i)))
+                    WriteServoTargetVelocityCommand(drive.pOutput,static_cast<int>(i),0);
+            }
+        }else dropoutZeroComplete=ZeroAllServoTargetVelocityForFrame();
+        if(!dropoutZeroComplete){
+            m_g76SphereFinalGuard.spindleWireSequence=0ULL;
+            m_g76Dropout.wireZeroSequence=0ULL;
+            (void)ZeroAllServoTargetVelocityForFrame();
+            FailG76SphereRuntime(3U,true);
+        }
     }
     bool imageHasNonZeroTargetVelocity = false;
     bool imageMappingComplete =
@@ -23570,7 +23690,9 @@ void MotionCore::UpdateAllMotion()//更新全部軸狀態 逐步激磁
             imageExitAlarmUpdateCount,
             imageProofMode,
             scopedG76ZeroImage);
-        if(published&&dropoutZeroComplete&&imageProofMode==ServoOutputImageProofMode::ZERO_ONLY&&
+        if(published&&dropoutZeroComplete&&
+           (imageProofMode==ServoOutputImageProofMode::ZERO_ONLY||
+            (dropoutSpindleRamp&&imageProofMode==ServoOutputImageProofMode::NORMAL))&&
            m_ncSettleRuntimeCycleValid&&m_ncSettleRuntimeCycleContiguous&&
            m_g76SphereInput.sourceValid&&m_g76SphereInput.pdoValid&&
            (m_servoSourceInputMask&m_g76SphereFrozen.axisMask)==m_g76SphereFrozen.axisMask&&
@@ -25392,6 +25514,8 @@ bool MotionCore::HasCompletedCncLineEndpointProof(const MotionCommand& source,
 bool MotionCore::IsFixedPlanarLineEndpointScope() const noexcept
 {
     const MotionCommand& source = m_Group.currentCmd;
+    const bool helixPositioning = MotionPositionHelix::IsCode(source.positioningOperation) &&
+        MotionPositionHelix::Source(source);
     const bool nativeXYZCPositioning = source.axisCount == 4 &&
         IsNCTranslationSnapshotEmpty(source.sourceTranslation) &&
         source.sourceIsAbsoluteMode && source.sourcePlaneMode == 17 &&
@@ -25409,7 +25533,7 @@ bool MotionCore::IsFixedPlanarLineEndpointScope() const noexcept
             (source.commandPathMode != MotionCommandPathMode::EXACT_STOP ||
                 m_Group.pathMode != PathMode::EXACT_STOP || source.cncFeedLookahead)) ||
         source.axisCount < 1 || source.axisCount > (source.pathCoreXYZCUVFeedExactStop ? 6 :
-            (source.pathCoreXYZCFeedExactStop || nativeXYZCPositioning) ? 4 : 3) ||
+            (source.pathCoreXYZCFeedExactStop || nativeXYZCPositioning || helixPositioning) ? 4 : 3) ||
         source.axisCount != m_Group.axisCount ||
         !source.execution.IsAssigned() || source.execution.source != MotionCommandSource::NC_MEMORY ||
         !source.ownerLease.IsValid() || source.ownerLease.owner != MotionOwner::AUTO ||
@@ -25430,7 +25554,9 @@ bool MotionCore::IsFixedPlanarLineEndpointScope() const noexcept
         if (axis < 0 || axis >= MAX_AXES || static_cast<std::size_t>(axis) >= m_pContexts->size() ||
             m_Group.axisIndices[slot] != axis || (mask & (1U << axis)) != 0U ||
             !(*m_pContexts)[axis].isExist ||
-            (nativeXYZCPositioning ? (axis != slot ||
+            (helixPositioning ? (axis!=slot || static_cast<unsigned>((*m_pContexts)[axis].axisType)!=
+                source.sourceTranslation.axisIdentity.axisType[axis]) :
+             nativeXYZCPositioning ? (axis != slot ||
                 (*m_pContexts)[axis].axisType != (axis < 3 ? AxisType::LINEAR : AxisType::ROTARY)) :
              xyzcuv ? (!IsMotionXYZCUVFeedSourceAllowed(source) || axis>=6 ||
                 static_cast<unsigned>((*m_pContexts)[axis].axisType)!=source.sourceTranslation.axisIdentity.axisType[axis]) :
@@ -25621,6 +25747,7 @@ void MotionCore::Calc_Trajectory_Trapezoidal(
     if (planDist < 0.001 && planDist > stepDist &&
         axis.isVirtualAxis && &axis == &m_Group.virtualAxis && m_Group.isActive &&
         ((m_Group.currentCmd.cncFeedLookahead && m_Group.pathMode == PathMode::CONTINUOUS) ||
+            (MotionPositionHelix::IsCode(m_Group.currentCmd.positioningOperation) && m_Group.pathMode==PathMode::EXACT_STOP) ||
             (m_Group.currentCmd.pathCoreRotaryFeedExactStop && m_Group.pathMode == PathMode::EXACT_STOP &&
                 IsMotionRotaryFeedSourceAllowed(m_Group.currentCmd)) ||
             (m_Group.currentCmd.pathCoreZCFeedExactStop && m_Group.pathMode == PathMode::EXACT_STOP &&
@@ -28829,7 +28956,7 @@ bool MotionCore::TryLineMove(
     bool pathCoreXYZCUVFeedExactStop,
     const NCXYZCUVFeedLineValue* xyzcuvGeometry,
     const EDM94FeedAuthorization* edm94Authorization,
-    std::uint8_t positioningOperation) noexcept
+    std::uint8_t positioningOperation, const MotionPositionHelix::Plan* helixPlan) noexcept
 {
     if (preparedCommand != nullptr) *preparedCommand = MotionCommand{};
     if (producedIdentity != nullptr)
@@ -29003,11 +29130,18 @@ bool MotionCore::TryLineMove(
             (authored||xyzcuvGeometry->deltaNative[axis]==0.0);
         ++xyzcuvSlot;
     }
-    if ((pathCoreRotaryFeedExactStop ? !rotaryScope : rotaryGeometry != nullptr) ||
+    const bool helix=MotionPositionHelix::IsCode(positioningOperation);
+    if (helix!=(helixPlan!=nullptr) ||
+        (helix && (!plannedTailWellFormed || commandOwnerLease.owner!=MotionOwner::AUTO ||
+            commandSource!=MotionCommandSource::NC_MEMORY || mode!=BufferMode::ABORTING ||
+            commandPathMode!=MotionCommandPathMode::EXACT_STOP || !MotionPositionHelix::Frame(m_pendingTranslation) ||
+            axes.size()!=4U || cncCorner || cncFeedLookahead || cncPrefixVelocityPPS!=0.0 || preparedCommand ||
+            pathCoreFeedExactStop || edm94Authorization)) ||
+        (pathCoreRotaryFeedExactStop ? !rotaryScope : rotaryGeometry != nullptr) ||
         (pathCoreZCFeedExactStop ? !zcScope : zcGeometry != nullptr) ||
         (pathCoreXYZCFeedExactStop ? !xyzcScope : xyzcGeometry != nullptr) ||
         (pathCoreXYZCUVFeedExactStop ? !xyzcuvScope : xyzcuvGeometry != nullptr) ||
-        invalidPreparationScope || (basePlaneLinear && !basePlaneLinearAllowed) ||
+        invalidPreparationScope || (!helix && basePlaneLinear && !basePlaneLinearAllowed) ||
         !IsPendingCommandTranslationValid(commandSource) ||
         (commandSource == MotionCommandSource::NC_MEMORY && m_pendingToolRadMode != 40 &&
             (!pathCoreFeedExactStop || !plannedTailWellFormed ||
@@ -29068,7 +29202,9 @@ bool MotionCore::TryLineMove(
             !(*m_pContexts)[axisIndex].isExist ||
             (commandSource == MotionCommandSource::NC_MEMORY &&
                 !IsNCTranslationSnapshotEmpty(m_pendingTranslation) &&
-                (xyzcuvScope ? (static_cast<unsigned>((*m_pContexts)[axisIndex].axisType)!=m_pendingTranslation.axisIdentity.axisType[axisIndex] ||
+                (helix ? (axisIndex!=static_cast<int>(slot) || static_cast<unsigned>((*m_pContexts)[axisIndex].axisType)!=
+                    m_pendingTranslation.axisIdentity.axisType[slot] || (*m_pContexts)[axisIndex].logicalCmdPos.Load()!=helixPlan->startPulse[slot]) :
+                 xyzcuvScope ? (static_cast<unsigned>((*m_pContexts)[axisIndex].axisType)!=m_pendingTranslation.axisIdentity.axisType[axisIndex] ||
                     !NCRotaryFeedDetail::SameBits((*m_pContexts)[axisIndex].logicalCmdPos.Load(), xyzcuvGeometry->startPulse[static_cast<unsigned>(axisIndex)])) :
                  xyzcScope ? ((*m_pContexts)[axisIndex].axisType != (axisIndex < 3 ? AxisType::LINEAR : AxisType::ROTARY) ||
                     !NCRotaryFeedDetail::SameBits((*m_pContexts)[axisIndex].logicalCmdPos.Load(), xyzcGeometry->startPulse[static_cast<unsigned>(axisIndex)])) :
@@ -29095,6 +29231,7 @@ bool MotionCore::TryLineMove(
     MotionCommand cmd{};
     cmd.mode = InterpolationMode::LINEAR;
     cmd.positioningOperation=positioningOperation;
+    if (helix) MotionPositionHelix::Stamp(cmd,*helixPlan);
     cmd.axisCount = (int)axes.size();
     cmd.commandPathMode = commandPathMode;
     cmd.cncFeedLookahead = cncFeedLookahead;
@@ -29298,7 +29435,7 @@ bool MotionCore::TryLineMove(
     // path; the consumer must never be the first to reject a committed tail.
     // These private source tags authorize validation only; the execution
     // identity is assigned after the existing epoch/owner transaction below.
-    if ((cncCorner != nullptr || rotaryScope || zcScope || xyzcScope || xyzcuvScope) && commandSource == MotionCommandSource::NC_MEMORY)
+    if ((helix || cncCorner != nullptr || rotaryScope || zcScope || xyzcScope || xyzcuvScope) && commandSource == MotionCommandSource::NC_MEMORY)
     {
         cmd.execution.source = commandSource;
         cmd.ownerLease = commandOwnerLease;
@@ -30363,7 +30500,8 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
     if (m_Group.isActive && m_Group.currentCmd.pathCoreEccentricCFeedExactStop) return;
     // Keep the outgoing G76 identity and endpoint alive until a fresh sealed
     // zero send and physical sample qualify it, before any Complete or Pop.
-    if(m_Group.isActive && m_Group.currentCmd.edm173G76Gap &&
+    if(m_Group.isActive && (m_Group.currentCmd.edm173G76Gap ||
+        MotionPositionHelix::IsCode(m_Group.currentCmd.positioningOperation)) &&
         !m_safetyControlledStopInProgress && !ArePhysicalGroupAxesReadyForTerminal())return;
     if (!m_Group.isActive) ClearEccentricCConsumer();
     // ======================================================
@@ -30442,6 +30580,22 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
         return;
     }
 
+    bool helixStartAndTravelValid=true;
+    if(MotionPositionHelix::IsCode(frontCommand.positioningOperation)){
+        helixStartAndTravelValid=IsMotionHelixPositionGeometryValid(frontCommand,m_pContexts) && m_pCoordMgr &&
+            !m_Group.enableTransform && !m_Group.enableHistory && m_Group.jumpManager.state==JumpState::IDLE &&
+            !m_pathHold.sourceSeen && std::isfinite(m_Group.feedrateOverride) &&
+            m_Group.feedrateOverride>=0.0 && m_Group.feedrateOverride<=1.0;
+        const auto p=MotionPositionHelix::Read(frontCommand);
+        for(unsigned i=0;helixStartAndTravelValid&&i<4U;++i){
+            const auto& a=(*m_pContexts)[i];
+            helixStartAndTravelValid=a.logicalCmdPos.Load()==p.startPulse[i] &&
+                m_pCoordMgr->IsTargetWithinSoftwareTravelLimit(a,p.startNative[i]) &&
+                m_pCoordMgr->IsTargetWithinSoftwareTravelLimit(a,p.endNative[i]) &&
+                m_pCoordMgr->IsTargetWithinSoftwareTravelLimit(a,p.startPulse[i]/p.ppu[i]) &&
+                m_pCoordMgr->IsTargetWithinSoftwareTravelLimit(a,frontCommand.targetPos[i]/p.ppu[i]);
+        }
+    }
     bool xyzcuvStartAndTravelValid = true;
     if (frontCommand.pathCoreXYZCUVFeedExactStop)
     {
@@ -30515,7 +30669,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
         if (!IsMotionCommandConsumerGeometryValid(frontCommand, m_pContexts)) return AlarmManager::GROUP_COMMAND_GEOMETRY;
         if (!IsOrdinaryCalibratedXCommandAllowed(frontCommand)) return AlarmManager::GROUP_X_CALIBRATION;
         if (!zcStartAndTravelValid) return AlarmManager::GROUP_ZC_START;
-        if (!xyzcStartAndTravelValid) return AlarmManager::GROUP_XYZC_START;
+        if (!helixStartAndTravelValid || !xyzcStartAndTravelValid) return AlarmManager::GROUP_XYZC_START;
         if (!xyzcuvStartAndTravelValid) return AlarmManager::GROUP_XYZCUV_START;
         if (frontCommand.pathCoreRotaryFeedExactStop &&
             (m_Group.enableHistory || m_Group.enableTransform ||
@@ -31715,7 +31869,8 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
             // ----------------------------------------------
             // Rotary shortest path
             // ----------------------------------------------
-            if ((cmd.pathCoreRotaryFeedExactStop && m_Group.startPos[i] != cmd.mem_startPos[0]) ||
+            if ((MotionPositionHelix::IsCode(cmd.positioningOperation) && m_Group.startPos[i]!=cmd.mem_startPos[i]) ||
+                (cmd.pathCoreRotaryFeedExactStop && m_Group.startPos[i] != cmd.mem_startPos[0]) ||
                 (cmd.pathCoreXYZCUVFeedExactStop&&
                     !NCRotaryFeedDetail::SameBits(m_Group.startPos[i],cmd.mem_startPos[static_cast<unsigned>(idx)]))||
                 ((cmd.pathCoreZCFeedExactStop||cmd.pathCoreXYZCFeedExactStop)&&
@@ -31724,7 +31879,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
                 derivedGeometryValid = false;
                 break; // The admission start is immutable; never rebase a feed.
             }
-            if (!cmd.pathCoreRotaryFeedExactStop && !cmd.pathCoreZCFeedExactStop &&
+            if (!MotionPositionHelix::IsCode(cmd.positioningOperation) && !cmd.pathCoreRotaryFeedExactStop && !cmd.pathCoreZCFeedExactStop &&
                 !cmd.pathCoreXYZCFeedExactStop && !cmd.pathCoreXYZCUVFeedExactStop && realAxis.axisType == AxisType::ROTARY && realAxis.useShortestPath)
             {
                 double pulsePerUnit = 0.0;
@@ -31836,7 +31991,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
         // DQ_FIX1: CNC lookahead lines need real interpolation/START even
         // inside the physical settling window. Preserve ordinary positioning
         // and the mathematical tiny-distance guard below.
-        if (alreadyAtTarget && !cmd.cncFeedLookahead &&
+        if (alreadyAtTarget && !MotionPositionHelix::IsCode(cmd.positioningOperation) && !cmd.cncFeedLookahead &&
             !cmd.pathCoreRotaryFeedExactStop && !cmd.pathCoreZCFeedExactStop && !cmd.pathCoreXYZCFeedExactStop &&
             !cmd.pathCoreXYZCUVFeedExactStop)
         {
@@ -34236,7 +34391,7 @@ double MotionCore::PlanTrapezoidal_B2(double currentPos, double targetPos, doubl
     return currentPos + (currentVel * dt);
 }
 bool MotionCore::ArePhysicalGroupAxesReadyForTerminal(bool transportPause,
-    const NCG76SphereCycle::Point8* recoveryReference) const noexcept
+    const NCG76SphereCycle::Point8* recoveryReference) noexcept
 {
     // A paused compound child retains its callback and queue position. No
     // terminal publication may cross HOLD, even if a generic axis endpoint
@@ -34314,6 +34469,24 @@ bool MotionCore::ArePhysicalGroupAxesReadyForTerminal(bool transportPause,
         }
     }
 
+    if (!m_safetyControlledStopInProgress && MotionPositionHelix::IsCode(m_Group.currentCmd.positioningOperation))
+    {
+        const auto& c=m_Group.currentCmd;
+        const auto& v=m_Group.virtualAxis;
+        bool atEndpoint=allPhysicalInPos && m_Group.axisCount==4 && c.axisCount==4 &&
+            IsCommandFromCurrentEpoch(c) && IsCommandOwnerLeaseCurrent(c) &&
+            m_ncSettleRuntimeCycleValid && m_ncSettleRuntimeCycleContiguous &&
+            m_Group.feedrateOverride>0.0 && v.state==MotionState::MotionState_IDLE &&
+            v.inPosition && v.logicalCmdVel==0.0;
+        for (int i=0;atEndpoint && i<4;++i)
+            atEndpoint=c.axisIndices[i]==m_Group.axisIndices[i] &&
+                (*m_pContexts)[m_Group.axisIndices[i]].logicalCmdPos.Load()==c.targetPos[i];
+        if (c.positioningOperation==35U) return atEndpoint;
+        const MotionHelixEndpointContact::Key key{c.execution.epoch,c.execution.segmentId,
+            c.ownerLease.generation,m_collisionRuntimeConfiguration,m_collisionLastSource,m_collisionLastRevision};
+        return m_g34EndpointContact.Ready(key,m_ncSettleRuntimeCycleTick,m_collisionCurrent,
+            m_collisionEnterThresholdV,atEndpoint);
+    }
     return allPhysicalInPos;
 }
 
@@ -34478,7 +34651,7 @@ void MotionCore::UpdateInterpolation()
     // BASE68 native degrees have no history/B2/transform interpretation.
     // A genuine HOLD is override zero and keeps the same signed native path.
     // Safety's controlled stop already took priority above.
-    if (m_Group.isActive && (m_Group.currentCmd.pathCoreRotaryFeedExactStop ||
+    if (m_Group.isActive && (MotionPositionHelix::IsCode(m_Group.currentCmd.positioningOperation) || m_Group.currentCmd.pathCoreRotaryFeedExactStop ||
             m_Group.currentCmd.pathCoreZCFeedExactStop || m_Group.currentCmd.pathCoreXYZCFeedExactStop ||
             m_Group.currentCmd.pathCoreXYZCUVFeedExactStop) &&
         !m_safetyControlledStopInProgress &&
@@ -37259,7 +37432,7 @@ void MotionCore::UpdateNCSettleProducer(
                 const bool concurrentScopeAllowed = !concurrentProfile ||
                     (concurrentSpindleMask != 0U &&
                         (!currentGroupIdentityCorrelated ||
-                            IsRotarySpindleXYZFeedCommandAllowed(m_Group.currentCmd)) &&
+                            IsRotarySpindleConcurrentCommandAllowed(m_Group.currentCmd)) &&
                         !m_Group.enableHistory && !m_Group.enableTransform &&
                         m_Group.jumpManager.state == JumpState::IDLE &&
                         m_axisCommandChannel.command_size() == 0U);
@@ -40567,6 +40740,7 @@ void MotionCore::ObserveCollisionProtectionRuntime() noexcept
         m_collisionRuntimeConfiguration=configured.generation;
         m_collisionConfigurationValid=configured.valid;
         auto config=configured.config;if(!configured.valid)config.revision=0ULL;
+        m_collisionEnterThresholdV=config.thresholdV;
         m_collisionConfigurationValid=m_collisionDetector.Configure(config)&&configured.valid;
     }
     EDMShortCircuitProtection::Input input{};
@@ -40639,6 +40813,9 @@ void MotionCore::ObserveCollisionProtectionRuntime() noexcept
         (hmiEnded || !m_collisionCurrent.valid ||
          (m_collisionCurrent.shortActive && !plcBypass && !HmiManualShortReleaseActive())))
         TripManualCollisionRuntime(owner);
+    if (!m_Group.isActive || m_Group.currentCmd.positioningOperation!=34U || m_safetyControlledStopInProgress ||
+        m_Group.feedrateOverride<=0.0 || m_Group.virtualAxis.state!=MotionState::MotionState_IDLE)
+        m_g34EndpointContact.Reset();
     if(m_Group.isActive&&!m_Group.currentCmd.g80EdgeFind)
         (void)ContainCollisionPositioningRuntime(m_Group.currentCmd);
     m_collisionCurrent.manualStopSequence=m_collisionManualStopSequence.load(std::memory_order_acquire);

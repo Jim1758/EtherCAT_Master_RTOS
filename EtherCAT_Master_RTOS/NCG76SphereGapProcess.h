@@ -626,10 +626,14 @@ public:
                 (!finish&&count!=0U)))
             {Withdraw(Reason::Configuration);return false;}
             const unsigned authoredLegCount=NCG76OrbitContour::NominalLegCountFor(*polygonGeometry);
+            const bool approachLeg=NCG76OrbitContour::IsCenterApproachLeg(*polygonGeometry,0U)||
+                NCG76OrbitContour::IsFixedRadiusContour(*polygonGeometry);
+            // A full physical P11 taper owns one continuous growth span, followed by
+            // the rim-to-center witness and, when needed, preceded by an axial lead.
+            const bool spiral=NCG76OrbitContour::IsSpiralLeg(*polygonGeometry,approachLeg?1U:0U);
+            const unsigned expectedFullCount=(spiral?2U:25U)+(approachLeg?1U:0U);
             if(radialWork_.mode?authoredLegCount<2U:restricted?(authoredLegCount<2U||authoredLegCount>56U):
-               authoredLegCount!=((NCG76OrbitContour::HasTaperLead(*polygonGeometry)||
-                NCG76OrbitContour::IsExpansionContour(*polygonGeometry)||
-                NCG76OrbitContour::IsFixedRadiusContour(*polygonGeometry))?26U:25U))
+               authoredLegCount!=expectedFullCount)
             {Withdraw(Reason::Configuration);return false;}
             nominalWorkEndIndex_=authoredLegCount-1U;
             nominalLegCount_=NCG76SphereRetreat::ContourApproachCount(*polygonGeometry);
@@ -792,7 +796,7 @@ public:
                 (feedback_.probePhase!=ProbePhase::Return&&phase>=HighIntervalUs);
             frame_.voltageV=config_.referenceV+(low?-10.0:10.0);
         }
-        if(!(requalifying_&&!firstSample?qualifier_.RequalifyPhysicalAfterTransportGap(frame_,input.nowUs,requalifyMaxTransportGapUs_):qualifier_.Observe(frame_,input.nowUs))){
+        if(!(requalifying_&&!firstSample?qualifier_.RequalifyPhysicalAfterTransportGap(frame_,input.nowUs,requalifyMaxTransportGapUs_,requalifySpindleDwell_):qualifier_.Observe(frame_,input.nowUs))){
             feedback_.sourceReason=qualifier_.Current().reason;Withdraw(Reason::Source);return feedback_;
         }
         FeedSelection selection{};
@@ -998,23 +1002,24 @@ public:
         e5Gate_.SuspendForTransportGap(); feedback_.e5Timer = e5Gate_.Current();
         return true;
     }
-    bool RequalifyPhysicalLine(const Input& fresh,std::uint64_t maxTransportGapUs=100000ULL) noexcept
+    bool RequalifyPhysicalLine(const Input& fresh,std::uint64_t maxTransportGapUs=100000ULL,
+        EDM88::SpindleRecoveryDwell spindleDwell={}) noexcept
     {
         if (!maxTransportGapUs || maxTransportGapUs > 5000000ULL || !active_ || !transportPaused_ || requalifying_ || fresh.session != feedback_.session ||
-            fresh.nominal.session!=fresh.session || fresh.nominal.tick!=lastTick_ ||
+            fresh.nominal.session!=fresh.session || !spindleDwell.Matches(fresh.session) || fresh.nominal.tick!=lastTick_ ||
             !fresh.sourceValid || !fresh.powerInhibited || fresh.cancel || fresh.terminal ||
             (haveClock_?fresh.stationaryNominal!=transportStationary_:!IsInitialTransportPoint(fresh.nominal)) ||
             fresh.acceptedSendTick!=0ULL ||
             fresh.holdResetActive!=(fresh.nominal.holdActive||fresh.nominal.held) ||
             ((fresh.holdResetActive||fresh.currentFlushActive)&&!fresh.suspended) ||
             !MatchesFrozenFlush(fresh) ||
-            fresh.tick <= lastTick_ || fresh.nowUs <= lastUs_ || fresh.nowUs - lastUs_ > maxTransportGapUs ||
+            fresh.tick <= lastTick_ || fresh.nowUs <= lastUs_ || spindleDwell.Us()>fresh.nowUs-lastUs_ || fresh.nowUs-lastUs_>maxTransportGapUs+spindleDwell.Us() ||
             !fresh.physicalFrame.valid || fresh.physicalFrame.sequence <= frame_.sequence ||
             fresh.physicalFrame.capturedAtUs <= frame_.capturedAtUs) return false;
         lastRequalifiedTick_=0ULL;
-        requalifying_ = true; requalifyMaxTransportGapUs_=maxTransportGapUs;
+        requalifying_ = true; requalifyMaxTransportGapUs_=maxTransportGapUs;requalifySpindleDwell_=spindleDwell;
         (void)Step(fresh);
-        requalifying_ = false; requalifyMaxTransportGapUs_=100000ULL;
+        requalifying_ = false; requalifyMaxTransportGapUs_=100000ULL;requalifySpindleDwell_={};
         const bool ready = active_ && feedback_.valid && feedback_.reason == Reason::None;
         if (ready) { transportPaused_ = false; lastRequalifiedTick_=lastTick_; }
         return ready;
@@ -1373,6 +1378,7 @@ private:
     double probeLengthMm_=0.0;
     bool probeSeeded_=false,probeEntered_=false;
     std::uint64_t lastRequalifiedTick_=0ULL,requalifyMaxTransportGapUs_=100000ULL;
+    EDM88::SpindleRecoveryDwell requalifySpindleDwell_{};
     std::uint64_t transportFlushSequence_=0ULL;
     bool active_=false,haveClock_=false,transportPaused_=false,requalifying_=false,transportStationary_=false,transportFlushActive_=false;
 };

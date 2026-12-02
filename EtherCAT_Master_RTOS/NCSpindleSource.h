@@ -1,6 +1,7 @@
 #pragma once
 #include "GCodeParser.h"
 #include "NCSpindleCodes.h"
+#include "NCWorkCoordinateCode.h"
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -184,7 +185,7 @@ inline Status ValidateResolved(const NCParsedBlock& parsed,const NCBlock& block,
 // lane beside the configured C/U/V velocity lanes. This is source shape only;
 // the NC and RT owners must independently prove frame, axis mask and authority.
 enum class ProgramRowKind : unsigned char
-{ Invalid,Empty,Spindle,Dwell,Control,Setup,XYZFeed };
+{ Invalid,Empty,Spindle,Dwell,Control,Setup,XYZFeed,EDMSetup,EDMProcess };
 inline bool NeutralProgramSetup(int g) noexcept
 {
     switch(g){
@@ -225,21 +226,46 @@ inline ProgramRowKind ClassifyProgramRow(const NCParsedBlock& row) noexcept
     }else if(row.mCount){
         kind=(m==0||m==1||m==2||m==30)?ProgramRowKind::Control:ProgramRowKind::Invalid;
     }
+    // Shape and literal identity only. The NC physical-program scanner and
+    // the normal EDM dispatch still independently decode each process row.
+    if(g==1||g==2||g==3||g==33||g==76)kind=ProgramRowKind::EDMProcess;
+    if(g==38||g==181||g==18||g==19||g==68||g==168||g==43||g==44||IsNCWorkCoordinateCode(g)||(!row.gCount&&!row.mCount&&row.has('E')))
+        kind=ProgramRowKind::EDMSetup;
     if(kind==ProgramRowKind::Invalid)return kind;
-    unsigned xyz=0U;bool feed=false;
+    unsigned xyz=0U;
+    bool ordinary=g==1,feed=false;
     for(char word='A';word<='Z';++word){
         if(!row.has(word)){if(!row.expression(word).empty())return ProgramRowKind::Invalid;continue;}
         if(word=='N'){
             int n=0;if(!Detail::Integer(row.expression(word),n))return ProgramRowKind::Invalid;
-        }else if(kind==ProgramRowKind::XYZFeed&&(word=='X'||word=='Y'||word=='Z'||word=='F')){
-            double value=0.0;if(!Detail::Literal(row.expression(word),value))return ProgramRowKind::Invalid;
-            if(word=='F'){if(value<=0.0||value>100.0)return ProgramRowKind::Invalid;feed=true;}
-            else xyz|=1U<<static_cast<unsigned>(word-'X');
+        }else if(kind==ProgramRowKind::EDMProcess){
+            const char* allowed=g==1?"XYZCUVFBDHL":(g==2||g==3)?"XYZIJKRFBDHL":
+                g==33?"XYZKQFBDHL":"XYZPQRKIJFBALDH";
+            double value=0.0;
+            if(!std::strchr(allowed,word)||!Detail::Literal(row.expression(word),value))return ProgramRowKind::Invalid;
+            if(word=='X'||word=='Y'||word=='Z')xyz|=1U<<static_cast<unsigned>(word-'X');
+            else if(word=='F'){feed=true;if(value<=0.0||value>100.0)ordinary=false;}
+            else ordinary=false;
+        }else if(kind==ProgramRowKind::EDMSetup){
+            double value=0.0;
+            if((g==68&&std::strchr("XYZR",word))||(g==168&&std::strchr("XYZ",word))){
+                if(!Detail::Literal(row.expression(word),value))return ProgramRowKind::Invalid;
+                continue;
+            }
+            int v=0;
+            if(!Detail::Integer(row.expression(word),v)||
+               !((g==38&&word=='P'&&v>0)||(g==181&&word=='P'&&(v<=15||(v>=382&&v<=386&&v!=383)))||
+                 (g==168&&word=='W'&&v<=100)||((g==43||g==44)&&word=='H'&&v<=100)||
+                 (g==-1&&word=='E'&&v>0&&v<=1000)))return ProgramRowKind::Invalid;
         }else if(kind==ProgramRowKind::Dwell&&(word=='X'||word=='P')){
             double duration=0.0;if(!Detail::Literal(row.expression(word),duration)||duration<0.0)return ProgramRowKind::Invalid;
         }else return ProgramRowKind::Invalid;
     }
-    if(kind==ProgramRowKind::XYZFeed&&(!xyz||!feed))return ProgramRowKind::Invalid;
+    if(kind==ProgramRowKind::EDMSetup&&((g==38||g==181)&&!row.has('P')))return ProgramRowKind::Invalid;
+    if(kind==ProgramRowKind::EDMProcess){
+        if(ordinary&&xyz&&feed)return ProgramRowKind::XYZFeed;
+        if(g==1&&!xyz&&!row.has('C')&&!row.has('U')&&!row.has('V'))return ProgramRowKind::Invalid;
+    }
     if(kind==ProgramRowKind::Dwell&&row.has('X')&&row.has('P'))return ProgramRowKind::Invalid;
     return kind;
 }

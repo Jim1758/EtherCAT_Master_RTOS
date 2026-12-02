@@ -292,6 +292,7 @@ bool NCManager::PrepareG80TranslationSameThread(const NCBlock& block)
 
 WaitConditionFunc NCManager::StartG80SameThread(const NCBlock& block)
 {
+    if (IsPositioningDryRunActive()) return nullptr;
     if(m_g80.active&&IsG80CompoundContinuationSameThread(block,GetActiveDispatchPC(),m_g80.sourceLine)){
         m_g80.claimed=true;return &NCManager::WaitG80Callback;
     }
@@ -322,6 +323,7 @@ bool NCManager::IsG80CompoundContinuationSameThread(const NCBlock& block,int pc,
 
 bool NCManager::IsG80ApproachCandidateSameThread(const NCParsedBlock& rapid,int pc) const noexcept
 {
+    if (IsPositioningDryRunActive()) return false;
     if(m_mode!=NCOperationMode::MEMORY||m_isSingleBlockEnabled||!m_macroStack.empty()||m_isG66Active)return false;
     NCBlock endpoint{};if(!LiteralRapid(rapid,endpoint))return false;
     const auto* next=GetBaseProgramCache().TryGetLine(pc+1);NCBlock edge{};

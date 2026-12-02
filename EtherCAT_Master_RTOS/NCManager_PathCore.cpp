@@ -9,6 +9,7 @@
 #include "GMCodeHandlers.h"
 #include "NCProgramControlAlarm.h"
 #include "NCXYZFeedScope.h"
+#include "NCPositionHelix.h"
 #include "NCRotaryFeedScope.h"
 #include "NCZCFeedScope.h"
 #include "NCXYZCFeedScope.h"
@@ -2752,8 +2753,9 @@ bool NCManager::IsEDMPathXYZTranslationBlockAllowedSameThread(const NCBlock& blo
 
 bool NCManager::PrepareFixedTranslationMotionSameThread(const NCBlock& block, int gCode)
 {
+    if (NCPositionHelix::IsCode(gCode)) return PrepareHelixPositionSameThread(block);
     if(gCode==76&&IsG76SphereBlock(block))return PrepareG76SphereTranslationSameThread(block);
-    if((gCode==1||gCode==2||gCode==3)&&IsEDMProcessPathCandidateSameThread(block))
+    if((gCode==1||gCode==2||gCode==3||gCode==33)&&IsEDMProcessPathCandidateSameThread(block))
         return PrepareEDMProcessPathTranslationSameThread(block);
     if(gCode==80)return PrepareG80TranslationSameThread(block);
     if (gCode==76 || (m_edm171Air->selected && (gCode==1 || gCode==2 || gCode==3))) return PrepareG76OrbitTranslationSameThread(block);
@@ -2988,28 +2990,7 @@ bool NCManager::PrepareFixedTranslationMotionSameThread(const NCBlock& block, in
         m_state = NCState::ALARM;
         return false;
     }
-    for (unsigned i = 0U; i < 8U; ++i)
-    {
-        const AxisContext& axis = m_motion.GetAxisContext(static_cast<int>(i));
-        FixedTranslationTravelPolicy& captured = m_fixedTranslationTravel[i];
-        captured.minimum[0] = axis.travelLimit1Negative_unit;
-        captured.minimum[1] = axis.travelLimit2Negative_unit;
-        captured.minimum[2] = axis.travelLimit3Negative_unit;
-        captured.maximum[0] = axis.travelLimit1Positive_unit;
-        captured.maximum[1] = axis.travelLimit2Positive_unit;
-        captured.maximum[2] = axis.travelLimit3Positive_unit;
-        captured.enabled[0] = axis.travelLimit1Enable;
-        captured.enabled[1] = axis.travelLimit2Enable;
-        captured.enabled[2] = axis.travelLimit3Enable;
-        captured.homed = axis.isHomed;
-        captured.positionalRotary = axis.isExist && axis.axisType == AxisType::ROTARY;
-        captured.shortestPath = axis.useShortestPath;
-        captured.rotaryModulo = axis.rotaryModulo;
-        captured.maximumVelocity = axis.maxVel_PPS;
-        captured.accelerationTime = axis.G00_acc_time;
-        captured.decelerationTime = axis.G00_dec_time;
-        captured.stopDecelerationTime = axis.Stop_dec_time;
-    }
+    CaptureFixedTranslationTravelSameThread();
     const NCTranslationSnapshot frozen = CoordSys.GetTranslationSnapshot();
     RtPrintf("[COORD][DISTANCE] run=%llu generation=%llu mode=%d frozen=1\n",
         static_cast<unsigned long long>(frozen.runToken),
@@ -3035,7 +3016,6 @@ bool NCManager::PrepareFixedTranslationMotionSameThread(const NCBlock& block, in
     // never through the legacy pulse-space matrix.
     if (frozen.workMode == 168 || frozen.rotationMode == 68)
         m_motion.SetCoordinateTransform(false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    m_fixedTranslationTravelGeneration = frozen.generation;
     if (!SameNCTranslationSnapshot(candidate, frozen) || !m_motion.PublishNCTranslation(frozen))
     {
         AlarmManager::GetInstance().Trigger(AlarmManager::MOTION_GROUP_MAPPING_INTEGRITY);
@@ -3608,7 +3588,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
     // its exact frozen frame. A newer proven motion owns subsequent stops.
     const auto& parent = *m_g76Sphere;
     const int checkpointM = block.mCount == 1 ? block.mCode[0] : -1;
-    const bool analytic = parent.sourceG >= 1 && parent.sourceG <= 3;
+    const bool analytic = (parent.sourceG >= 1 && parent.sourceG <= 3) || parent.sourceG == 33;
     const bool g76Checkpoint = parent.sourceG == 76 &&
         (checkpointM == 0 || NCG76Mode::IsImplemented(parent.sourceP) ||
          (parent.sourceP == 50U && parent.request.orbitInspectionRounds != 0U));
@@ -4050,6 +4030,9 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         return true;
     }
     // EDM264_FIX3_M30_END
+    if (NCPositionHelix::IsCode(block.gCode))
+        return ValidateHelixPositionRowSameThread(block, GetActiveDispatchPC(), 0);
+
     // BASE58-BEGIN: repeatable side-effect-free extra-axis XYZ feed policy.
     std::uint32_t xyzFeedPresentMask = 0U;
     for (int axis = 0; axis < 8; ++axis)
@@ -4093,14 +4076,31 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
     // accepts only M00/M30. Admit just the immutable concurrent program's
     // nonpositioning spindle/dwell/control rows, keeping the same neutral
     // frame, live configuration and runtime-clear checks below.
-    const auto* spindleXYZSource = IsRotarySpindleXYZProgramSameThread() ?
+    const bool spindleCommand = NCSpindleSource::HasReservedM(block);
+    const auto* spindleXYZSource = (spindleCommand || IsRotarySpindleXYZProgramSameThread()) ?
         GetBaseProgramCache().TryGetLine(GetActiveDispatchPC()) : nullptr;
     const auto spindleXYZKind = spindleXYZSource ?
         NCSpindleSource::ClassifyProgramRow(spindleXYZSource->parsedBlock) :
         NCSpindleSource::ProgramRowKind::Invalid;
+    // A spindle M has no positional words. The first spindle may occur after
+    // a completed EDM parent froze this frame. Re-read its exact source here;
+    // the spindle owner separately admits the entire program, map and RPM.
+    const bool literalSpindle = spindleCommand && spindleXYZSource &&
+        spindleXYZKind == NCSpindleSource::ProgramRowKind::Spindle &&
+        NCSpindleSource::ValidateProgramResolved(spindleXYZSource->parsedBlock,block) &&
+        xyzFeedMemoryBound && xyzFeedRuntimeClear && CoordSys.IsTranslationRunCurrent() &&
+        m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease) && !m_motion.HasPendingSafetyOrRecoveryRequests() &&
+        (!m_rotarySpindle.active || IsRotarySpindleScopeCurrentSameThread());
+    const bool firstSpindleOnCompletedEDM = literalSpindle && !m_rotarySpindle.active &&
+        parent.completed && parent.endpointCommitted && parent.run==m_pathCoreLiveBookkeeping.currentRunToken &&
+        parent.cache==GetBaseProgramCache().GetGeneration() && parent.owner.Matches(m_programMotionLease) &&
+        IsEDM171AirGrantCurrentSameThread(true);
     const bool spindleXYZNonMotion = xyzFeedFrozen && xyzFeedMemoryBound && xyzFeedRuntimeClear &&
         xyzFeedPresentMask == NCXYZFeedPresentMask(xyzFeedSource.axisIdentity) &&
-        IsNCXYZFeedNeutralFrame(xyzFeedSource) && IsRotarySpindleScopeCurrentSameThread() &&
+        (IsNCXYZFeedNeutralFrame(xyzFeedSource) ||
+            ((firstSpindleOnCompletedEDM || m_rotarySpindle.concurrentEDM) &&
+                CoordSys.IsTranslationRunCurrent() && IsNCTranslationSnapshotValid(xyzFeedSource))) &&
+        (firstSpindleOnCompletedEDM || IsRotarySpindleScopeCurrentSameThread()) &&
         spindleXYZSource && NCSpindleSource::ValidateProgramResolved(spindleXYZSource->parsedBlock, block) &&
         (spindleXYZKind == NCSpindleSource::ProgramRowKind::Spindle ||
             spindleXYZKind == NCSpindleSource::ProgramRowKind::Dwell ||
@@ -4116,7 +4116,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         xyzFeedDecision = eccentricSelectionAllowed ?
             NCXYZFeedScopeDecision::ALLOWED : NCXYZFeedScopeDecision::REJECTED;
     else if (activeEccentricH)
-        xyzFeedDecision = eccentricFeedAllowed ||
+        xyzFeedDecision = spindleXYZNonMotion || eccentricFeedAllowed ||
             (xyzFeedRuntimeClear && IsNCTranslationSnapshotValid(xyzFeedSource) &&
                 xyzFeedPresentMask == NCXYZFeedPresentMask(xyzFeedSource.axisIdentity) &&
                 (IsNCEccentricCFrozenNonMotionBlockAllowed(block) ||
@@ -4202,6 +4202,12 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
             for (char word = 'A'; word <= 'Z'; ++word)
                 if (block.has(word) && ((word != 'N' && word != 'G') ||
                     !std::isfinite(block.val(word)))) allowed = false;
+        }
+        else if (literalSpindle)
+        {
+            // M3/M13/M16 and their reverse/stop variants do not interpolate
+            // in the selected plane. Their immutable S/decode check is above.
+            allowed = allowed && CoordSys.IsBaseArcPlaneSelectionSupported(CoordSys.activePlane);
         }
         else
         {

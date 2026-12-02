@@ -88,6 +88,7 @@ struct NCMacroAssignmentCommit;
 #include "MacroEngine.h"       // 必須要有
 #include "MacroParser.h"       // 必須要有
 #include "GCodeParser.h"       // 🌟 解決 Parser 找不到的關鍵！
+#include "NCPlcDispatch.h"
 #include "NCProgramCache.h"    // Stage NC-0.2C：Parsed Program Cache
 #include "NCPreparedBlockQueueShadow.h" // Stage NC-0.2K.1：Prepared Queue Shadow
 #include "NCPreparedHeadEquivalenceShadow.h" // Stage NC-0.2K.2：Prepared Head Exact Equivalence
@@ -103,6 +104,7 @@ struct NCMacroAssignmentCommit;
 #include "NCOrdinaryG00FeedHoldRollingRearmShadow.h" // Stage NC-0.2K.7.7：Same-Session Rolling Re-arm Continuity Shadow
 #include "NCOrdinaryG00FeedHoldRollingRearmCutoverGate.h" // Stage NC-0.2K.7.8：Rolling Re-arm Continuity Controlled Cutover
 #include "NCOrdinaryG00ReadAheadCutoverGate.h" // Stage NC-0.2K.7.1：Two-Entry Ordinary G00 Read-Ahead Cutover
+#include "NCPlcRuntimeFeedback.h"
 #include "NCBlockLifecycleLedger.h" // Stage NC-0.2D：Block / Motion Lifecycle
 #include "NCBlockCompletionBoundary.h" // Stage NC-0.2F：Motion Completion Dual-Key Guard
 #include "NCProgramEndBoundary.h" // Stage NC-0.2G：Program End / Cycle End Gate
@@ -344,6 +346,7 @@ public:
     WaitConditionFunc HandleRotarySpindleMCodeSameThread(const NCBlock& block) noexcept;
     bool ValidateRotarySpindleParsedScopeSameThread(const NCParsedBlock&,int) noexcept;
     bool IsRotarySpindleXYZProgramSameThread() const noexcept;
+    bool GetEDMConcurrentSpindleMaskSameThread(unsigned& mask) const noexcept;
     bool IsRotarySpindleXYZFeedBlockSameThread(const NCBlock&) const noexcept;
     bool IsRotarySpindleXYZResumeReadySameThread() noexcept;
     bool IsRotarySpindleXYZHoldReadySameThread() const noexcept;
@@ -731,6 +734,8 @@ public:
 
     // 🌟 新增：將 NC 狀態同步給 PLC
     void SyncNCStateToPLC();
+    void SyncNCRuntimeFeedbackToPLCSameThread(bool gapSampled) noexcept;
+    void RecordNCPLCCompletedBoundarySameThread(int sourceLine) noexcept;
 
 
     // 🌟 1. 新增：面板操作功能開關 (可由 HMI 或 PLC 同步設定)
@@ -744,6 +749,11 @@ public:
 // =========================================================
 
     void SetSingleBlockEnabled(bool enabled);
+    void SetPositioningDryRunRequested(bool requested) noexcept
+    {
+        m_positioningDryRunRequested = requested;
+    }
+    bool IsPositioningDryRunActive() const noexcept { return m_positioningDryRun; }
 
     bool IsSingleBlockEnabled() const
     {
@@ -1486,6 +1496,8 @@ private:
     // Keep the exact Epoch latched so a newer Reset/Stop/Fault publication
     // can only cancel this start, never accidentally authorize it.
     bool m_programRunStartPending = false;
+    bool m_positioningDryRunRequested = false;
+    bool m_positioningDryRun = false;
     enum class ProgramRunStartPhase : std::uint8_t
     {
         IDLE = 0,
@@ -1528,6 +1540,7 @@ private:
         NCGMBlockTransactionSnapshot snapshot{};
         WaitConditionFunc gCallback = nullptr;
         WaitConditionFunc mCallback = nullptr;
+        bool optionalStopAtDispatch = false;
     };
 
     NCAuxiliaryHandshake m_auxiliaryHandshake{};
@@ -1630,6 +1643,9 @@ private:
     // Stage NC-0.2I.1：只觀察 Single Block 正確完成點。
     NCSingleBlockBoundaryShadow m_singleBlockBoundaryShadow{};
     bool m_legacySingleBlockPausePending = false;
+    NCPlcRuntimeFeedback::HoldCause m_ncPlcHoldCause = NCPlcRuntimeFeedback::HoldCause::None;
+    std::int32_t m_ncPlcCompletedLine = 0;
+    std::int32_t m_ncPlcCompletionSequence = 0;
 
     // Stage NC-0.2I.4：已通過 Shadow 驗證的 Boundary 正式接管
     // Program Single Block HOLD，並保留 Runtime Legacy 回退。
@@ -1757,6 +1773,14 @@ private:
     std::array<FixedTranslationTravelPolicy, 8U> m_fixedTranslationTravel{};
     std::uint64_t m_fixedTranslationTravelGeneration = 0ULL;
     bool IsFixedTranslationTravelCurrentSameThread(bool ignoreLegacyAxisTimes=false) const noexcept;
+    bool ValidateHelixPositionRowSameThread(const NCBlock& block, int pc, int line);
+    bool RejectHelixPositionSameThread(int alarm, int line = 0);
+    bool PrepareHelixPositionSameThread(const NCBlock& block);
+    WaitConditionFunc StartHelixPositionSameThread(const NCBlock& block);
+    static bool WaitHelixPositionCallback(NCManager* nc);
+    void CaptureFixedTranslationTravelSameThread();
+    MotionExecutionIdentity m_helixPositionIdentity{};
+    NCBlockDispatchId m_helixPositionDispatch = NC_BLOCK_DISPATCH_ID_INVALID;
     bool PrepareFixedTranslationMotionSameThread(const NCBlock& block, int gCode);
     bool IsEDMPathXYZTranslationBlockAllowedSameThread(const NCBlock& block,
         const NCTranslationSnapshot& source, std::uint32_t presentMask);
@@ -1871,7 +1895,8 @@ private:
     void BeginLifecycleInterruptionShadow(
         NCLifecycleInterruptionCause cause,
         bool expectsEpochChange,
-        bool preserveCompletedEDM94 = false) noexcept;
+        bool preserveCompletedEDM94 = false,
+        bool carryBranchRecipe = false) noexcept;
     void RecordLifecycleInterruptionEpochPublished(
         MotionExecutionEpoch executionEpoch) noexcept;
     void ObserveLifecycleInterruptionShadow() noexcept;
@@ -2086,6 +2111,8 @@ public:
 
     // 🌟 集中更新所有 $ 變數 (供 G00, G01, G92, Reset 結束時即時呼叫)
     void UpdateSystemVariables();
+    void UpdateMacroProcessValuesSameThread(const EDMGapInput::Snapshot& gap);
+    void PublishCompletedMacroReceiptSameThread();
 
     int UpdateSystemVariables_initialize_flag = 0;
 
@@ -2110,7 +2137,11 @@ private:
         std::uint64_t plcFeedbackTick=0ULL;
         std::uint64_t telemetryTick=0ULL,telemetryTickMs=0ULL,telemetryClockMs=0ULL,telemetryScope=0ULL;
         bool telemetryClaim=false;
+        int firstEDMPC=-1;
+        bool concurrentEDM=false; // Exact physical EDM program sharing disjoint spindle axes.
         bool concurrentXYZ=false; // EDM295: literal XYZ G01 shares only disjoint axes.
+        std::uint64_t edmResumeSession=0ULL,edmResumeHold=0ULL,edmResumeStart=0ULL;
+        bool edmResumeIssued=false;
         bool combinedResumeCommitInProgress=false; // Only the combined service may enter generic XYZ resume.
         unsigned waitSpindle=0U,progressLogCount=0U;
         unsigned plcActiveMask=0U,plcLogCount=0U;
@@ -2812,6 +2843,9 @@ private:
         MotionOwnerLease owner{};
         MotionExecutionEpoch epoch=MOTION_EXECUTION_EPOCH_INVALID;
         MotionG76SphereFeedback feedback{};
+        unsigned macroTerminalStatus=0;
+        std::uint64_t macroFrequency=0;
+        MotionG76SphereFeedback macroObserver{}; // NC-owned scratch, not on RT stack.
         CncFeedValueSnapshot feed{};
         NCG76SphereCoordinates::Point8 endpoint{};
         std::uint64_t run=0ULL,cache=0ULL,dispatch=0ULL,commit=0ULL,session=0ULL;
@@ -2938,7 +2972,9 @@ private:
     int m_recordFactsE=-1;
     bool PollG76SphereSameThread();
     bool TryHoldG76SphereSameThread();
-    bool TryResumeG76SphereSameThread();
+    bool TryResumeG76SphereSameThread(std::uint64_t startSequence=0ULL);
+    bool IsConcurrentEDMParentHeldSameThread();
+    bool CommitConcurrentEDMResumeSameThread();
     void CancelG76SphereSameThread(const char*);
     void RejectG76SphereSameThread(const char*,int,int sourceLine=0,int axisIndex=-1,
         const MotionG76SphereFeedback* runtimeReceipt=nullptr);
@@ -2953,7 +2989,7 @@ private:
     struct G76Confirmation
     {
         std::uint64_t run=0ULL,cache=0ULL,dispatch=0ULL,startRequests=0ULL;
-        int firstPC=-1,physicalG76PC=-1;
+        int firstPC=-1,terminalPC=-1,physicalG76PC=-1;
         NCBlockDispatchId physicalG76Dispatch=0ULL;
         MotionOwnerLease physicalG76Lease{};
         bool waiting=false,confirmed=false;
@@ -2995,7 +3031,13 @@ private:
         NCReturnProbe taskReturnProbe{},engineReturnProbe{}; // Never held in resettable parent state.
     };
     std::unique_ptr<NCDispatchScratch> m_ncDispatchScratch{new NCDispatchScratch{}};
-    bool IsEDM171AirProgramSameThread(int firstPC) const noexcept;
+    NCPlcRowState m_ncPlcRow{};
+    NCProgramCacheGeneration m_controlProofCache = NC_PROGRAM_CACHE_GENERATION_INVALID;
+    bool m_controlsOnlyProgram = false;
+    void RetireNCPlcRowSameThread() noexcept;
+    bool IsEDM171AirProgramSameThread(int firstPC, int* terminalPC = nullptr) const noexcept;
+    unsigned CapturePhysicalBranchRecipeSameThread(int pc,int targetPC,MotionExecutionEpoch previousEpoch) noexcept;
+    void CarryPhysicalBranchRecipeSameThread(unsigned receipts,MotionExecutionEpoch previousEpoch,MotionExecutionEpoch nextEpoch) noexcept;
     bool IsSinglePhysicalG76GrantSourceSameThread(int pc) const noexcept;
     bool IsEDM171AirGrantCurrentSameThread(bool processPathSingleBlock = false,
         int physicalG76PC = -1, NCBlockDispatchId physicalG76Dispatch = 0ULL) const noexcept;

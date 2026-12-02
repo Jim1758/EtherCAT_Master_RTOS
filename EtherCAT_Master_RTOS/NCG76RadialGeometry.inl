@@ -27,6 +27,7 @@ inline unsigned Count(const Geometry& g) noexcept
 {
     const unsigned arms=RadialDirectionCount(g);
     if(!arms)return 0U;
+    if(IsZeroDepthExpansion(g))return 2U*arms;
     if(Taper(g))return (Lead(g)>0.0?1U:0U)+2U*arms+1U;
     const unsigned layers=Layers(g),perLayer=2U*arms+1U;
     return layers<((std::numeric_limits<unsigned>::max)()-2U)/perLayer?layers*perLayer:0U;
@@ -91,6 +92,10 @@ inline bool Vertex(const Geometry& g,unsigned vertex,Point8& p) noexcept
     if(!count||vertex>count)return false;
     if(!vertex){p=g.startMCS;return true;}
     if(vertex==count){p=g.endMCS;return true;}
+    if(IsZeroDepthExpansion(g)){
+        p=g.startMCS;
+        return !(vertex%2U)||Tip(g,vertex/2U,p);
+    }
     if(Taper(g)){
         const double lead=Lead(g);
         const unsigned v=vertex-(lead>0.0?1U:0U);
@@ -119,6 +124,7 @@ inline double RadialNominalStation(const Geometry& g,unsigned vertex) noexcept
     const unsigned n=RadialDirectionCount(g);
     if(!n||vertex>Radial::Count(g))return 0.0;
     const double depth=g.arcNormal[0],arm=g.arcSweepRad;
+    if(IsZeroDepthExpansion(g))return vertex*arm;
     if(Radial::Taper(g)){
         if(!vertex)return 0.0;
         const double lead=Radial::Lead(g);
@@ -136,6 +142,10 @@ inline bool RadialNominalStroke(const Geometry& g,unsigned index,unsigned& spoke
 {
     const unsigned n=RadialDirectionCount(g);
     if(!n||index>=Radial::Count(g))return false;
+    if(IsZeroDepthExpansion(g)){
+        outward=(index%2U)==0U;
+        return Radial::PhysicalSpoke(g,index/2U,spoke);
+    }
     if(Radial::Taper(g)){
         const unsigned lead=Radial::Lead(g)>0.0?1U:0U;
         if(index<lead||index>=lead+2U*n)return false;

@@ -7,6 +7,9 @@
 #include "MotionCore.h"
 #include "PLCManager.h"
 #include "NCPLCMap.h"
+#include "NCPlcRuntimeFeedback.h"
+#include <cmath>
+#include <limits>
 #include "NCSpindleCodes.h"
 #include "EDM149VoltageMotion.h"
 #include "AlarmManager.h"
@@ -18,6 +21,7 @@ extern PLCManager* g_PLC; // 引入 PLC 大腦
 // EDM282: only the owning NC scan may mutate this transaction.
 bool NCManager::BeginAuxiliaryHandshakeSameThread(int tCode, int mCode) noexcept
 {
+    if (IsPositioningDryRunActive()) return false;
     // EDM288: no direct helper call may bypass spindle ownership through PLC.
     if(NCSpindleCodes::IsReserved(mCode))return false;
     return m_auxiliaryHandshake.Begin(tCode, mCode);
@@ -163,6 +167,155 @@ void NCManager::SyncG80ActiveToPLCSameThread() noexcept
     RtPrintf("[G80] build=EDM278 event=PLC_ACTIVE S206=%u previous=%u session=%llu reason=%s nc=%u phase=%u held=%u slowCount=%u activeLevel=1 motionPermit=0\n",
         active?1U:0U,previous?1U:0U,static_cast<unsigned long long>(s.session),reason,nc,
         static_cast<unsigned>(s.feedback.phase),s.feedback.held?1U:0U,s.feedback.slowCount);
+}
+
+// Read back the existing NC boundary without granting motion authority.
+void NCManager::SyncNCRuntimeFeedbackToPLCSameThread(bool gapSampled) noexcept
+{
+    if (g_PLC == nullptr) return;
+
+    using Feedback = NCPlcRuntimeFeedback;
+    const auto state = m_state.load(std::memory_order_acquire);
+    const bool held = state == NCState::HOLD;
+    if (!held) m_ncPlcHoldCause = Feedback::HoldCause::None;
+
+    Feedback feedback;
+    auto& words = feedback.words;
+    words[Feedback::State] = static_cast<int>(state);
+    words[Feedback::CompletedLine] = m_ncPlcCompletedLine;
+    words[Feedback::CompletionSequence] = m_ncPlcCompletionSequence;
+
+    const auto& alarms = AlarmManager::GetInstance();
+    const auto alarmRevision = alarms.GetUpdateCount();
+    const int alarmCount = alarms.GetAlarmCount();
+    const int alarmCode = alarms.GetAlarmId(0);
+    const int alarmAxis = alarms.GetAlarmAxisIndex(0);
+    if (alarmRevision == alarms.GetUpdateCount())
+    {
+        words[Feedback::AlarmCount] = alarmCount;
+        words[Feedback::AlarmCode] = alarmCode;
+        words[Feedback::AlarmAxis] = alarmAxis;
+    }
+
+    const auto& parent = *m_g76Sphere;
+    const auto& parentFeedback = parent.feedback;
+    const auto& feedHold = m_feedHoldBoundaryShadow.GetSnapshot();
+    const bool homeHold = held && Homing.IsActive();
+    const bool programHold = held && IsProgramFeedHoldResumeCandidate();
+    const bool nativeHold = held && parent.active && parent.bound &&
+        (parent.holdSequence || (parentFeedback.terminal && parentFeedback.completed));
+    if (held)
+    {
+        auto cause = m_ncPlcHoldCause;
+        if (cause == Feedback::HoldCause::None)
+        {
+            cause = homeHold ? Feedback::HoldCause::Home :
+                (programHold || nativeHold) ? Feedback::HoldCause::FeedHold :
+                Feedback::HoldCause::Other;
+        }
+        words[Feedback::HoldReason] = static_cast<int>(cause);
+    }
+
+    const bool safe = !alarms.HasAlarm() && !m_motion.HasPendingSafetyOrRecoveryRequests();
+    const bool idleBoundary = state == NCState::READY || state == NCState::P_END;
+    const bool confirmedGroupStop = safe && held && m_motion.IsGroupNCSettled();
+    const auto idleOwner = m_motion.GetMotionOwner();
+    const bool idleAdmission = safe && idleBoundary &&
+        (idleOwner == MotionOwner::NONE || idleOwner == MotionOwner::IDLE_HOLD) &&
+        m_motion.GetQueueSize() == 0U && m_motion.IsGroupNCDrained();
+    const bool nativeStop = nativeHold && !parent.request.concurrentSpindleMask &&
+        !parentFeedback.transportPaused && parentFeedback.started && !parentFeedback.runtimeFault &&
+        parentFeedback.session == parent.session && parentFeedback.cycle.session == parent.session &&
+        parentFeedback.identity.Matches(parent.identity) && parentFeedback.owner.Matches(parent.owner) &&
+        IsG76SphereScopeCurrentSameThread() &&
+        ((parentFeedback.terminal && parentFeedback.completed) ||
+            (parentFeedback.holdSequence == parent.holdSequence &&
+             parentFeedback.cycle.holdSequence == parent.holdSequence &&
+             parentFeedback.cycle.held && NCG76SphereCycle::IsHeldPhase(parentFeedback.cycle.phase)));
+    const bool confirmedHold = safe && held &&
+        (confirmedGroupStop || (homeHold && Homing.IsPaused()) || nativeStop ||
+         (programHold && feedHold.acknowledged && !feedHold.acknowledgeLost &&
+          !feedHold.failed && !m_rotarySpindle.active));
+    if (confirmedHold) feedback.flags |= Feedback::HoldSettled;
+
+    // Conservative request boundary. The subsequent START still uses its
+    // own current safety and program admission checks.
+    if ((confirmedHold || idleAdmission) && m_externalReadyInterlock &&
+        g_PLC->Get_C(NCPLC::C::SERVO_READY) && !m_edm94.latched &&
+        !Close_System_Com_flag && !m_programRunStartPending &&
+        m_holdResumeAdmissionKind == HoldResumeAdmissionKind::NONE &&
+        !m_programLoadStartBlocked && !m_edmZFixture.cleanupPending && !m_edmZFixture.resetPending &&
+        (m_mode == NCOperationMode::MEMORY || m_mode == NCOperationMode::MDI) &&
+        (!idleBoundary || !GetBaseProgramCache().Empty()) &&
+        (!confirmedHold || m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease) || homeHold) &&
+        (!programHold || (feedHold.acknowledged && !feedHold.resumeRequested)) &&
+        (!parent.active || (nativeStop && !parent.resumePending &&
+            (!parentFeedback.cycle.holdRecoveryEnabled || parentFeedback.holdRecoveryResumeReady))))
+    {
+        bool inputsClear = !g_PLC->Get_C(NCPLC::C::EMERGENCY_STOP) &&
+            !g_PLC->Get_C(NCPLC::C::CONTROLLED_STOP) &&
+            !g_PLC->Get_C(NCPLC::C::RESET) &&
+            !g_PLC->Get_C(NCPLC::C::JOG_MODE) && !g_PLC->Get_C(NCPLC::C::FINE_JOG_MODE) &&
+            !g_PLC->Get_C(NCPLC::C::INCH_JOG_MODE) && !g_PLC->Get_C(NCPLC::C::MPG_MODE);
+        for (int axis = 0; inputsClear && axis < NCPLC::AXIS_COUNT; ++axis)
+        {
+            const auto& ctx = m_motion.GetAxisContext(axis);
+            if (!ctx.isExist) continue;
+            inputsClear = ctx.isServoOn &&
+                !g_PLC->Get_C(NCPLC::C::AxisPoint(NCPLC::C::POSITIVE_LIMIT_BASE, axis)) &&
+                !g_PLC->Get_C(NCPLC::C::AxisPoint(NCPLC::C::NEGATIVE_LIMIT_BASE, axis)) &&
+                !g_PLC->Get_C(NCPLC::C::AxisPoint(NCPLC::C::AXIS_PROTECT_STOP_BASE, axis));
+        }
+        if (inputsClear) feedback.flags |= Feedback::StartBoundaryReady;
+    }
+
+    EDMShortCircuitProtection::Snapshot shortInput{};
+    if (m_motion.ReadCollisionProtection(shortInput) && shortInput.valid)
+        feedback.flags |= Feedback::ShortInputValid;
+
+    if (gapSampled)
+    {
+        // Same authenticated value and age already published to NC macros.
+        const auto word = [this](int id, std::int32_t unavailable, double scale = 1.0)
+        {
+            const double value = MacroSys.GetVar('$', id) * scale;
+            if (!std::isfinite(value))
+                return unavailable;
+            constexpr auto low = (std::numeric_limits<std::int32_t>::min)();
+            constexpr auto high = (std::numeric_limits<std::int32_t>::max)();
+            if (value <= low) return low;
+            if (value >= high) return high;
+            return static_cast<std::int32_t>(std::llround(value));
+        };
+        words[Feedback::GapSource] = word(1018, 0);
+        words[Feedback::GapAgeUs] = word(1003, -1, 1000.0);
+        if (word(1002, 0) != 0)
+        {
+            feedback.flags |= Feedback::GapValid;
+            words[Feedback::GapVoltageMv] = word(1001, 0, 1000.0);
+        }
+        if ((state == NCState::RUN || held) && parent.active &&
+            word(1015, 0) == parent.sourceG && word(1044, 0) == parent.line && parent.sourceG > 0 &&
+            MacroSys.GetVar('$', 1016) == static_cast<double>(parent.session))
+        {
+            words[Feedback::ProcessG] = word(1015, 0);
+            words[Feedback::ProcessE] = word(1006, -1);
+            words[Feedback::ProcessP] = word(1045, -1);
+            words[Feedback::ProcessB] = word(1007, -1);
+            words[Feedback::ProcessPhase] = word(1008, -1);
+            words[Feedback::ProcessFlushCount] = word(1011, -1);
+        }
+    }
+    g_PLC->PublishNCRuntimeFeedback(feedback);
+}
+
+void NCManager::RecordNCPLCCompletedBoundarySameThread(int sourceLine) noexcept
+{
+    if (sourceLine <= 0) return;
+    m_ncPlcCompletedLine = sourceLine;
+    constexpr auto last = (std::numeric_limits<std::int32_t>::max)();
+    if (m_ncPlcCompletionSequence == last) m_ncPlcCompletionSequence = 0;
+    ++m_ncPlcCompletionSequence;
 }
 
 void NCManager::SyncNCStateToPLC()
@@ -318,6 +471,11 @@ void NCManager::ForceEDMPLCOutputsOffSameThread(const char* reason) noexcept
 
 void NCManager::SyncEDMPLCOutputsSameThread() noexcept
 {
+    if (IsPositioningDryRunActive())
+    {
+        ForceEDMPLCOutputsOffSameThread("POSITIONING_DRY_RUN");
+        return;
+    }
     // EDM173 is motion-only from arm through release, independently of the
     // AIR latch. Stop before the legacy per-row/epoch arrays are inspected.
     if (m_g76PowerInhibited || EDM173::IsArm(m_edm94.gapHistoryArm))

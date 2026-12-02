@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "MacroEngine.h"
+#include "NCPlcOperand.h"
 #include <cstdint>
 #include <string>
 
@@ -12,13 +13,22 @@ enum class MacroEvalError : std::uint8_t
     DIVIDE_BY_ZERO,
     DOMAIN_ERROR,
     NON_FINITE_RESULT,
-    COMPLEXITY_LIMIT
+    COMPLEXITY_LIMIT,
+    PLC_DATA_UNAVAILABLE
 };
 
 class MacroParser
 {
 public:
     explicit MacroParser(MacroEngine& engine);
+    using PlcReader = MacroEvalError (*)(const void*, NCPlcAddress, double&);
+    void SetPlcReader(const void* context, PlcReader read) noexcept
+    {
+        m_plcContext = context;
+        m_plcReader = read;
+    }
+    // Validate operand/operator structure without reading any macro or PLC data.
+    static bool IsValidSyntax(const std::string& expression);
 
     // 清除 ; / /* */ 註解、空白並轉大寫。
     static std::string CleanExpression(const std::string& input);
@@ -37,7 +47,10 @@ public:
     bool ExecuteAssignment(const std::string& expression);
 
 private:
-    MacroEngine& m_engine;
+    MacroParser() noexcept = default; // Syntax-only instance.
+    MacroEngine* m_engine = nullptr;
+    const void* m_plcContext = nullptr;
+    PlcReader m_plcReader = nullptr;
     const char* m_p = nullptr;
     MacroEvalError m_error = MacroEvalError::NONE;
     std::uint32_t m_recursionDepth = 0;

@@ -865,13 +865,14 @@ bool MotionCore::IsG76SphereCommandAuthorized(const MotionCommand& command) cons
     if(!NCG76SphereCycle::ValidNominalFeedCap(request)||!NCG76SphereCycle::ValidRecipeFlushHeightLimit(request))return false;
     if(m_g76SphereRunning&&m_g76SphereFrozen.request.session==request.session){
         const auto& active=m_g76SphereFrozen.request;
-        if(active.physicalZManual!=request.physicalZManual||active.parameterFeeds!=request.parameterFeeds||active.geometry.kind!=kind||
+        if(active.ballTopDown!=request.ballTopDown||active.physicalZManual!=request.physicalZManual||
+           active.parameterFeeds!=request.parameterFeeds||active.geometry.kind!=kind||
            (kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
             NCG76OrbitContour::ModeP(active.geometry)!=NCG76OrbitContour::ModeP(request.geometry))||
            (kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
             NCG76Mode::IsPolygon(NCG76OrbitContour::ModeP(request.geometry))&&
             active.geometry.orbit.source.polygonSides!=request.geometry.orbit.source.polygonSides)||
-           (NCG76OrbitContour::IsRadial(request.geometry)&&
+           ((sphericalSpiral||NCG76OrbitContour::IsRadial(request.geometry))&&
             !NCG76SphereRuntimeGeometry::SameGeometry(active.geometry,request.geometry))||
            frozen.orbitFeedsEnabled!=m_g76SphereFrozen.orbitFeedsEnabled||
            active.totalLimitUs!=request.totalLimitUs||active.additionalUs!=request.additionalUs||
@@ -1939,16 +1940,15 @@ bool MotionCore::LoadG76SphereCommand(const MotionCommand& front) noexcept
         m_g76SpherePhysicalSource.Begin(m_g76SpherePhysicalProfile,m_g76SphereAnalogInput,
             m_g76SphereAnalogRead,request.session,m_edmZMonotonicUs,m_edmZClockFrequency));
     const auto& geometry=request.geometry;
+    const bool orbitContour=geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour;
     const unsigned contourP=NCG76OrbitContour::ModeP(geometry);
-    const bool variableContour=geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
-        (NCG76OrbitContour::IsRadial(geometry)||geometry.quadrantMask!=NCG76QuadrantPolicy::FullMask||
-         NCG76OrbitContour::IsFixedRadiusContour(geometry)||NCG76OrbitContour::IsAngleTaperContour(geometry)||
-         contourP==16U||contourP==17U||(contourP>=21U&&contourP<=27U));
+    const bool legacyContour=orbitContour&&geometry.quadrantMask==NCG76QuadrantPolicy::FullMask&&
+        (contourP==11U||contourP==12U||contourP==13U)&&!NCG76OrbitContour::IsAngleTaperContour(geometry);
     const bool processReady=manualPhysicalReady&&m_g76SphereProcess.Begin(processScope?process.config:NCG76SphereGapProcess::Config{},
-        request.session,continueProcess?&continuation:nullptr,simulationMode,variableContour?&geometry:nullptr,
-        request.physicalZManual?&m_g76SpherePhysicalSource.Config():nullptr)&&
-        (variableContour||!NCG76SphereRuntimeGeometry::HasJoinedBottomContour(geometry)||
-            m_g76SphereProcess.BindFrozenLegacyContourApproach(request.session,geometry));
+        request.session,continueProcess?&continuation:nullptr,simulationMode,
+        ((orbitContour&&!legacyContour)||request.ballTopDown)?&geometry:nullptr,
+        request.physicalZManual?&m_g76SpherePhysicalSource.Config():nullptr,request.ballTopDown)&&
+        (!legacyContour||m_g76SphereProcess.BindFrozenLegacyContour(request.session,geometry));
     NCG76SphereCycle::FlushConfig flush{};
     if(!holdRead||m_g76SphereHoldFrozen.session!=m_g76SphereFrozen.request.session||
        !SphereIdentity(m_g76SphereHoldFrozen.identity,command.execution)||
@@ -3097,28 +3097,33 @@ void MotionCore::ReadMachiningScopeB4PathFromOwner(MachiningScope379::B4PathObse
 
     const auto& returnWork=cycle.returnGapWork_;
     const auto route=cycle.flushRouteIndex_;
+    const bool layered=NCG76SphereRetreat::LayeredSphereWash(request.geometry,request.retreatMode);
     S stage=S::Unknown;
     if(returnWork.washing)stage=S::LocalWash;
     else switch(n.phase){
+    case C::FlushPathRetreat:case C::FlushPathReturn:
+        if(layered)stage=S::LocalWash;
+        break;
     case C::FlushToCenter:stage=S::DiagonalRetreat;break;
     case C::FlushLift:stage=S::Lift;break;
     case C::FlushReturn:stage=S::AxialReturn;break;
     case C::FlushFromCenter:stage=S::DiagonalReturn;break;
     case C::ReturnGapMachining:
-        stage=returnWork.returnPhase==C::FlushFromCenter?S::DiagonalReturn:S::AxialReturn;
+        stage=layered?S::LocalWash:returnWork.returnPhase==C::FlushFromCenter?S::DiagonalReturn:S::AxialReturn;
         break;
     case C::FlushSettle:
         switch(cycle.settleAction_){
         case A::CaptureFlush:stage=S::AnchorDwell;break;
         case A::NextFlushLeg:
-            if(route==0U)stage=S::CenterDwell;
+            if(layered)stage=S::LocalWash;
+            else if(route==0U)stage=S::CenterDwell;
             else if(route==1U)stage=S::TopDwell;
             else if(route==2U)stage=S::ReturnCenterDwell;
             else if(route==3U)stage=S::ReturnAnchorDwell;
             break;
         case A::RestoreAfterFlush:stage=S::ReturnAnchorDwell;break;
         case A::ReturnGapContinue:
-            stage=returnWork.returnPhase==C::FlushFromCenter?S::ReturnAnchorDwell:S::ReturnCenterDwell;
+            stage=layered?S::LocalWash:returnWork.returnPhase==C::FlushFromCenter?S::ReturnAnchorDwell:S::ReturnCenterDwell;
             break;
         default:break;
         }
@@ -3128,7 +3133,7 @@ void MotionCore::ReadMachiningScopeB4PathFromOwner(MachiningScope379::B4PathObse
     case C::GapHistory:case C::GapHistorySettle:case C::Settle:
         // A continuous join can select the nominal leg one tick before the
         // output handoff is acknowledged. Keep the return label until then.
-        stage=cycle.returnGapAwaitingSend_?(route==3U?S::DiagonalReturn:S::AxialReturn):S::Nominal;
+        stage=cycle.returnGapAwaitingSend_?(layered?S::LocalWash:route==3U?S::DiagonalReturn:S::AxialReturn):S::Nominal;
         break;
     default:break;
     }
@@ -3186,6 +3191,10 @@ bool MotionCore::ReadMachiningScopeEdmFromOwner(std::uint64_t tick,MachiningScop
             else phase=route==0U?P::CenterDwell:route==1U?P::FlushTopDwell:P::FlushReturnDwell;
         }else phase=P::Waiting;
         break;}
+    }
+    if(m_g76SphereFrozen.request.ballTopDown){
+        if(n.phase==C::ReturnCenter)phase=P::Machining;
+        if(n.phase==C::ContourFinish&&!m_g76SphereCycle.MachiningWorkPhase(n.phase))phase=P::ReturningToWork;
     }
     row.processPhase=static_cast<std::uint32_t>(phase);
     row.processFlags=MachiningScope379::ProcessValid|MachiningScope379::ProcessSourceRt;
@@ -3770,6 +3779,8 @@ void MotionCore::ObserveG76HoldMotionTrace(const NCG76SphereCycle::Input& input)
     sample.tick=input.tick;sample.nowUs=input.nowUs;sample.hold=f.holdSequence;
     sample.phase=f.phase==C::RecoveryMove?Phase::Move:f.phase==C::RecoveryBrake?Phase::Brake:Phase::Settle;
     sample.circle=leg.circle;sample.growth=leg.growth;sample.returning=stage==S::Forward||stage==S::BridgeInPath||stage==S::BridgeInLines;
+    sample.polygonGrowth=leg.growth&&leg.polygonGrowth.length>0.0;
+    sample.meridian=leg.growth&&NCG76OrbitContour::IsBallMeridian(cycle.ActiveLegGeometry());
     sample.lengthMm=leg.length;sample.positionMm=leg.position;sample.toleranceMm=request.positionToleranceMm;
     sample.trackingConfiguredMm=m_g76SphereHoldFrozen.config.trackingWindowMm;
     sample.trackingWindowMm=NCHoldRecovery::EffectiveTrackingWindowMm(recovery.config,request.positionToleranceMm);
@@ -3811,6 +3822,10 @@ void MotionCore::PublishG76SphereRuntime() noexcept
     m_g76SphereCurrent.returnGapMachiningTopZ=m_g76SphereCycle.ReturnGapMachiningTopZ();
     m_g76SphereCurrent.returnGapMachiningLengthMm=m_g76SphereCycle.ReturnGapMachiningLengthMm();
     m_g76SphereCurrent.returnGapMachiningReturnPhase=static_cast<std::uint8_t>(m_g76SphereCycle.ReturnGapMachiningReturnPhase());
+    const auto& frozenRequest=m_g76SphereFrozen.request;
+    m_g76SphereCurrent.SetLayeredWashFloor(m_g76SphereCurrent.returnGapMachiningActive&&
+        MotionG76SphereMachiningTime::UsesLayeredWashFloor(frozenRequest,m_g76SphereCurrent.cycle)?
+        m_g76SphereCycle.returnGapWork_.b2RootFloor:-1.0);
     m_g76SphereCurrent.returnGapMachiningStartStationMm=m_g76SphereCycle.ReturnGapMachiningStartStationMm();
     m_g76SphereCurrent.returnGapMachiningEndStationMm=m_g76SphereCycle.ReturnGapMachiningEndStationMm();
     m_g76SphereCurrent.timedCompletionEndpoint=m_g76SphereCycle.TimedCompletionEndpoint();

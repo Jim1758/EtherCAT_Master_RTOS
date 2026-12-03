@@ -14,10 +14,26 @@ enum class Stage : std::uint8_t
 {InitialDepth,InitialRetreat,CircleEntry,Orbit,ReturnCenter,AdvanceCenter,ContourNominal,ContourFinish};
 constexpr unsigned NoPiece=(std::numeric_limits<unsigned>::max)();
 struct Span { double start=0.0,end=0.0,length=0.0;Stage stage=Stage::InitialDepth;unsigned layer=0U,pieceIndex=NoPiece; };
+// An interior stopped point can round to the span's end when local arc
+// distance is mapped to a global station. Upper-bound its remaining distance
+// before selecting a representable station on the already visited prefix.
+inline bool ConservativeEndStation(const Span& span,double length,double residual,bool allowSecondFloor,
+    double& floor,double& residualUpper) noexcept
+{
+    const double infinity=std::numeric_limits<double>::infinity();
+    const double widthUpper=std::nextafter(span.end-span.start,infinity);
+    const double ratioUpper=std::nextafter(residual/length,infinity);
+    residualUpper=std::nextafter(ratioUpper*widthUpper,infinity);
+    if(!(widthUpper>0.0&&ratioUpper>0.0&&residualUpper>0.0)||!std::isfinite(residualUpper))return false;
+    floor=std::nextafter(span.end,span.start);
+    if(allowSecondFloor&&residualUpper>span.end-floor)floor=std::nextafter(floor,span.start);
+    return floor>span.start&&floor<span.end&&residualUpper<=span.end-floor;
+}
 inline bool ValidMode(unsigned mode) noexcept {return mode==0U||mode==2U||mode==3U||mode==4U;}
 inline bool ValidMode(const Geometry& geometry,unsigned mode) noexcept
 {
-    if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)return mode==2U;
+    if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||NCG76OrbitContour::IsBallRadial(geometry))
+        return NCG76Mode::BallRetreatAllowed(mode);
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)
         return NCG76Mode::ContourRetreatAllowed(mode,geometry.frame.physicalZManual);
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere)return ValidMode(mode);
@@ -27,12 +43,26 @@ inline bool ValidMode(const Geometry& geometry,unsigned mode) noexcept
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line)return mode<=4U;
     return geometry.kind==NCG76SphereRuntimeGeometry::Kind::Arc&&(mode==0U||mode==1U||mode==2U);
 }
+// A meridian lies on the sphere. The chord to its pole is outside the issued
+// curve, so it uses retained path replay even though it has radial work roles.
+inline bool UsesRadialClearance(const Geometry& g) noexcept
+{ return NCG76OrbitContour::IsRadial(g)&&!NCG76OrbitContour::IsBallMeridian(g); }
 // Route radial washes through the current hub before the axial lift. The
 // authored B is kept for GAP response, HOLD and modal provenance.
 // Restricted B0 also uses the center/normal-axis route to stay in its sector.
+inline bool BallHubWash(const Geometry& g,unsigned mode) noexcept
+{
+    return (mode==3U||mode==4U)&&(g.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||
+        NCG76OrbitContour::IsBallRadial(g));
+}
+// P50 B3/B4 use the retained path walker. Their authored E6 rules,
+// machining gains and HOLD configuration remain distinct from B2.
+inline bool LayeredSphereWash(const Geometry& g,unsigned mode) noexcept
+{return g.kind==NCG76SphereRuntimeGeometry::Kind::Sphere&&(mode==3U||mode==4U);}
 inline unsigned RouteMode(const Geometry& geometry,unsigned requested) noexcept
 {
-    if((requested==0U||requested==2U)&&NCG76OrbitContour::IsRadial(geometry))return 3U;
+    if(BallHubWash(geometry,requested)||LayeredSphereWash(geometry,requested))return 2U;
+    if((requested==0U||requested==2U)&&UsesRadialClearance(geometry))return 3U;
     return requested==0U&&NCG76SphereRuntimeGeometry::QuadrantRestricted(geometry)?3U:requested;
 }
 inline unsigned ContourApproachCount(const Geometry& g) noexcept
@@ -44,8 +74,7 @@ inline double ContourApproachLength(const Geometry& g) noexcept
 {
     return NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g)?g.arcCenterMCS[1]:NCG76OrbitContour::NominalLength(g);
 }
-// EDM341: one procedural 25-leg taper and one canonical terminal H loop.
-// Repeated H loops borrow this same immutable station region, like P50 rings.
+// Repeated terminal laps borrow this immutable station region, like P50 rings.
 inline bool ContourTotal(const Geometry& g,double& total) noexcept
 {
     total=0.0;
@@ -55,6 +84,10 @@ inline bool ContourTotal(const Geometry& g,double& total) noexcept
     const bool joined=NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g);
     if(!std::isfinite(base)||base<=0.0)return false;
     total=base;
+    if(NCG76OrbitContour::IsBallRadial(g)&&NCG76OrbitContour::FinishEnabled(g)){
+        total=base+NCG76OrbitContour::FinishLength(g);
+        return std::isfinite(total)&&total>base;
+    }
     if(NCG76OrbitContour::FinishEnabled(g)&&NCG76OrbitContour::IsStraightSideContour(g)){
         const double radial=NCG76OrbitContour::FinishEntryLength(g);
         const double entry=joined?base:base+radial,perimeter=entry+NCG76OrbitContour::FinishLength(g);
@@ -80,8 +113,10 @@ inline bool ContourSpan(const Geometry& g,Stage stage,unsigned index,Span& out) 
         Point8 begin{},end{},center{};double length=0.0,prefix=0.0;
         if(index>=ContourApproachCount(g)||!NCG76OrbitContour::NominalLegAt(g,index,begin,end,center,length,prefix))return false;
         out.start=prefix;
-        out.end=radialMode ? NCG76OrbitContour::RadialNominalStation(g,index+1U) :
-            (index+1U==ContourApproachCount(g)?base:prefix+length);
+        if(radialMode)out.end=NCG76OrbitContour::RadialNominalStation(g,index+1U);
+        else if(NCG76OrbitContour::HasGrowingPolygon(g))out.end=NCG76OrbitContour::GrowingPolygonStation(g,index+1U);
+        else if(NCG76OrbitContour::HasPiecewiseCircle(g))out.end=g.orbit.coarsePrefix[index+1U];
+        else out.end=index+1U==ContourApproachCount(g)?base:prefix+length;
         out.length=length;
     }else if(NCG76OrbitContour::IsStraightSideContour(g)){
         if(!NCG76OrbitContour::FinishEnabled(g))return false;
@@ -127,14 +162,17 @@ inline bool ContourLocate(const Geometry& g,double station,bool reverse,Span& ou
             return ContourSpan(g,Stage::ContourNominal,index,out)&&
                 probe>=out.start&&probe<out.end&&station>=out.start&&station<=out.end;
         }
-        if(NCG76OrbitContour::IsRadial(g)){
-            // Procedural layer counts may exceed the legacy seven cached prefixes.
-            // All half-open boundaries use the same immutable vertex station.
+        const bool radial=NCG76OrbitContour::IsRadial(g);
+        if(radial||NCG76OrbitContour::HasPiecewiseCircle(g)){
+            // The analytic arcs and radial legs have exact vertex stations.
+            // Both directions use the same half-open station intervals.
             unsigned lower=0U,upper=ContourApproachCount(g);
             if(!upper)return false;
             while(upper-lower>1U){
                 const unsigned middle=lower+(upper-lower)/2U;
-                if(probe<NCG76OrbitContour::RadialNominalStation(g,middle))upper=middle;
+                const double vertex=radial?NCG76OrbitContour::RadialNominalStation(g,middle):
+                    g.orbit.coarsePrefix[middle];
+                if(probe<vertex)upper=middle;
                 else lower=middle;
             }
             return ContourSpan(g,Stage::ContourNominal,lower,out)&&
@@ -158,7 +196,7 @@ inline bool ContourLocate(const Geometry& g,double station,bool reverse,Span& ou
     }
     if(NCG76OrbitContour::IsStraightSideContour(g)){
         Span span{};
-        if(!NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g)){
+        if(!NCG76SphereRuntimeGeometry::HasJoinedBottomContour(g)&&!NCG76OrbitContour::IsBallRadial(g)){
             if(!ContourSpan(g,Stage::CircleEntry,0U,span))return false;
             if(probe>=span.start&&probe<span.end){out=span;return station>=span.start&&station<=span.end;}
         }
@@ -166,7 +204,7 @@ inline bool ContourLocate(const Geometry& g,double station,bool reverse,Span& ou
             if(!ContourSpan(g,Stage::ContourFinish,side,span))return false;
             if(probe>=span.start&&probe<span.end){out=span;return station>=span.start&&station<=span.end;}
         }
-        if(!ContourSpan(g,Stage::ReturnCenter,0U,span))return false;
+        if(NCG76OrbitContour::IsBallRadial(g)||!ContourSpan(g,Stage::ReturnCenter,0U,span))return false;
         if(probe>=span.start&&probe<span.end){out=span;return station>=span.start&&station<=span.end;}
         return false;
     }
@@ -206,6 +244,15 @@ inline bool SphericalSpiralSpan(const Geometry& g,Stage stage,unsigned layer,Spa
     out.length=length;
     return true;
 }
+inline unsigned CurveLayer(const Geometry& g,Stage stage,unsigned layer) noexcept
+{
+    return stage==Stage::ContourFinish&&NCG76OrbitContour::IsBallMeridian(g)?layer+1U:layer;
+}
+inline bool IsContourCurve(const Geometry& g,Stage stage,unsigned layer) noexcept
+{
+    return (stage==Stage::ContourNominal||(stage==Stage::ContourFinish&&NCG76OrbitContour::IsBallMeridian(g)))&&
+        NCG76OrbitContour::IsGrowthCurveLeg(g,CurveLayer(g,stage,layer));
+}
 inline bool ContinuousCurveRange(const Geometry& g,const Span& span,double from,double to,
     double& curveFrom,double& curveTo) noexcept
 {
@@ -214,7 +261,7 @@ inline bool ContinuousCurveRange(const Geometry& g,const Span& span,double from,
         if(span.stage==Stage::ReturnCenter){curveFrom=1.0-from;curveTo=1.0-to;return true;}
         return span.stage==Stage::Orbit;
     }
-    return span.stage==Stage::ContourNominal&&NCG76OrbitContour::IsSpiralLeg(g,span.layer);
+    return IsContourCurve(g,span.stage,span.layer);
 }
 inline bool SphericalSpiralSample(const Geometry& g,const Span& span,double fraction,
     Point8& point,Point8& center,Point3& tangent) noexcept
@@ -417,9 +464,9 @@ inline bool Evaluate(const Geometry& g,const Span& span,double fraction,Point8& 
         Span expected{};
         if(!ContourSpan(g,span.stage,span.layer,expected)||span.start!=expected.start||
            span.end!=expected.end||span.length!=expected.length)return false;
+        if(IsContourCurve(g,span.stage,span.layer))
+            return NCG76OrbitContour::GrowthCurveAt(g,CurveLayer(g,span.stage,span.layer),fraction,point,center,tangent,curvature);
         if(span.stage==Stage::ContourNominal){
-            if(NCG76OrbitContour::IsSpiralLeg(g,span.layer))
-                return NCG76OrbitContour::SpiralAt(g,fraction,point,center,tangent,curvature);
             double length=0.0,prefix=0.0;
             if(!NCG76OrbitContour::NominalLegAt(g,span.layer,begin,end,center,length,prefix)||
                !NCG76OrbitContour::NominalCenterAt(g,span.layer,fraction,center))return false;
@@ -513,7 +560,7 @@ inline bool Evaluate(const Geometry& g,const Span& span,double fraction,Point8& 
 inline bool RadialClearanceHub(const Geometry& g,Stage stage,unsigned index,double fraction,
     const Point8& anchor,Point8& hub) noexcept
 {
-    if(!NCG76OrbitContour::IsRadial(g)||!std::isfinite(fraction)||fraction<0.0||fraction>1.0)return false;
+    if(!UsesRadialClearance(g)||!std::isfinite(fraction)||fraction<0.0||fraction>1.0)return false;
     Point8 begin{},end{},center{},expected{};
     unsigned spoke=0U; bool outward=false,stroke=false;
     double length=0.0,prefix=0.0;
@@ -547,8 +594,12 @@ inline bool RadialClearanceHub(const Geometry& g,Stage stage,unsigned index,doub
 inline bool AxisEnvelope(const Geometry& g,unsigned mode,double height,unsigned axis,double& minimum,double& maximum) noexcept
 {
     if(axis>=8U||!ValidMode(g,mode)||!std::isfinite(height)||height<0.0)return false;
-    mode=RouteMode(g,mode); // Admit the same clearance route that the cycle will execute.
     minimum=g.boundsMinMCS[axis];maximum=g.boundsMaxMCS[axis];
+    // Every P52 meridian and the P54 hub and axial lead are inside the nominal
+    // box. An issued B2 clips at its visited prefix; any older block has its own envelope.
+    if(BallHubWash(g,mode)||(mode==2U&&NCG76OrbitContour::IsBallRadial(g)))
+        return std::isfinite(minimum)&&std::isfinite(maximum)&&minimum<=maximum;
+    mode=RouteMode(g,mode); // Admit the same clearance route that the cycle will execute.
     if(g.kind==NCG76SphereRuntimeGeometry::Kind::Line&&g.travelMm==0.0)
         return std::isfinite(minimum)&&std::isfinite(maximum)&&minimum<=maximum;
     // A G01 B0 excursion follows the same native/mm ratio in every

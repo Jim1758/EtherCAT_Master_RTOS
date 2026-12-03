@@ -1,4 +1,5 @@
 #pragma once
+#include "G80OriginAction.h"
 #include "NC_Types.h"
 #include <array>
 #include <cmath>
@@ -17,7 +18,7 @@ struct Program {
     std::uint32_t presentMask=0U,authoredMask=0U;
     unsigned p=0U,j=0U,k=0U;
     bool simulation=false; // Q1 is explicit for this one block only.
-    int a=-1;
+    int a=G80::MeasureOnly;
     double l=0.0,feedPercent=100.0;
 };
 inline bool Decode(const NCBlock& b,std::uint32_t duplicateMask,Program& out,Error& error) noexcept {
@@ -47,11 +48,13 @@ inline bool Decode(const NCBlock& b,std::uint32_t duplicateMask,Program& out,Err
     out.k=b.has('K')?static_cast<unsigned>(b.val('K')):0U;
     out.simulation=b.has('Q')&&b.val('Q')==1.0;
     if(b.has('A')){
-        if(b.val('A')!=0.0&&b.val('A')!=1.0&&b.val('A')!=2.0){error=Error::Origin;return false;}
-        out.a=static_cast<int>(b.val('A'));
+        const double action=b.val('A');
+        if(action!=G80::ZeroOrigin&&action!=G80::MeasureOnly&&
+           action!=G80::SetOriginValue&&action!=G80::HalveWorkCoordinate){error=Error::Origin;return false;}
+        out.a=static_cast<int>(action);
     }
-    if(out.a==1&&!b.has('L')){error=Error::MissingOriginValue;return false;}
-    if(b.has('L')&&out.a!=1){error=Error::OrphanValue;return false;}
+    if(out.a==G80::SetOriginValue&&!b.has('L')){error=Error::MissingOriginValue;return false;}
+    if(b.has('L')&&out.a!=G80::SetOriginValue){error=Error::OrphanValue;return false;}
     if(b.has('L'))out.l=b.val('L');
     if(b.has('F'))out.feedPercent=b.val('F');
     if(!(out.feedPercent>0.0)){error=Error::Feed;return false;}

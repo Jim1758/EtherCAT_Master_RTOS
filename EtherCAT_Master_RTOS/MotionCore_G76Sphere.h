@@ -1,6 +1,8 @@
 #pragma once
 #include "NCG76SphereCycle.h"
 #include "NCG76SphereRetreat.h"
+#include "NCG76BallFlushRoute.h"
+#include "NCG76CenterB2Route.h"
 #include "NCG76SpherePath.h"
 #include "NCG76SphereGapProcess.h"
 #include "MotionExecutionContract.h"
@@ -187,7 +189,8 @@ inline bool Matches(const NCG76SphereCycle::Request& request,
     if(!NCG76SphereCycle::ValidNominalFeedCap(request))return false;
     if(NCG76SphereCycle::IsPhysicalOrbit(request)){
         const unsigned p=request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere?50U:
-            request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral?51U:
+            request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral?
+            NCG76SphereRuntimeGeometry::SphericalSpiralMode(request.geometry):
             NCG76OrbitContour::ModeP(request.geometry);
         double orbitCeiling=0.0;
         return NCG76SphereGapProcess::ResolveOrbitMachiningCeiling(config,p,orbitCeiling)&&
@@ -514,6 +517,9 @@ struct MotionG76SphereFeedback
     bool transportShortBlocked=false,transportBudgetExpired=false;
     bool transportPaused=false;
     bool runtimeAlarmReported=false; // This RT terminal fault called AlarmManager::Trigger.
+    // Two existing 32-bit alignment slots carry an exact RT station without
+    // moving the fields consumed by the other feedback readers.
+    std::uint32_t layeredWashFloorHigh=0xbff00000U; // -1.0 means absent.
     // Separate RT receipts; birth process generation and physical PID banks stay immutable.
     std::uint64_t liveCurveTuningGeneration=0ULL,liveFlushTuningGeneration=0ULL;
     // Distinct receipts: immediate recipe/curve, whole flush configuration,
@@ -525,6 +531,7 @@ struct MotionG76SphereFeedback
     // Persistent auxiliary-work context, also retained as a successful D
     // endpoint receipt. The canonical cursor remains in cycle.nominal*.
     bool returnGapMachiningActive=false;
+    std::uint32_t layeredWashFloorLow=0U;
     double returnGapMachiningTopZ=0.0;
     double returnGapMachiningLengthMm=0.0;
     std::uint8_t returnGapMachiningReturnPhase=0U;
@@ -535,6 +542,20 @@ struct MotionG76SphereFeedback
     std::int8_t macroGainRegion=0;
     std::uint16_t macroAppliedE=0;
     double returnGapMachiningStartStationMm=0.0,returnGapMachiningEndStationMm=0.0;
+    void SetLayeredWashFloor(double station) noexcept
+    {
+        std::uint64_t bits=0ULL;
+        static_assert(sizeof(bits)==sizeof(station),"The retained station requires native 64-bit precision.");
+        std::memcpy(&bits,&station,sizeof(bits));
+        layeredWashFloorHigh=static_cast<std::uint32_t>(bits>>32U);
+        layeredWashFloorLow=static_cast<std::uint32_t>(bits);
+    }
+    double LayeredWashFloor() const noexcept
+    {
+        const std::uint64_t bits=(static_cast<std::uint64_t>(layeredWashFloorHigh)<<32U)|layeredWashFloorLow;
+        double station=0.0;
+        std::memcpy(&station,&bits,sizeof(bits));return station;
+    }
 
 };
 static_assert(offsetof(MotionG76SphereFeedback,runtimeFault)==offsetof(MotionG76SphereFeedback,nominalKind)+4U,
@@ -621,6 +642,61 @@ inline bool AuxiliaryCanonicalCheckpoint(const MotionG76SphereFeedback& report,
        std::fabs(f.nominalLengthMm-span.length)>8.0*g.arithmeticErrorBoundMm)return false;
     return NCG76SphereRetreat::Evaluate(g,span,f.nominalProgressMm/f.nominalLengthMm,point,center);
 }
+// Each acknowledged nested wash can add another E6 on the same visited route.
+// The live root floor witnesses the exact interval, including those earlier washes.
+inline bool UsesLayeredWashFloor(const NCG76SphereCycle::Request& request,
+    const NCG76SphereCycle::Feedback& feedback) noexcept
+{
+    const auto& g=request.geometry;
+    return NCG76SphereRetreat::LayeredSphereWash(g,request.retreatMode)||
+        (request.retreatMode==2U&&feedback.flushCenterRoute&&
+         (NCG76SphereRuntimeGeometry::SphericalSpiralMode(g)!=0U||
+          (g.kind==NCG76SphereRuntimeGeometry::Kind::Sphere&&feedback.flushPreviousParentsUsed==0U)));
+}
+inline bool LayeredWashFloorQualified(const MotionG76SphereFeedback& report,
+    const NCG76SphereCycle::Request& request,double origin,double start,double tolerance) noexcept
+{
+    const auto& f=report.cycle;
+    const double floor=report.LayeredWashFloor();
+    const double allowance=NCG76SphereCycle::MaximumFlushHeightMm(request)*f.flushCount;
+    if(f.flushPreviousParentsUsed!=0U){
+        // A pole-first B2 reaches this block's exact entry before borrowing.
+        // The accepted return has already re-entered its own shaft or spiral.
+        if(request.retreatMode!=2U||NCG76SphereRuntimeGeometry::SphericalSpiralMode(request.geometry)==0U||
+           !f.flushCenterRoute||!f.holdRecoveryEnabled||f.previousParentHistoryActive||floor!=0.0||
+           f.flushPreviousParentsUsed>f.holdAvailableCount||f.holdAvailableCount>15U)return false;
+    }
+    return f.retreatMode==request.retreatMode&&f.flushCount!=0U&&
+        std::isfinite(floor)&&std::isfinite(allowance)&&allowance>0.0&&floor>=0.0&&
+        floor<f.flushAnchorStationMm&&floor<=start+tolerance&&floor>=origin-allowance-tolerance;
+}
+inline bool CenterB2TimedStroke(const NCG76SphereCycle::Request& request,
+    const MotionG76SphereFeedback& report,const NCG76SphereRetreat::Span& captured,
+    double start,double end,double station,double tolerance,
+    NCG76SphereCycle::Point8& endpoint,NCG76SphereCycle::Point8& top) noexcept
+{
+    using namespace NCG76CenterB2Route;
+    const auto& g=request.geometry;const auto& feedback=report.cycle;
+    const bool layered=NCG76SphereRetreat::LayeredSphereWash(g,request.retreatMode);
+    Route route{};double anchor=0.0,floor=0.0,applied=0.0;
+    if((!layered&&request.retreatMode!=2U)||feedback.retreatMode!=request.retreatMode||
+       !Bind(g,captured.stage,captured.layer,captured.pieceIndex,feedback.nominalProgressMm,
+            feedback.nominalLengthMm,route,anchor,feedback.completedLayers>captured.layer)||
+       !std::isfinite(feedback.flushAnchorStationMm)||std::fabs(anchor-feedback.flushAnchorStationMm)>tolerance||
+       end>anchor+tolerance)return false;
+    if(UsesLayeredWashFloor(request,feedback)){
+        const double origin=request.retreatMode==4U?anchor:(std::min)(route.lead,anchor);
+        if(!LayeredWashFloorQualified(report,request,origin,start,tolerance))return false;
+    }else if(!Plan(route,anchor,NCG76SphereCycle::MaximumFlushHeightMm(request),floor,applied)||
+             start<floor-tolerance)return false;
+    // Each recorded motion is a single axial, spoke, circular or meridian
+    // stroke. Merely agreeing at a seam cannot connect two such strokes.
+    NCG76SphereRetreat::Span first{},last{},firstLocal{},lastLocal{};
+    return SpanAt(g,route,start,false,first,firstLocal)&&SpanAt(g,route,end,true,last,lastLocal)&&
+        first.stage==last.stage&&first.layer==last.layer&&first.pieceIndex==last.pieceIndex&&
+        firstLocal.start==lastLocal.start&&firstLocal.end==lastLocal.end&&
+        PointAt(g,route,station,endpoint)&&PointAt(g,route,start,top);
+}
 inline bool AnalyticAuxiliaryTimedEndpointWithinStroke(const MotionG76SphereFeedback& report,
     const NCG76SphereCycle::Request& request) noexcept
 {
@@ -647,23 +723,44 @@ inline bool AnalyticAuxiliaryTimedEndpointWithinStroke(const MotionG76SphereFeed
         return true;
     };
     const unsigned routeMode=NCG76SphereCycle::EffectiveFlushRouteMode(request);
-    if(routeMode==2U){
+    const bool ballCenter=NCG76SphereRetreat::BallHubWash(g,request.retreatMode);
+    const bool layered=NCG76SphereRetreat::LayeredSphereWash(g,request.retreatMode);
+    if(f.flushCenterRoute&&request.retreatMode!=2U&&!layered)return false;
+    if(routeMode==2U||ballCenter){
         const double start=report.returnGapMachiningStartStationMm,end=report.returnGapMachiningEndStationMm;
-        const double canonicalStation=canonicalSpan.start+f.nominalProgressMm;
         if(role!=P::FlushPathReturn||!std::isfinite(start)||!std::isfinite(end)||start<0.0||end<=start||
-           end>canonicalStation+metricBudget||
            std::fabs((end-start)-report.returnGapMachiningLengthMm)>metricBudget||
            !std::isfinite(f.phaseLengthMm)||!std::isfinite(f.phaseProgressMm)||
            std::fabs(f.phaseLengthMm-report.returnGapMachiningLengthMm)>metricBudget||
            f.phaseLengthMm<=0.0||f.phaseProgressMm<0.0||f.phaseProgressMm>f.phaseLengthMm)return false;
-        NCG76SphereRetreat::Span pathSpan{},endSpan{};Point unused{};
-        if(!NCG76SphereRetreat::Locate(g,start,false,pathSpan)||
-           !NCG76SphereRetreat::Locate(g,end,true,endSpan)||pathSpan.stage!=endSpan.stage||
-           pathSpan.layer!=endSpan.layer||pathSpan.pieceIndex!=endSpan.pieceIndex||
-           end>pathSpan.end+metricBudget)return false;
         const double station=start+(end-start)*(f.phaseProgressMm/f.phaseLengthMm);
-        if(!NCG76SphereRetreat::Evaluate(g,pathSpan,NCG76SphereRetreat::Fraction(pathSpan,station),expected,unused)||
-           !NCG76SphereRetreat::Evaluate(g,pathSpan,NCG76SphereRetreat::Fraction(pathSpan,start),top,unused))return false;
+        if(f.flushCenterRoute){
+            if(!CenterB2TimedStroke(request,report,canonicalSpan,start,end,station,metricBudget,expected,top))return false;
+        }else if(ballCenter){
+            NCG76BallFlushRoute::Route route{};bool axial=false,outward=false;
+            double anchor=0.0,floor=0.0,applied=0.0;
+            if(!NCG76BallFlushRoute::Bind(g,canonicalSpan.stage,canonicalSpan.layer,route,axial,outward)||
+               !NCG76BallFlushRoute::Cursor(route,axial,outward,f.nominalProgressMm,f.nominalLengthMm,anchor)||
+               !std::isfinite(f.flushAnchorStationMm)||std::fabs(anchor-f.flushAnchorStationMm)>metricBudget||
+               f.flushPreviousParentsUsed!=0U||
+               !NCG76BallFlushRoute::Plan(route,request.retreatMode,anchor,
+                   NCG76SphereCycle::MaximumFlushHeightMm(request),floor,applied)||
+               start<floor-metricBudget||end>anchor+metricBudget||(start<route.lead&&end>route.lead)||
+               !NCG76BallFlushRoute::PointAt(g,route,station,expected)||!NCG76BallFlushRoute::PointAt(g,route,start,top))
+                return false;
+        }else{
+            NCG76SphereRetreat::Span pathSpan{},endSpan{};Point unused{};
+            const double anchor=canonicalSpan.start+f.nominalProgressMm;
+            if(layered&&(!std::isfinite(f.flushAnchorStationMm)||std::fabs(f.flushAnchorStationMm-anchor)>metricBudget||
+               !LayeredWashFloorQualified(report,request,anchor,start,metricBudget)))return false;
+            if(end>anchor+metricBudget||
+               !NCG76SphereRetreat::Locate(g,start,false,pathSpan)||
+               !NCG76SphereRetreat::Locate(g,end,true,endSpan)||pathSpan.stage!=endSpan.stage||
+               pathSpan.layer!=endSpan.layer||pathSpan.pieceIndex!=endSpan.pieceIndex||
+               end>pathSpan.end+metricBudget)return false;
+            if(!NCG76SphereRetreat::Evaluate(g,pathSpan,NCG76SphereRetreat::Fraction(pathSpan,station),expected,unused)||
+               !NCG76SphereRetreat::Evaluate(g,pathSpan,NCG76SphereRetreat::Fraction(pathSpan,start),top,unused))return false;
+        }
     }else{
         if(role==P::FlushPathReturn)return false;
         Point endpoint=canonical;Vector direction=g.axis;
@@ -679,6 +776,12 @@ inline bool AnalyticAuxiliaryTimedEndpointWithinStroke(const MotionG76SphereFeed
                 Vector curvature{};Point point{};
                 const double angle=NCG76SphereRuntimeGeometry::TwoPi*(f.nominalProgressMm/f.nominalLengthMm);
                 if(!NCG76SphereRuntimeGeometry::CircleAt(g,0U,angle,point,direction,curvature))return false;
+            }else if(canonicalSpan.stage==NCG76SphereRetreat::Stage::ContourNominal&&
+                NCG76OrbitContour::HasGrowingPolygon(g)&&
+                NCG76OrbitContour::IsGrowthCurveLeg(g,canonicalSpan.layer)){
+                Vector curvature{};Point point{},unused{};
+                if(!NCG76OrbitContour::GrowthCurveAt(g,canonicalSpan.layer,f.nominalProgressMm/f.nominalLengthMm,
+                    point,unused,direction,curvature))return false;
             }else{
                 Point begin{},finish{},unused{};
                 if(!NCG76SphereRetreat::Evaluate(g,canonicalSpan,0.0,begin,unused)||

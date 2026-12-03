@@ -93,7 +93,7 @@ bool OrbitTerminalQualified(const NCG76SphereCycle::Feedback& f,const NCG76Spher
         f.orbitPercentScaled>=r.orbitThresholdScaled&&f.orbitPercentScaled<=NCOrbitCompletionPolicy::MaximumPercentScaled;
 }
 const char* ParentName(int sourceG,unsigned sourceP=50U) noexcept
-{ return sourceG==33?"[G33]":sourceG==1?"[G01]":sourceG==2?"[G02]":sourceG==3?"[G03]":sourceP==1U?"[P01]":sourceP==2U?"[P02]":sourceP==3U?"[P03]":sourceP==4U?"[P04]":sourceP==5U?"[P05]":sourceP==6U?"[P06]":sourceP==7U?"[P07]":sourceP==11U?"[P11]":sourceP==12U?"[P12]":sourceP==13U?"[P13]":sourceP==14U?"[P14]":sourceP==15U?"[P15]":sourceP==16U?"[P16]":sourceP==17U?"[P17]":sourceP==21U?"[P21]":sourceP==22U?"[P22]":sourceP==23U?"[P23]":sourceP==24U?"[P24]":sourceP==25U?"[P25]":sourceP==27U?"[P27]":sourceP==26U?"[P26]":sourceP==51U?"[P51]":"[P50]"; }
+{ return sourceG==33?"[G33]":sourceG==1?"[G01]":sourceG==2?"[G02]":sourceG==3?"[G03]":sourceP==1U?"[P01]":sourceP==2U?"[P02]":sourceP==3U?"[P03]":sourceP==4U?"[P04]":sourceP==5U?"[P05]":sourceP==6U?"[P06]":sourceP==7U?"[P07]":sourceP==11U?"[P11]":sourceP==12U?"[P12]":sourceP==13U?"[P13]":sourceP==14U?"[P14]":sourceP==15U?"[P15]":sourceP==16U?"[P16]":sourceP==17U?"[P17]":sourceP==21U?"[P21]":sourceP==22U?"[P22]":sourceP==23U?"[P23]":sourceP==24U?"[P24]":sourceP==25U?"[P25]":sourceP==27U?"[P27]":sourceP==26U?"[P26]":sourceP==51U?"[P51]":sourceP==52U?"[P52]":sourceP==53U?"[P53]":sourceP==54U?"[P54]":"[P50]"; }
 bool SameLiteral(const NCBlock& a,const NCBlock& b) noexcept
 {
     if(a.hasG!=b.hasG||a.gCode!=b.gCode||a.gCount!=b.gCount||a.mCount!=b.mCount||
@@ -110,10 +110,19 @@ bool G76QuadrantSourceMatchesGeometry(const NCBlock& source,
     const NCG76SphereRuntimeGeometry::Geometry& geometry) noexcept
 {
     unsigned mask=NCG76QuadrantPolicy::FullMask;
-    if(NCG76SphereSource::IsSphericalSpiral(source))
-        return source.hasG&&source.gCode==76&&source.gCount==1&&source.gCodes[0]==76&&
-            !source.has('J')&&geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral&&
-            geometry.quadrantMask==NCG76QuadrantPolicy::FullMask;
+    if(NCG76SphereSource::IsBallScan(source)){
+        if(!source.hasG||source.gCode!=76||source.gCount!=1||source.gCodes[0]!=76||
+           source.has('J')||geometry.quadrantMask!=NCG76QuadrantPolicy::FullMask||
+           !source.has('R')||!SameDouble(source.val('R')*geometry.frame.nativeScale,geometry.radiusMm))return false;
+        const double mode=source.val('P'),angle=NCG76BallScanPolicy::AngleDeg(source);
+        if(NCG76Mode::IsBallRadialLiteral(mode))return geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+            NCG76OrbitContour::ModeP(geometry)==static_cast<unsigned>(mode)&&
+            SameDouble(geometry.orbit.source.shapeAngleDeg,angle)&&
+            NCG76BallScanPolicy::DirectionWord(source)==NCG76OrbitContour::RadialDirectionCount(geometry);
+        return NCG76SphereRuntimeGeometry::SphericalSpiralMode(geometry)==static_cast<unsigned>(mode)&&
+            SameDouble(geometry.sphericalSpiral.polarAngleDeg,angle)&&source.has('K')&&
+            SameDouble(source.val('K')*geometry.frame.nativeScale,geometry.layerStepMm);
+    }
     return source.hasG&&source.gCode==76&&source.gCount==1&&source.gCodes[0]==76&&source.has('P')&&
         NCG76QuadrantPolicy::Applies(source.val('P'))&&
         (source.val('P')==50.0?geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere:
@@ -121,6 +130,16 @@ bool G76QuadrantSourceMatchesGeometry(const NCBlock& source,
              source.val('P')==static_cast<double>(NCG76OrbitContour::ModeP(geometry))))&&
         NCG76QuadrantPolicy::Resolve(source.val('P'),geometry.frame.physicalZManual,
             source.has('J'),source.val('J'),mask)&&mask==geometry.quadrantMask;
+}
+bool BallTargetMatches(const NCG76SphereSource::Words& words,
+    const NCG76SphereRuntimeGeometry::Geometry& geometry) noexcept
+{
+    if(!words.valid||!NCG76SphereSource::IsBallScan(words.authored)||
+       !G76QuadrantSourceMatchesGeometry(words.authored,geometry))return false;
+    NCG76SphereCoordinates::Point8 authored{},target{};
+    for(unsigned i=0U;i<3U;++i)authored[i]=words.authoredXYZ[i];
+    return NCG76SphereCoordinates::MapCoordinatedPoint(geometry.frame,authored,words.targetMask,target)==
+        NCG76SphereCoordinates::Status::Ok&&NCG76SphereRuntimeGeometry::Detail::Same(target,geometry.endMCS);
 }
 NCG76SphereCoordinates::Point3 ContourTargetOrDirection(const NCG76TimedP11Source::Words& words,
     const NCG76SphereCoordinates::FrozenFrame& frame) noexcept
@@ -403,12 +422,14 @@ void PrintHoldMotionTrace(const MotionG76HoldMotionTrace::Record& record,int sou
     const auto tick=static_cast<unsigned long long>(record.tick);
     const auto leg=static_cast<unsigned long long>(record.legTick);
     switch(record.event){
-    case Event::Leg:
+    case Event::Leg:{
+        const char* shape=s.polygonGrowth?"QUADRATIC":s.meridian?"MERIDIAN":s.growth?"SPIRAL":s.circle?"ARC":"LINE";
         PrintParent(sourceG,sourceP,"event=HOLD_MOTION_LEG session=%llu hold=%llu leg=%llu direction=%s shape=%s lengthMm=%.9f startXYZ=(%.9f,%.9f,%.9f) endXYZ=(%.9f,%.9f,%.9f) limitMmMin=%.6f xyzTolMm=%.6f trackingConfiguredMm=%.6f trackingWindowMm=%.6f\n",
-            session,hold,leg,s.returning?"START":"HOLD",s.growth?"SPIRAL":s.circle?"ARC":"LINE",s.lengthMm,
+            session,hold,leg,s.returning?"START":"HOLD",shape,s.lengthMm,
             s.start[0],s.start[1],s.start[2],s.end[0],s.end[1],s.end[2],60.0*s.speedLimitMmS,s.toleranceMm,
             s.trackingConfiguredMm,s.trackingWindowMm);
         break;
+    }
     case Event::Pace:{
         const char* reason="CLEAR";
         switch(record.limit){
@@ -805,7 +826,7 @@ bool NCManager::IsG76SphereBlock(const NCBlock& block) noexcept
     // Explicit quadrant intent must reach typed rejection even for an AIR,
     // mixed-G or unknown-P source; it cannot fall through to legacy motion.
     return (NCGCodeSemantics::Contains(block,76)&&
-            (block.has('J')||(block.has('P')&&(block.val('P')==50.0||NCG76SphereSource::IsSphericalSpiral(block)))))||
+            (block.has('J')||(block.has('P')&&(block.val('P')==50.0||NCG76SphereSource::IsBallScan(block)))))||
         NCG76TimedP11Source::IsOptIn(block,EDM382::Current().enabled);
 }
 
@@ -925,7 +946,9 @@ void NCManager::ExportMachiningTelemetrySameThread(NCMachiningTelemetry::Image& 
     if(s.sourceG==76&&(!s.pathSource.has('P')||s.pathSource.val('P')!=static_cast<double>(s.sourceP)||
        ((circleContourSource||straightSideContourSource)?(s.request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour||
            NCG76OrbitContour::ModeP(s.request.geometry)!=s.sourceP||
-           (NCG76Mode::IsPolygon(s.sourceP)?(!s.pathSource.has('Q')||s.pathSource.val('Q')!=
+           (NCG76Mode::IsBallRadialLiteral(s.sourceP)?NCG76BallScanPolicy::DirectionWord(s.pathSource)!=
+                static_cast<double>(NCG76OrbitContour::RadialDirectionCount(s.request.geometry)):
+            NCG76Mode::IsPolygon(s.sourceP)?(!s.pathSource.has('Q')||s.pathSource.val('Q')!=
                 static_cast<double>(s.request.geometry.orbit.source.polygonSides)):
                 s.request.geometry.orbit.source.polygonSides!=0U)||
            report.nominalKind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour||f.completedLayers!=0U||
@@ -941,7 +964,7 @@ void NCManager::ExportMachiningTelemetrySameThread(NCMachiningTelemetry::Image& 
                 f.nominalPhase!=NCG76SphereCycle::Phase::Idle)):
         s.sourceP==50U?(s.request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere||
            report.nominalKind!=NCG76SphereRuntimeGeometry::Kind::Sphere):
-        s.sourceP==51U?(s.request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||
+        NCG76Mode::IsBallSpiralLiteral(s.sourceP)?(NCG76SphereRuntimeGeometry::SphericalSpiralMode(s.request.geometry)!=s.sourceP||
            report.nominalKind!=NCG76SphereRuntimeGeometry::Kind::SphericalSpiral):true))){
         image.phase=T::Phase::Unavailable;return;
     }
@@ -1122,14 +1145,14 @@ bool NCManager::IsCompletedEDMProcessPathTerminalAllowedSameThread(const NCBlock
     const bool timed=MotionG76SphereMachiningTime::TimedCompletionQualified(s.feedback.cycle,s.completionViewRequest);
     const bool sphereCheckpoint=(expectedM==0||s.request.orbitInspectionRounds!=0U||timed)&&s.sourceG==76&&s.pathSource.has('P')&&
         s.pathSource.val('P')==50.0&&s.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere;
-    const bool sphericalSpiral=s.sourceG==76&&s.sourceP==51U&&
-        s.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral;
+    const bool ballScan=s.sourceG==76&&NCG76SphereSource::IsBallScan(s.pathSource)&&
+        G76QuadrantSourceMatchesGeometry(s.pathSource,s.request.geometry);
     const bool timedContour=s.sourceG==76&&NCG76TimedP11Source::SupportedMode(static_cast<double>(s.sourceP))&&
         s.pathSource.has('P')&&s.pathSource.val('P')==static_cast<double>(s.sourceP)&&
         NCG76OrbitContour::ModeP(s.request.geometry)==s.sourceP&&NCG76TimedP11Source::IsOptIn(s.pathSource,s.request.physicalZManual)&&
         s.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
         NCG76Mode::ContourRetreatAllowed(s.request.retreatMode,s.request.physicalZManual);
-    if((expectedM!=0&&expectedM!=30)||(!analytic&&!sphereCheckpoint&&!timedContour&&!sphericalSpiral)||!s.completed||!s.bound||!s.endpointCommitted||
+    if((expectedM!=0&&expectedM!=30)||(!analytic&&!sphereCheckpoint&&!timedContour&&!ballScan)||!s.completed||!s.bound||!s.endpointCommitted||
         s.active||s.staged||s.submitted||!s.session||!s.commit||!s.identity.IsAssigned()||pc<=s.pc||
         !s.feedback.terminal||!s.feedback.completed||s.feedback.runtimeFault||
         s.feedback.cycle.phase!=NCG76SphereCycle::Phase::Complete||s.feedback.cycle.fault!=NCG76SphereCycle::Fault::None||
@@ -1142,7 +1165,7 @@ bool NCManager::IsCompletedEDMProcessPathTerminalAllowedSameThread(const NCBlock
         !NCPreparedBlockQueueShadow::TryBuildLiteralBlock(row->parsedBlock,literal)||!SameLiteral(literal,block)||
         literal.hasG||literal.gCount||literal.mCount!=1||literal.mCode[0]!=expectedM||literal.isGoto||
         !ExactProcessG(row->parsedBlock.mExpressions[0],expectedM))return false;
-    if((expectedM==0||timedContour||sphereCheckpoint||sphericalSpiral)&&(!s.request.geometry.valid||!s.feedback.accepted||!s.feedback.started||
+    if((expectedM==0||timedContour||sphereCheckpoint||ballScan)&&(!s.request.geometry.valid||!s.feedback.accepted||!s.feedback.started||
         s.identity.source!=MotionCommandSource::NC_MEMORY||s.identity.epoch!=s.epoch||
         s.identity.sourceBlockId!=static_cast<MotionSourceBlockId>(s.pc)||s.feedback.session!=s.session||
         s.feedback.cycle.session!=s.session||!s.feedback.cycle.tick||s.feedback.cycle.holdActive||s.feedback.cycle.held||
@@ -1157,6 +1180,18 @@ bool NCManager::IsCompletedEDMProcessPathTerminalAllowedSameThread(const NCBlock
         !MotionG76SphereMachiningTime::TerminalQualified(s.feedback.cycle,s.completionViewRequest)))return false;
     if(s.sourceG==76&&!IsG76OrbitFeedCurrentSameThread())return false;
     if(s.sourceG==76&&!G76QuadrantSourceMatchesGeometry(s.pathSource,s.request.geometry))return false;
+    if(ballScan){
+        const auto* parent=GetBaseProgramCache().TryGetLine(s.pc);
+        NCG76SphereSource::Words words{};
+        if(!parent||parent->sourceLineNumber!=s.line||s.timeTelemetryCleared||
+           !SameNCTranslationSnapshot(s.frame,s.request.geometry.frame.translation)||
+           NCG76SphereSource::Decode(parent->parsedBlock,s.prepared.inheritedBSource,words,s.request.physicalZManual)!=
+                NCG76SphereSource::Status::Ok||!SameLiteral(words.authored,s.pathSource)||
+           !BallTargetMatches(words,s.request.geometry)||words.requestedB!=s.request.retreatMode||
+           NCG76BallScanPolicy::TopDown(words.authored)!=s.request.ballTopDown||
+           s.prepared.requestedB!=s.request.retreatMode||
+           words.explicitB!=s.prepared.explicitB||words.inheritedB!=s.prepared.inheritedB)return false;
+    }
     if(s.request.orbitInspectionRounds){
         const auto* parent=GetBaseProgramCache().TryGetLine(s.pc);std::uint32_t rounds=0U;
         if(!parent||parent->sourceLineNumber!=s.line||!SameLiteral(s.orbitCompletionSource,s.pathSource)||
@@ -1292,7 +1327,8 @@ bool NCManager::ValidateG76SphereBlockSameThread(const NCBlock& block,int pc,int
         return true;
     }
     NCG76SphereSource::Words words{};
-    const auto status=source?NCG76SphereSource::Decode(source->parsedBlock,CaptureG76SphereModalBSameThread(),words,physicalGap):
+    const auto modal=CaptureG76SphereModalBSameThread();
+    const auto status=source?NCG76SphereSource::Decode(source->parsedBlock,modal,words,physicalGap):
         NCG76SphereSource::Status::InvalidSource;
     bool valid=source&&(!line||source->sourceLineNumber==line)&&status==NCG76SphereSource::Status::Ok&&
         IsG76SphereBlock(block)&&block.hasG&&block.gCount==1&&block.gCode==76&&block.gCodes[0]==76&&
@@ -1309,18 +1345,22 @@ bool NCManager::ValidateG76SphereBlockSameThread(const NCBlock& block,int pc,int
         else if(status==NCG76SphereSource::Status::UnresolvedModalB)sourceAlarm=AlarmManager::EDM_ADMIT_B_INHERIT;
         else if(status==NCG76SphereSource::Status::UnsupportedBlock)sourceAlarm=AlarmManager::EDM_ADMIT_SOURCE_WORDS;
         else if(status==NCG76SphereSource::Status::InvalidScalar&&!(block.val('R')>0.0))sourceAlarm=AlarmManager::EDM_ADMIT_R_INVALID;
-        else if(status==NCG76SphereSource::Status::InvalidScalar&&!(block.val('K')>0.0))sourceAlarm=AlarmManager::EDM_ADMIT_P50_STEP;
+        else if(status==NCG76SphereSource::Status::InvalidScalar&&!NCG76Mode::IsBallRadialLiteral(block.val('P'))&&
+                !(block.val('K')>0.0))sourceAlarm=AlarmManager::EDM_ADMIT_P50_STEP;
         else if(status==NCG76SphereSource::Status::InvalidScalar)sourceAlarm=AlarmManager::EDM_ADMIT_F_INVALID;
         else if(status==NCG76SphereSource::Status::InvalidProcessOption||status==NCG76SphereSource::Status::InvalidSource){
             const double b=block.val('B');
-            const bool badB=block.has('B')&&(b<0.0||b>4.0||std::floor(b)!=b);
+            const bool invalidBallB=NCG76SphereSource::IsBallScan(block)&&
+                (block.has('B')||NCG76SphereSource::ValidModalB(modal))&&
+                !NCG76Mode::BallRetreatAllowed(block.has('B')?b:modal.value);
+            const bool badB=invalidBallB||(block.has('B')&&(b<0.0||b>4.0||std::floor(b)!=b));
             sourceAlarm=EDMAdmissionSourceAlarm::Rejected(source->parsedBlock,block,physicalGap,
                 badB?AlarmManager::EDM_ADMIT_B_INVALID:AlarmManager::EDM_ADMIT_LITERAL);
         }
         RejectG76SphereSameThread("G76_SOURCE",sourceAlarm,source?source->sourceLineNumber:line);return false;
     }
-    // A nonzero committed mode is never silently downgraded to B0. These
-    // modes select SIM-only E5 retreat paths; B1 remains unreleased for P50.
+    // A nonzero committed mode is never silently downgraded to B0.
+    // The ball scan decoder checks its own set; B1 remains unavailable for P50.
     if(!NCG76SphereRetreat::ValidMode(words.requestedB)){RejectG76SphereSameThread("P50_B_PROCESS_NOT_RELEASED",AlarmManager::EDM_ADMIT_B_INVALID,
         source->sourceLineNumber);return false;}
     if(m_g76Sphere->active){RejectG76SphereSameThread("P50_PARENT_STILL_ACTIVE",AlarmManager::EDM_ADMIT_PARENT_ACTIVE,
@@ -1467,7 +1507,7 @@ bool NCManager::PrepareG76SphereTranslationSameThread(const NCBlock& block)
     const bool processPath=NCFinishPolicy::IsProcessCode(block.gCode);
     const bool physicalZManual=EDM382::Current().enabled;
     const bool timedContour=NCG76TimedP11Source::IsOptIn(block,physicalZManual);
-    const bool sphericalSpiral=!processPath&&NCG76SphereSource::IsSphericalSpiral(block);
+    const bool ballScan=!processPath&&NCG76SphereSource::IsBallScan(block);
     if(!processPath&&!timedContour)PrintSphereMemoryStage("NC_PREPARE_ENTER",pc);
     if(processPath?!ValidateEDMProcessPathBlockSameThread(block,pc,source?source->sourceLineNumber:0):
         !ValidateG76SphereBlockSameThread(block,pc,source?source->sourceLineNumber:0))return false;
@@ -1510,7 +1550,7 @@ bool NCManager::PrepareG76SphereTranslationSameThread(const NCBlock& block)
     PublishCompletedMacroReceiptSameThread();
     s.pc=pc;s.line=source->sourceLineNumber;s.dispatch=m_currentExecutingBlockDispatchId;
     s.sourceG=processPath?block.gCode:76;
-    s.sourceP=processPath?0U:(timedContour||sphericalSpiral)?static_cast<unsigned>(block.val('P')):50U;s.pathSource=block;
+    s.sourceP=processPath?0U:(timedContour||ballScan)?static_cast<unsigned>(block.val('P')):50U;s.pathSource=block;
     const auto reject=[this](const char* reason,int alarm,int axis=-1){RejectG76SphereSameThread(reason,alarm,0,axis);return false;};
     if(!NCMachiningTimePolicy::Decode(source->parsedBlock,block,s.machiningTime,physicalZManual))
         return reject("MACHINING_TIME_LITERAL",AlarmManager::EDM_ADMIT_TIME_DH);
@@ -1735,22 +1775,27 @@ bool NCManager::PrepareG76SphereTranslationSameThread(const NCBlock& block)
         // Contours bind B to the same source that produced their native geometry.
         s.prepared.requestedB=words.requestedB;s.prepared.explicitB=words.explicitB;
         s.prepared.inheritedB=words.inheritedB;s.prepared.inheritedBSource=words.inheritedBSource;
-    }else if(sphericalSpiral){
+    }else if(ballScan){
         NCG76SphereSource::Words words{};
         if(NCG76SphereSource::Decode(source->parsedBlock,CaptureG76SphereModalBSameThread(),words,physicalZManual)!=
            NCG76SphereSource::Status::Ok||!SameLiteral(words.authored,block))
-            return reject("P51_SOURCE",AlarmManager::EDM_ADMIT_SOURCE_WORDS);
+            return reject("BALL_SCAN_SOURCE",AlarmManager::EDM_ADMIT_SOURCE_WORDS);
         NCG76SphereCoordinates::FrozenFrame pathFrame{};
         const auto status=NCG76SphereCoordinates::BuildFrame(s.frame,start,pathFrame,physicalZManual);
-        if(status!=NCG76SphereCoordinates::Status::Ok)return reject("P51_FRAME",ProcessFrameAlarm(status));
-        NCG76SphereCoordinates::Point8 authored{},pole{};
+        if(status!=NCG76SphereCoordinates::Status::Ok)return reject("BALL_SCAN_FRAME",ProcessFrameAlarm(status));
+        NCG76SphereCoordinates::Point8 authored{},target{};
         for(unsigned i=0U;i<3U;++i)authored[i]=words.authoredXYZ[i];
-        if(NCG76SphereCoordinates::MapCoordinatedPoint(pathFrame,authored,words.targetMask,pole)!=
-           NCG76SphereCoordinates::Status::Ok)return reject("P51_TARGET",AlarmManager::EDM_ADMIT_CONTOUR_DEPTH);
-        const double angle=block.has('A')?block.val('A'):90.0;
-        if(!NCG76SphereRuntimeGeometry::BuildSphericalSpiral(pathFrame,pole,words.radiusMm*pathFrame.nativeScale,
-           words.layerStepMm*pathFrame.nativeScale,angle,orbitFeedMmMin,s.request.geometry))
-            return reject("P51_CAP_GEOMETRY",AlarmManager::EDM_ADMIT_P50_GEOMETRY);
+        if(NCG76SphereCoordinates::MapCoordinatedPoint(pathFrame,authored,words.targetMask,target)!=
+           NCG76SphereCoordinates::Status::Ok)return reject("BALL_SCAN_TARGET",AlarmManager::EDM_ADMIT_CONTOUR_DEPTH);
+        const double radius=words.radiusMm*pathFrame.nativeScale;
+        const bool built=NCG76Mode::IsBallRadialLiteral(s.sourceP)?
+            NCG76SphereRuntimeGeometry::BuildBallRadial(s.sourceP,pathFrame,target,radius,words.angleDeg,
+                words.directions,orbitFeedMmMin,s.request.additionalUs!=0U||s.request.orbitInspectionRounds!=0U,s.request.geometry):
+            NCG76SphereRuntimeGeometry::BuildSphericalScan(s.sourceP,pathFrame,target,radius,
+                words.layerStepMm*pathFrame.nativeScale,words.angleDeg,orbitFeedMmMin,s.request.geometry);
+        if(!built||!BallTargetMatches(words,s.request.geometry))
+            return reject("BALL_SCAN_GEOMETRY",AlarmManager::EDM_ADMIT_P50_GEOMETRY);
+        s.request.ballTopDown=NCG76BallScanPolicy::TopDown(words.authored);
         s.prepared.authoredXYZMask=words.targetMask;
         s.prepared.requestedB=words.requestedB;
         s.prepared.explicitB=words.explicitB;
@@ -1820,7 +1865,7 @@ bool NCManager::PrepareG76SphereTranslationSameThread(const NCBlock& block)
         PrintSphereDeepFlushRejection(s.gapBinding,s.request.retreatMode,s.sourceG,s.sourceP);
         return reject("TYPED_DEEP_FLUSH_FIELD_INVALID",AlarmManager::EDM_ADMIT_DEEP_FIELD);
     }
-    if((processPath||timedContour||sphericalSpiral)&&(!s.path.valid||!s.gapBinding.ready||!s.gapBinding.config.enabled||
+    if((processPath||timedContour||ballScan)&&(!s.path.valid||!s.gapBinding.ready||!s.gapBinding.config.enabled||
         !s.gapBinding.config.signedMotionEnabled))
         return reject("PROCESS_PATH_REQUIRES_FROZEN_GAP_RECIPE",ProcessBindingAlarm(s.gapBinding.reason));
     // B2 needs a canonical same-parent station. B3/B4 also retain this
@@ -2203,9 +2248,11 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
     auto& s=*m_g76Sphere;
     const bool processPath=s.sourceG!=76;
     const bool timedContour=s.sourceG==76&&NCG76TimedP11Source::SupportedMode(static_cast<double>(s.sourceP));
+    const bool ballScan=s.sourceG==76&&NCG76Mode::IsBallScanLiteral(s.sourceP);
+    const bool ballSpiral=ballScan&&NCG76Mode::IsBallSpiralLiteral(s.sourceP);
     const auto currentModal=CaptureG76SphereModalBSameThread();
     const auto& inherited=s.prepared.inheritedBSource;
-    const bool processModalCurrent=(!processPath&&!timedContour&&s.sourceP!=51U)||s.prepared.explicitB||
+    const bool processModalCurrent=(!processPath&&!timedContour&&!NCG76Mode::IsBallScanLiteral(s.sourceP))||s.prepared.explicitB||
         (s.prepared.inheritedB?(NCG76SphereSource::ValidModalB(currentModal)&&
             currentModal.value==inherited.value&&currentModal.commit==inherited.commit&&
             NCG76SphereSource::SameModalBScope(currentModal.committed,inherited.committed)):
@@ -2239,6 +2286,13 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
         TimedP11SourceMatchesGeometry(currentContour,currentTime,s.request.geometry,s.request.feedMmMin,
             m_edmProcessProfile.vectorAxialLayerStepMm)&&
         s.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour);
+    NCG76SphereSource::Words currentBall{};
+    const bool ballCurrent=!ballScan||(finishSource&&
+        NCG76SphereSource::Decode(finishSource->parsedBlock,currentModal,currentBall,s.request.physicalZManual)==
+            NCG76SphereSource::Status::Ok&&SameLiteral(currentBall.authored,block)&&
+        SameNCTranslationSnapshot(s.frame,s.request.geometry.frame.translation)&&
+        BallTargetMatches(currentBall,s.request.geometry)&&currentBall.requestedB==s.request.retreatMode&&
+        NCG76BallScanPolicy::TopDown(currentBall.authored)==s.request.ballTopDown);
     const bool quadrantsCurrent=processPath||G76QuadrantSourceMatchesGeometry(block,s.request.geometry);
     int submitAlarm=AlarmManager::NONE;
     if(s.pc!=GetActiveDispatchPC())submitAlarm=AlarmManager::EDM_ADMIT_SUBMIT_PC;
@@ -2249,7 +2303,7 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
     else if(s.sourceG==33&&(!SameNCTranslationSnapshot(s.frame,s.request.geometry.frame.translation)||
             !NCG33Helix::Matches(block,s.request.geometry)))submitAlarm=AlarmManager::EDM_ADMIT_SUBMIT_SOURCE;
     else if(!processFeedCurrent)submitAlarm=AlarmManager::EDM_ADMIT_SUBMIT_FEED;
-    else if(!contourCurrent)submitAlarm=AlarmManager::EDM_ADMIT_SUBMIT_CONTOUR;
+    else if(!contourCurrent||!ballCurrent)submitAlarm=AlarmManager::EDM_ADMIT_SUBMIT_CONTOUR;
     else if(!quadrantsCurrent)submitAlarm=AlarmManager::EDM_ADMIT_SCOPE_QUADRANT;
     else if(!finishCurrent)submitAlarm=AlarmManager::EDM_ADMIT_SUBMIT_FINISH;
     else if(!timeCurrent)submitAlarm=AlarmManager::EDM_ADMIT_SUBMIT_TIME;
@@ -2373,13 +2427,56 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
     }
     const char* orbitFeedSource=s.pathSource.has('F')?"CURRENT_BLOCK_CAP":"MACHINING_PARAMETERS";
     const double orbitFcapMmMin=s.request.physicalZManual?s.request.nominalFeedCapMmMin:s.request.feedMmMin;
-    if(s.sourceP==51U){
+    if(ballSpiral){
         const auto& curve=s.request.geometry.sphericalSpiral;
-        PrintParent(76,51U,"event=SPHERICAL_SPIRAL_CONFIG session=%llu radiusMm=%.9f maxPitchMm=%.9f angleDeg=%.9f growthMm=%.9f fullPathMm=%.9f B=2 L=%u discharge=0\n",
+        PrintParent(76,s.sourceP,"event=SPHERICAL_SPIRAL_CONFIG session=%llu radiusMm=%.9f maxPitchMm=%.9f angleDeg=%.9f growthMm=%.9f fullPathMm=%.9f B=%u L=%u discharge=0\n",
             static_cast<unsigned long long>(s.session),curve.radiusMm,curve.maxPitchMm,curve.polarAngleDeg,
-            NCG76P51::GrowthLength(curve),NCG76P51::Length(curve),static_cast<unsigned>(s.request.orbitInspectionRounds));
+            NCG76P51::GrowthLength(curve),NCG76P51::Length(curve),s.request.retreatMode,
+            static_cast<unsigned>(s.request.orbitInspectionRounds));
     }
-    const bool zeroDepth=timedContour&&NCG76OrbitContour::IsZeroDepthExpansion(s.request.geometry);
+    const auto& orbitGeometry=s.request.geometry;
+    const bool zeroDepth=timedContour&&NCG76OrbitContour::IsZeroDepthExpansion(orbitGeometry);
+    const unsigned nominalLegs=timedContour?NCG76OrbitContour::NominalLegCountFor(orbitGeometry):0U;
+    unsigned curveSpans=0U,firstCurveLayer=0U;
+    double curveLength=0.0;
+    const bool polygonGrowth=timedContour&&NCG76OrbitContour::HasGrowingPolygon(orbitGeometry);
+    if(timedContour&&(polygonGrowth||s.sourceP==1U||s.sourceP==11U||s.sourceP==21U)){
+        for(unsigned layer=0U;layer<nominalLegs;++layer){
+            if(!NCG76OrbitContour::IsGrowthCurveLeg(orbitGeometry,layer))continue;
+            if(curveSpans==0U)firstCurveLayer=layer;
+            ++curveSpans;
+            curveLength+=NCG76OrbitContour::GrowthCurveLength(orbitGeometry,layer);
+        }
+    }
+    const bool p21Spiral=s.sourceP==21U&&curveSpans!=0U;
+    const char* growthInterpolation=curveSpans==0U?nullptr:polygonGrowth?"QUADRATIC_SIDES":
+        s.sourceP==1U?"P01_CIRCULAR_HELIX":s.sourceP==11U?"P11_CONICAL_SPIRAL":"P21_PLANAR_SPIRAL";
+    if(p21Spiral)
+        PrintParent(s.sourceG,s.sourceP,"event=P21_GROWTH_CONFIG session=%llu interpolation=SPIRAL depthMode=%s layer=%u growthMm=%.9f nominalLegs=%u spans=%u discharge=0\n",
+            static_cast<unsigned long long>(s.session),zeroDepth?"ZERO":"AFTER_DEPTH",
+            firstCurveLayer,curveLength,nominalLegs,curveSpans);
+    if(s.sourceG==76&&s.request.retreatMode==2U){
+        if(timedContour){
+            const char* interpolation=growthInterpolation?growthInterpolation:
+                NCG76OrbitContour::IsRadial(orbitGeometry)?"RADIAL_SPOKES":
+                NCG76Mode::HasFixedStraightSides(s.sourceP)?"STRAIGHT_SIDES":"SAMPLED_CONTOUR";
+            PrintParent(s.sourceG,s.sourceP,"event=B2_INTERPOLATION session=%llu P=%u mask=%u path=%s nominalLegs=%u curveSpans=%u curveMm=%.9f discharge=0\n",
+                static_cast<unsigned long long>(s.session),s.sourceP,static_cast<unsigned>(orbitGeometry.quadrantMask),
+                interpolation,nominalLegs,curveSpans,curveLength);
+        }else if(s.sourceP==50U){
+            PrintParent(76,50U,"event=B2_INTERPOLATION session=%llu mask=%u path=LAYERED_CIRCLES layers=%u discharge=0\n",
+                static_cast<unsigned long long>(s.session),static_cast<unsigned>(orbitGeometry.quadrantMask),
+                orbitGeometry.circleLayerCount);
+        }else if(ballSpiral){
+            PrintParent(76,s.sourceP,"event=B2_INTERPOLATION session=%llu path=%s curveMm=%.9f discharge=0\n",
+                static_cast<unsigned long long>(s.session),s.sourceP==53U?"CONVEX_SPHERICAL_SPIRAL":"SPHERICAL_SPIRAL",
+                NCG76P51::Length(orbitGeometry.sphericalSpiral));
+        }else if(ballScan){
+            PrintParent(76,s.sourceP,"event=B2_INTERPOLATION session=%llu path=%s directionCount=%u angleDeg=%.9f discharge=0\n",
+                static_cast<unsigned long long>(s.session),s.sourceP==52U?"SPHERICAL_MERIDIANS":"SPHERICAL_STRAIGHT_VECTORS",
+                NCG76OrbitContour::RadialDirectionCount(orbitGeometry),orbitGeometry.orbit.source.shapeAngleDeg);
+        }
+    }
     const char* orbitPlane=zeroDepth?"EXPANSION_AXIS_NORMAL":
         timedContour&&!s.request.geometry.orbit.source.targetAxis?"PROGRAM_XY":"TARGET_NORMAL";
     if(!processPath)PrintParent(s.sourceG,s.sourceP,"event=FEED_POLICY session=%llu Fmode=%s nominalFcapMmMin=%.9f motionCeilingMmMin=%.9f modalFRead=0 flushIndependent=1 discharge=0\n",
@@ -2389,7 +2486,8 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
         s.pathSource.has('J')?static_cast<unsigned>(s.pathSource.val('J')):0U,
         s.pathSource.has('J')?1U:0U,static_cast<unsigned>(s.request.geometry.quadrantMask),
         orbitPlane,
-        s.sourceP==50U?"NOT_APPLICABLE_K_IS_LAYER_STEP":s.sourceP==51U?"NOT_APPLICABLE_K_IS_SURFACE_PITCH":"K_ONLY",
+        s.sourceP==50U?"NOT_APPLICABLE_K_IS_LAYER_STEP":ballSpiral?"NOT_APPLICABLE_K_IS_SURFACE_PITCH":
+            ballScan?"NOT_APPLICABLE_Q_IS_DIRECTION_COUNT":"K_ONLY",
         s.request.geometry.quadrantMask==NCG76QuadrantPolicy::FullMask?"FULL":"SELECTED",
         s.request.physicalZManual?"PHYSICAL_AD":"SOFTWARE_SIMULATION");
     if(s.request.physicalZManual)RtPrintf("[EDM384] event=BEGIN session=%llu E=%u source=PHYSICAL_AD axisMask=%u motion=COORDINATED_NATIVE B=%u parameterFeeds=%s Fmode=%s E5=%.6f E6=%.6f E7=%.6f E8=%.6f E9=%.6f maxFeedMmMin=%.6f maxRetreatMmMin=%.6f flushAccSeconds=%.6f flushDecSeconds=%.6f generatorControl=EXTERNAL softwareS92=0 softwareS93=0 externalPowerOff=UNCONFIRMED\n",
@@ -2497,48 +2595,51 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
             s.request.geometry.radiusMm,orbitFcapMmMin,s.request.retreatMode,s.prepared.inheritedB?1U:0U,
             NCG76OrbitContour::NominalLegCountFor(s.request.geometry),NCG76Mode::ShapeName(s.sourceP),
             orbitPlane);
-        else if(NCG76Mode::IsFixedRadius(s.sourceP))PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=%u Q=%u geometry=ORBIT_CONTOUR nativeR=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=26 path=FIXED_RADIUS_ADVANCE shape=%s plane=TARGET_NORMAL additional=TERMINAL_FULL_CONTOUR completion=SOURCE_L directionalClipping=0 depthReplay=0 discharge=0\n",
+        else if(NCG76Mode::IsFixedRadius(s.sourceP))PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=%u Q=%u geometry=ORBIT_CONTOUR nativeR=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=%u path=FIXED_RADIUS_ADVANCE shape=%s plane=TARGET_NORMAL additional=TERMINAL_FULL_CONTOUR completion=SOURCE_L directionalClipping=0 depthReplay=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pc,s.sourceP,s.request.geometry.orbit.source.polygonSides,
-            s.request.geometry.radiusMm,orbitFcapMmMin,s.request.retreatMode,s.prepared.inheritedB?1U:0U,
+            s.request.geometry.radiusMm,orbitFcapMmMin,s.request.retreatMode,s.prepared.inheritedB?1U:0U,nominalLegs,
             NCG76Mode::ShapeName(s.sourceP));
-        else if(s.sourceP==26U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=26 Q=%u geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=26 path=APPROACH_THEN_FIXED_PLANE_GROW additional=TERMINAL_POLYGON sideLegs=%u corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
+        else if(s.sourceP==26U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=26 Q=%u geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=%u path=APPROACH_THEN_FIXED_PLANE_GROW additional=TERMINAL_POLYGON sideLegs=%u corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pc,s.request.geometry.orbit.source.polygonSides,s.request.geometry.radiusMm,
             s.pathSource.has('K')?s.pathSource.val('K'):0.0,orbitFcapMmMin,
-            s.request.retreatMode,s.prepared.inheritedB?1U:0U,s.request.geometry.orbit.source.polygonSides);
-        else if(s.sourceP==23U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=23 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=26 path=APPROACH_THEN_FIXED_PLANE_GROW additional=TERMINAL_DIAMOND sideLegs=4 corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
+            s.request.retreatMode,s.prepared.inheritedB?1U:0U,nominalLegs,s.request.geometry.orbit.source.polygonSides);
+        else if(s.sourceP==23U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=23 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=%u path=APPROACH_THEN_FIXED_PLANE_GROW additional=TERMINAL_DIAMOND sideLegs=4 corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pc,s.request.geometry.radiusMm,
             s.pathSource.has('K')?s.pathSource.val('K'):0.0,orbitFcapMmMin,
-            s.request.retreatMode,s.prepared.inheritedB?1U:0U);
-        else if(s.sourceP==22U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=22 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=26 path=APPROACH_THEN_FIXED_PLANE_GROW additional=TERMINAL_SQUARE sideLegs=4 corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
+            s.request.retreatMode,s.prepared.inheritedB?1U:0U,nominalLegs);
+        else if(s.sourceP==22U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=22 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=%u path=APPROACH_THEN_FIXED_PLANE_GROW additional=TERMINAL_SQUARE sideLegs=4 corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pc,s.request.geometry.radiusMm,
             s.pathSource.has('K')?s.pathSource.val('K'):0.0,orbitFcapMmMin,
-            s.request.retreatMode,s.prepared.inheritedB?1U:0U);
-        else if(s.sourceP==21U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=21 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=26 path=APPROACH_THEN_FIXED_PLANE_GROW additional=TERMINAL_ANALYTIC_CIRCLE plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
+            s.request.retreatMode,s.prepared.inheritedB?1U:0U,nominalLegs);
+        else if(s.sourceP==21U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=21 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=%u path=APPROACH_THEN_FIXED_PLANE_GROW additional=TERMINAL_ANALYTIC_CIRCLE plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pc,s.request.geometry.radiusMm,
             s.pathSource.has('K')?s.pathSource.val('K'):0.0,orbitFcapMmMin,
-            s.request.retreatMode,s.prepared.inheritedB?1U:0U);
-        else if(s.sourceP==16U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=16 Q=%u geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=25 additional=TERMINAL_POLYGON sideLegs=%u corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
+            s.request.retreatMode,s.prepared.inheritedB?1U:0U,
+            NCG76OrbitContour::NominalLegCountFor(s.request.geometry));
+        else if(s.sourceP==16U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=16 Q=%u geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=%u additional=TERMINAL_POLYGON sideLegs=%u corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pc,s.request.geometry.orbit.source.polygonSides,s.request.geometry.radiusMm,
             s.pathSource.has('K')?s.pathSource.val('K'):0.0,orbitFcapMmMin,
-            s.request.retreatMode,s.prepared.inheritedB?1U:0U,s.request.geometry.orbit.source.polygonSides);
-        else if(s.sourceP==13U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=13 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=25 additional=TERMINAL_DIAMOND sideLegs=4 corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
+            s.request.retreatMode,s.prepared.inheritedB?1U:0U,nominalLegs,s.request.geometry.orbit.source.polygonSides);
+        else if(s.sourceP==13U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=13 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=%u additional=TERMINAL_DIAMOND sideLegs=4 corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pc,s.request.geometry.radiusMm,
             s.pathSource.has('K')?s.pathSource.val('K'):0.0,orbitFcapMmMin,
-            s.request.retreatMode,s.prepared.inheritedB?1U:0U);
-        else if(s.sourceP==12U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=12 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=25 additional=TERMINAL_SQUARE sideLegs=4 corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
+            s.request.retreatMode,s.prepared.inheritedB?1U:0U,nominalLegs);
+        else if(s.sourceP==12U)PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=12 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=%u additional=TERMINAL_SQUARE sideLegs=4 corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pc,s.request.geometry.radiusMm,
             s.pathSource.has('K')?s.pathSource.val('K'):0.0,orbitFcapMmMin,
-            s.request.retreatMode,s.prepared.inheritedB?1U:0U);
+            s.request.retreatMode,s.prepared.inheritedB?1U:0U,nominalLegs);
         else
-        PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=11 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=25 additional=TERMINAL_ANALYTIC_CIRCLE plane=%s depthGrowReplay=0 discharge=0\n",
+        PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d P=11 geometry=ORBIT_CONTOUR nativeR=%.9f contourAngleDeg=%.9f F=%.9f B=%u inheritedB=%u nominalLegs=%u additional=TERMINAL_ANALYTIC_CIRCLE plane=%s depthGrowReplay=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pc,s.request.geometry.radiusMm,
             s.pathSource.has('K')?s.pathSource.val('K'):0.0,orbitFcapMmMin,
-            s.request.retreatMode,s.prepared.inheritedB?1U:0U,orbitPlane);
+            s.request.retreatMode,s.prepared.inheritedB?1U:0U,nominalLegs,orbitPlane);
         PrintParent(s.sourceG,s.sourceP,"event=PROCESS_PATH session=%llu valid=%u pathMm=%.9f kind=ORBIT_CONTOUR gap=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.path.valid?1U:0U,s.path.totalLengthMm);
-    }else if(s.sourceP==51U){
-        PrintParent(76,51U,"event=BEGIN session=%llu pc=%d B=2 inheritedB=%u path=AXIAL_LEAD_SPIRAL_RIM_REVERSE pathMm=%.9f discharge=0\n",
-            static_cast<unsigned long long>(s.session),s.pc,s.prepared.inheritedB?1U:0U,s.path.totalLengthMm);
+    }else if(ballScan){
+        PrintParent(76,s.sourceP,"event=BEGIN session=%llu pc=%d B=%u inheritedB=%u target=%s path=%s topDownFinish=%u pathMm=%.9f discharge=0\n",
+            static_cast<unsigned long long>(s.session),s.pc,s.request.retreatMode,s.prepared.inheritedB?1U:0U,
+            s.sourceP==54U?"HUB":"POLE",ballSpiral?"AXIAL_LEAD_SPIRAL_RIM_REVERSE":"AXIAL_LEAD_RADIAL_RETURN",
+            s.request.ballTopDown?1U:0U,s.path.totalLengthMm);
     }else{
         PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d layers=%u R=%.9f K=%.9f F=%.9f B=%u inheritedB=%u radiusLaw=R_MINUS_DEPTH contour=%s discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pc,s.request.geometry.circleLayerCount,
@@ -2549,16 +2650,23 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
             s.request.geometry.radiusMm,s.request.geometry.layerStepMm);
     }
     const unsigned routeMode=NCG76SphereCycle::EffectiveFlushRouteMode(s.request);
+    const bool ballCenterFlush=ballScan&&s.request.retreatMode>=3U;
+    const bool layeredFlush=NCG76SphereRetreat::LayeredSphereWash(s.request.geometry,s.request.retreatMode);
+    const bool centerRouteAvailable=s.sourceG==76&&
+        ((s.request.retreatMode==2U&&NCG76CenterB2Route::SupportsBallArm(s.request.geometry))||
+         (s.sourceP==50U&&(s.request.retreatMode==2U||layeredFlush)));
     const bool radialRoute=NCG76OrbitContour::IsRadial(s.request.geometry)&&(routeMode==3U||routeMode==4U);
     const bool retainedFlush=s.request.physicalZManual&&s.request.retreatMode==2U;
-    const char* route=retainedFlush?(radialRoute?"CURRENT_SPOKE_AXIS_THEN_HISTORY":"VISITED_PATH_THEN_HISTORY"):
+    const char* route=ballCenterFlush?(s.request.retreatMode==3U?"BALL_POLE_HUB_THEN_AXIS":"BALL_DISTANCE_FROM_CUT"):
+        centerRouteAvailable?"VERIFIED_CENTER_OR_ORIGINAL_PATH":
+        retainedFlush?(radialRoute?"CURRENT_SPOKE_AXIS_THEN_HISTORY":"VISITED_PATH_THEN_HISTORY"):
         radialRoute?"RADIAL_HUB_THEN_AXIS":routeMode==2U?(zeroDepth?"VISITED_PLANAR_PATH":"SAME_PARENT_PATH"):routeMode==3U?
         (processPath?"CENTERLINE_AXIS_COALESCED":"CENTER_THEN_AXIS"):routeMode==4U?
         (processPath?"CENTERLINE_DIAGONAL_COALESCED":"DIAGONAL_CENTER_THEN_AXIS"):routeMode==1U?
         "MACHINE_POSITIVE_Z":(processPath||timedContour)?"OPPOSITE_STOPPED_TANGENT":"OPPOSITE_NATIVE_CUT_AXIS";
     if(s.sourceG==76&&s.request.physicalZManual){
         const auto& geometry=s.request.geometry;
-        if(routeMode>=3U){
+        if(routeMode>=3U||ballCenterFlush||centerRouteAvailable){
             auto axis=geometry.axis;
             if(!timedContour||NCG76OrbitContour::CenterFlushAxis(geometry,axis))
                 PrintParent(s.sourceG,s.sourceP,"event=FLUSH_AXIS session=%llu B=%u routeB=%u plane=%s liftUnitX=%.9f liftUnitY=%.9f liftUnitZ=%.9f frame=MCS discharge=0\n",
@@ -2586,7 +2694,7 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
             NCG76OrbitContour::TaperAngleDeg(geometry),geometry.orbit.taperMode?"ORBIT_PLANE":"R_AND_DEPTH",
             geometry.orbit.source.radiusMm,geometry.radiusMm,NCG76OrbitContour::TaperAxialDepth(geometry),NCG76OrbitContour::TaperLeadDepth(geometry),
             NCG76OrbitContour::TaperGrowDepth(geometry),NCG76OrbitContour::NominalLegCountFor(geometry),
-            NCG76OrbitContour::IsSpiralLeg(geometry,NCG76OrbitContour::HasTaperLead(geometry)?1U:0U)?"SPIRAL":"SEGMENTED",
+            polygonGrowth?"QUADRATIC":curveSpans!=0U?"SPIRAL":"SEGMENTED",
             coneStartValid?1U:0U,coneStart[0],coneStart[1],coneStart[2],
             s.pathSource.has('I')?1U:0U,s.pathSource.has('A')?1U:0U,
             s.request.physicalZManual?"PHYSICAL_AD":"SOFTWARE_SIMULATION");
@@ -2597,7 +2705,7 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
         PrintParent(s.sourceG,s.sourceP,"event=TIME_CONFIG session=%llu totalLimitUs=%llu additionalUs=%llu scope=THIS_PARENT H=VALID_PROCESS_TIME HOLD=PAUSED timeLimit=NORMAL_COMPLETION G76=%s discharge=0\n",
             static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(s.request.totalLimitUs),
             static_cast<unsigned long long>(s.request.additionalUs),
-            s.sourceP==51U?"VISITED_CURVE_TO_POLE":"CURRENT_CENTER");
+            ballSpiral||s.sourceP==52U?"VISITED_CURVE_TO_POLE":"CURRENT_CENTER");
     if(s.sourceG==76)
         PrintParent(s.sourceG,s.sourceP,"event=ORBIT_COMPLETION_CONFIG build=EDM355 session=%llu lSource=%s requiredPasses=%u enabled=%u targetPercent=%.6f field=%u source=%s order=NOMINAL_H_INSPECTION pass=CONSECUTIVE_FULL_SWEEPS retryLimit=%u retries=ADDITIONAL_FAILED_SWEEPS zero=UNLIMITED discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pathSource.has('L')?"EXPLICIT":"DEFAULT",
@@ -2667,7 +2775,16 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
         s.request.physicalZManual?"PHYSICAL_MOTION_CONFIG":"SIM_MOTION_CONFIG",
         static_cast<unsigned long long>(s.session),binding.ready&&config.signedMotionEnabled?1U:0U,
         processPath?"SOURCE_AND_RELEASED_PREDECESSOR_B2":"PREVIOUS_COMPLETED_LEG",1U,
-        processPath?"SOURCE_FORWARD":s.sourceP==51U?"AXIAL_LEAD_SPIRAL_RIM":zeroDepth?"ZERO_DEPTH_EXPANSION":NCG76OrbitContour::IsRadial(s.request.geometry)?"RADIAL_SPOKES":s.request.geometry.quadrantMask!=NCG76QuadrantPolicy::FullMask?"SELECTED_QUADRANT_PATH":NCG76OrbitContour::IsAngleTaperContour(s.request.geometry)?"ANGLE_TAPER_CENTER_LEAD_AND_GROW":timedContour?(NCG76Mode::IsFixedRadius(s.sourceP)?"P01_P07_26_FIXED_RADIUS_LEGS":s.sourceP==26U?"P26_26_EXACT_STOP_LEGS":s.sourceP==23U?"P23_26_EXACT_STOP_LEGS":s.sourceP==22U?"P22_26_EXACT_STOP_LEGS":s.sourceP==21U?"P21_26_EXACT_STOP_LEGS":s.sourceP==16U?"P16_25_EXACT_STOP_LEGS":s.sourceP==13U?"P13_25_EXACT_STOP_LEGS":s.sourceP==12U?"P12_25_EXACT_STOP_LEGS":"P11_25_EXACT_STOP_LEGS"):"INITIAL_DEPTH_CIRCLE_ENTRY_ORBIT",
+        processPath?"SOURCE_FORWARD":ballSpiral?"AXIAL_LEAD_SPIRAL_RIM":
+            growthInterpolation?growthInterpolation:zeroDepth?"ZERO_DEPTH_EXPANSION":
+            NCG76OrbitContour::IsRadial(s.request.geometry)?"RADIAL_SPOKES":
+            s.request.geometry.quadrantMask!=NCG76QuadrantPolicy::FullMask?"SELECTED_QUADRANT_PATH":
+            NCG76OrbitContour::IsAngleTaperContour(s.request.geometry)?"ANGLE_TAPER_CENTER_LEAD_AND_GROW":
+            timedContour?(NCG76Mode::HasFixedStraightSides(s.sourceP)?"FIXED_RADIUS_STRAIGHT_SIDES":
+                s.sourceP==26U?"P26_26_EXACT_STOP_LEGS":s.sourceP==23U?"P23_26_EXACT_STOP_LEGS":
+                s.sourceP==22U?"P22_26_EXACT_STOP_LEGS":s.sourceP==21U?"P21_26_EXACT_STOP_LEGS":
+                s.sourceP==16U?"P16_25_EXACT_STOP_LEGS":s.sourceP==13U?"P13_25_EXACT_STOP_LEGS":
+                s.sourceP==12U?"P12_25_EXACT_STOP_LEGS":"P11_25_EXACT_STOP_LEGS"):"INITIAL_DEPTH_CIRCLE_ENTRY_ORBIT",
         s.request.physicalZManual?"PHYSICAL_AD":"SOFTWARE_SIMULATION",
         s.request.physicalZManual?static_cast<unsigned>(m_edmGapChannel.GetProfile().adIndex):0U);
     TraceG76SphereStartupSameThread(49U,"RECIPE_LOGS_DONE");
@@ -2675,9 +2792,10 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
     const bool flushReady=NCG76SphereGapProcess::BuildFlushConfig(config,s.request.feedMmMin,flush)&&flush.enabled;
     PrintParent(s.sourceG,s.sourceP,"event=FLUSH_CONFIG session=%llu enabled=%u B=%u routeB=%u route=%s quadrantB0Policy=%s heightMm=%.6f feedMmMin=%.6f zeroSamples=%u historyShort=%s previousParentLimit=%u source=%s discharge=0\n",
         static_cast<unsigned long long>(s.session),flushReady?1U:0U,s.request.retreatMode,routeMode,route,
-        routeMode==s.request.retreatMode?"NOT_APPLICABLE":radialRoute?"RADIAL_HUB_THEN_AXIS":"CENTER_AXIS_TO_PRESERVE_SELECTION",
+        ballCenterFlush||layeredFlush||routeMode==s.request.retreatMode?"NOT_APPLICABLE":radialRoute?"RADIAL_HUB_THEN_AXIS":"CENTER_AXIS_TO_PRESERVE_SELECTION",
         flushReady?flush.heightMm:0.0,flushReady?flush.feedMmMin:0.0,s.request.settleSamples,
-        retainedFlush?"CLAMP_TO_AVAILABLE":routeMode==2U?(zeroDepth?"CLAMP_TO_VISITED":"DEFER"):"NOT_APPLICABLE",
+        ballCenterFlush||layeredFlush?"CLAMP_TO_VISITED_SAME_BLOCK":retainedFlush?"CLAMP_TO_AVAILABLE":
+            routeMode==2U?(zeroDepth?"CLAMP_TO_VISITED":"DEFER"):"NOT_APPLICABLE",
         retainedFlush?NCHoldPolicy::MaximumPreviousParents:0U,s.request.physicalZManual?"PHYSICAL_AD":"SOFTWARE_SIMULATION");
     TraceG76SphereStartupSameThread(50U,"FLUSH_LOG_DONE");
     if(s.request.physicalZManual)PrintParent(s.sourceG,s.sourceP,"event=SHORT_RETREAT_BOUNDARY_CONFIG session=%llu enabled=%u timeoutMs=%u scope=QUALIFIED_SHORT_AT_EXHAUSTED_RETREAT HOLD=RESET_COUNTER source=PHYSICAL_AD discharge=0\n",
@@ -3177,7 +3295,10 @@ void NCManager::ServiceG76SphereSameThread()
     const auto& cycle=observed.cycle;
     const auto& probe=observed.processShadow;
     const auto routeMode=NCG76SphereCycle::EffectiveFlushRouteMode(s.request);
-    const char* strokePolicy=s.request.physicalZManual&&s.request.retreatMode==2U?"CLAMP_TO_VISITED_PATH":
+    const bool ballCenterFlush=s.sourceG==76&&NCG76Mode::IsBallScanLiteral(s.sourceP)&&s.request.retreatMode>=3U;
+    const char* strokePolicy=cycle.flushCenterRoute?(s.request.retreatMode==4U?"E6_ALONG_VERIFIED_PATH":"E6_FROM_VERIFIED_CENTER"):
+        ballCenterFlush?(s.request.retreatMode==3U?"E6_ALONG_VISITED_AXIS":"E6_ALONG_VISITED_PATH"):
+        s.request.physicalZManual&&s.request.retreatMode==2U?"CLAMP_TO_VISITED_PATH":
         observed.returnGapMachiningActive?"BOUNDED_EXISTING_RETURN_STROKE":s.request.physicalZManual?"LIMIT_AT_STOPPED_ANCHOR":
         routeMode==2U&&NCG76OrbitContour::IsZeroDepthExpansion(s.request.geometry)?"VISITED_PLANAR_PATH":"RECIPE_SELECTION";
     if(s.sourceG!=76&&observed.started&&cycle.session==s.session&&
@@ -3534,7 +3655,7 @@ bool NCManager::PollG76SphereSameThread()
         const bool lFulfilled=orbit?s.feedback.cycle.orbitQualifiedPasses==s.request.orbitInspectionRounds:
             s.feedback.cycle.finishVerifiedCount==s.finishRequiredCount;
         const bool atCenter=orbit&&!s.feedback.returnGapMachiningActive&&
-            (s.sourceP!=51U||s.endpoint==s.request.geometry.endMCS);
+            (!NCG76Mode::IsBallScanLiteral(s.sourceP)||s.endpoint==s.request.geometry.endMCS);
         PrintParent(s.sourceG,s.sourceP,"event=D_COMPLETE session=%llu totalElapsedUs=%llu totalLimitUs=%llu X=%.9f Y=%.9f Z=%.9f returnedCenter=%u returnGapEndpoint=%u endpointCommitted=1 Hfulfilled=%u Lfulfilled=%u alarm=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(s.feedback.cycle.totalElapsedUs),
             static_cast<unsigned long long>(s.request.totalLimitUs),s.endpoint[0],s.endpoint[1],s.endpoint[2],
@@ -3587,43 +3708,45 @@ bool NCManager::PollG76SphereSameThread()
             NCG76OrbitContour::NominalLegCountFor(s.request.geometry),NCG76OrbitContour::TaperAngleDeg(s.request.geometry),
             s.endpoint[0],s.endpoint[1],s.endpoint[2],static_cast<unsigned long long>(s.feedback.cycle.flushCount));
     }else if(NCG76Mode::IsFixedRadius(s.sourceP)){
-        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=%u Q=%u nominalLegs=26 X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_FULL_CONTOUR completion=SOURCE_L depthReplay=0 discharge=0\n",
+        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=%u Q=%u nominalLegs=%u X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_FULL_CONTOUR completion=SOURCE_L depthReplay=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.sourceP,s.request.geometry.orbit.source.polygonSides,
-            s.endpoint[0],s.endpoint[1],s.endpoint[2],
+            NCG76OrbitContour::NominalLegCountFor(s.request.geometry),s.endpoint[0],s.endpoint[1],s.endpoint[2],
             static_cast<unsigned long long>(s.feedback.cycle.flushCount));
     }else if(s.sourceP==26U){
-        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=26 Q=%u nominalLegs=26 X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_POLYGON sideLegs=%u corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
+        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=26 Q=%u nominalLegs=%u X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_POLYGON sideLegs=%u corner=EXACT_STOP plane=TARGET_NORMAL depthGrowReplay=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.request.geometry.orbit.source.polygonSides,
-            s.endpoint[0],s.endpoint[1],s.endpoint[2],static_cast<unsigned long long>(s.feedback.cycle.flushCount),
+            NCG76OrbitContour::NominalLegCountFor(s.request.geometry),s.endpoint[0],s.endpoint[1],s.endpoint[2],static_cast<unsigned long long>(s.feedback.cycle.flushCount),
             s.request.geometry.orbit.source.polygonSides);
     }else if(s.sourceP==23U){
-        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=23 nominalLegs=26 X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_DIAMOND sideLegs=4 corner=EXACT_STOP depthGrowReplay=0 discharge=0\n",
-            static_cast<unsigned long long>(s.session),s.endpoint[0],s.endpoint[1],s.endpoint[2],
+        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=23 nominalLegs=%u X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_DIAMOND sideLegs=4 corner=EXACT_STOP depthGrowReplay=0 discharge=0\n",
+            static_cast<unsigned long long>(s.session),NCG76OrbitContour::NominalLegCountFor(s.request.geometry),s.endpoint[0],s.endpoint[1],s.endpoint[2],
             static_cast<unsigned long long>(s.feedback.cycle.flushCount));
     }else if(s.sourceP==22U){
-        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=22 nominalLegs=26 X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_SQUARE sideLegs=4 corner=EXACT_STOP depthGrowReplay=0 discharge=0\n",
-            static_cast<unsigned long long>(s.session),s.endpoint[0],s.endpoint[1],s.endpoint[2],
+        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=22 nominalLegs=%u X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_SQUARE sideLegs=4 corner=EXACT_STOP depthGrowReplay=0 discharge=0\n",
+            static_cast<unsigned long long>(s.session),NCG76OrbitContour::NominalLegCountFor(s.request.geometry),s.endpoint[0],s.endpoint[1],s.endpoint[2],
             static_cast<unsigned long long>(s.feedback.cycle.flushCount));
     }else if(s.sourceP==21U){
-        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=21 nominalLegs=26 X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_ANALYTIC_CIRCLE depthGrowReplay=0 discharge=0\n",
-            static_cast<unsigned long long>(s.session),s.endpoint[0],s.endpoint[1],
+        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=21 nominalLegs=%u X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_ANALYTIC_CIRCLE depthGrowReplay=0 discharge=0\n",
+            static_cast<unsigned long long>(s.session),
+            NCG76OrbitContour::NominalLegCountFor(s.request.geometry),s.endpoint[0],s.endpoint[1],
             s.endpoint[2],static_cast<unsigned long long>(s.feedback.cycle.flushCount));
     }else if(s.sourceP==16U){
-        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=16 Q=%u nominalLegs=25 X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_POLYGON sideLegs=%u corner=EXACT_STOP discharge=0\n",
+        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=16 Q=%u nominalLegs=%u X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_POLYGON sideLegs=%u corner=EXACT_STOP discharge=0\n",
             static_cast<unsigned long long>(s.session),s.request.geometry.orbit.source.polygonSides,
-            s.endpoint[0],s.endpoint[1],s.endpoint[2],static_cast<unsigned long long>(s.feedback.cycle.flushCount),
+            NCG76OrbitContour::NominalLegCountFor(s.request.geometry),s.endpoint[0],s.endpoint[1],s.endpoint[2],static_cast<unsigned long long>(s.feedback.cycle.flushCount),
             s.request.geometry.orbit.source.polygonSides);
     }else if(s.sourceP==13U){
-        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=13 nominalLegs=25 X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_DIAMOND sideLegs=4 corner=EXACT_STOP discharge=0\n",
-            static_cast<unsigned long long>(s.session),s.endpoint[0],s.endpoint[1],s.endpoint[2],
+        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=13 nominalLegs=%u X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_DIAMOND sideLegs=4 corner=EXACT_STOP discharge=0\n",
+            static_cast<unsigned long long>(s.session),NCG76OrbitContour::NominalLegCountFor(s.request.geometry),s.endpoint[0],s.endpoint[1],s.endpoint[2],
             static_cast<unsigned long long>(s.feedback.cycle.flushCount));
     }else if(s.sourceP==12U){
-        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=12 nominalLegs=25 X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_SQUARE sideLegs=4 corner=EXACT_STOP discharge=0\n",
-            static_cast<unsigned long long>(s.session),s.endpoint[0],s.endpoint[1],s.endpoint[2],
+        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=12 nominalLegs=%u X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_SQUARE sideLegs=4 corner=EXACT_STOP discharge=0\n",
+            static_cast<unsigned long long>(s.session),NCG76OrbitContour::NominalLegCountFor(s.request.geometry),s.endpoint[0],s.endpoint[1],s.endpoint[2],
             static_cast<unsigned long long>(s.feedback.cycle.flushCount));
     }else if(s.sourceP==11U){
-        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=11 nominalLegs=25 X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_ANALYTIC_CIRCLE discharge=0\n",
-            static_cast<unsigned long long>(s.session),s.endpoint[0],s.endpoint[1],s.endpoint[2],
+        PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu P=11 nominalLegs=%u X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu additional=TERMINAL_ANALYTIC_CIRCLE discharge=0\n",
+            static_cast<unsigned long long>(s.session),NCG76OrbitContour::NominalLegCountFor(s.request.geometry),
+            s.endpoint[0],s.endpoint[1],s.endpoint[2],
             static_cast<unsigned long long>(s.feedback.cycle.flushCount));
     }else{
         PrintParent(s.sourceG,s.sourceP,"event=COMPLETE session=%llu layers=%u X=%.9f Y=%.9f Z=%.9f endpointCommitted=1 flushes=%llu discharge=0\n",

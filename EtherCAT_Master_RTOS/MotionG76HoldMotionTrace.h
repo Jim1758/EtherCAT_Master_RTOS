@@ -20,7 +20,7 @@ public:
         double lengthMm=0,positionMm=0,toleranceMm=0,speedLimitMmS=0,commandMmS=0;
         double trackingConfiguredMm=0,trackingWindowMm=0;
         double followingErrorMm=0,trackingLimitMmS=0,approachLimitMmS=-1,targetMmS=0;
-        bool circle=false,growth=false,returning=false,paceValid=false,atEnd=false;
+        bool circle=false,growth=false,polygonGrowth=false,meridian=false,returning=false,paceValid=false,atEnd=false;
         Phase phase=Phase::Move;
     };
     struct Record {
@@ -40,7 +40,9 @@ public:
         if(!session||!sample.hold||!sample.tick||!sample.nowUs)return;
         const bool same=leg_.legTick&&leg_.session==session&&
             leg_.sample.start==sample.start&&leg_.sample.end==sample.end&&
-            leg_.sample.circle==sample.circle&&leg_.sample.growth==sample.growth&&leg_.sample.returning==sample.returning;
+            leg_.sample.circle==sample.circle&&leg_.sample.growth==sample.growth&&
+            leg_.sample.polygonGrowth==sample.polygonGrowth&&leg_.sample.meridian==sample.meridian&&
+            leg_.sample.returning==sample.returning;
         if(sample.phase==Phase::Move&&(!same||settleSinceUs_)){
             Finish(sample.tick,sample.nowUs);
             leg_=Record{};

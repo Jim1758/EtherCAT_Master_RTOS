@@ -210,7 +210,7 @@ inline bool ResolveParameterMotionCeiling(const Config& c,double& ceiling) noexc
 inline bool ResolveOrbitMachiningCeiling(const Config& c, unsigned modeP, double& ceiling) noexcept
 {
     ceiling = 0.0;
-    if (!c.orbitFeedsEnabled || !Valid(c) || (modeP != 50U && modeP != 51U && !NCG76Mode::IsImplemented(modeP)))
+    if (!c.orbitFeedsEnabled || !Valid(c) || (modeP != 50U && !NCG76Mode::IsBallScanLiteral(modeP) && !NCG76Mode::IsImplemented(modeP)))
         return false;
     const double forward = c.curve.maxFeedMmPerMin;
     const double reverse = c.curve.maxRetreatMmPerMin;
@@ -221,7 +221,7 @@ inline bool ResolveOrbitMachiningCeiling(const Config& c, unsigned modeP, double
         if(maximum>NCG76Sphere::MaximumNativeFeedMmMin)return false;
         ceiling=maximum;
     }else{
-        const double legacyMaximum=(modeP==50U||modeP==51U)?100.0:NCG76::MaximumFeedMmMin;
+        const double legacyMaximum=(modeP==50U||NCG76Mode::IsBallScanLiteral(modeP))?100.0:NCG76::MaximumFeedMmMin;
         ceiling=(std::min)(legacyMaximum,maximum);
     }
     return true;
@@ -557,7 +557,7 @@ public:
     bool Begin(const Config& config,std::uint64_t session,const Continuation* continuation=nullptr,
         SimulationMode mode=SimulationMode::Wave,
         const NCG76SphereRuntimeGeometry::Geometry* polygonGeometry=nullptr,
-        const EDM88::SourceConfig* physicalSource=nullptr) noexcept
+        const EDM88::SourceConfig* physicalSource=nullptr,bool ballTopDown=false) noexcept
     {
         qualifier_.Cancel();active_=false;feedback_=Feedback{};work_=EDM130::WorkEvidence{};
         e5Gate_=EDM386E5::Gate{};transportPaused_=requalifying_=transportStationary_=transportFlushActive_=false; transportFlushSequence_=0ULL;
@@ -568,10 +568,10 @@ public:
         e5StartUs_=e5DueUs_=elapsedClockUs_=0ULL;holdRoundReset_=false;
         pendingLiveRecipeFlush_=false;pendingLiveRecipeConfig_=Config{};
         probeElapsedUs_=0ULL;probeLengthMm_=0.0;probeSeeded_=probeEntered_=false;
-        radialWork_={};
+        radialWork_={};sphericalTopDown_=false;
         feedback_.simulationMode=mode;finishLegCount_=4U;nominalLegCount_=25U;nominalWorkEndIndex_=24U;
         if(Disabled(config)&&!config.flushMotionEnabled&&!config.signedMotionEnabled){
-            if(!Valid(config)||continuation||mode!=SimulationMode::Wave||polygonGeometry||physicalSource||config.physicalZManual)
+            if(!Valid(config)||continuation||mode!=SimulationMode::Wave||polygonGeometry||physicalSource||config.physicalZManual||ballTopDown)
             {Withdraw(Reason::Configuration);return false;}
             return true;
         }
@@ -589,34 +589,27 @@ public:
         {Withdraw(Reason::Configuration);return false;}
         if(!Valid(config)||(continuation&&!ValidContinuation(config,*continuation)))
         {Withdraw(Reason::Configuration);return false;}
-        // The RT admission owner binds angle-taper and variable-leg geometry once.
-        // Capture its bounded leg counts only; no geometry pointer enters the
-        // periodic observer. Legacy callers retain 25/24/4 and their lifecycle.
-        if(polygonGeometry){
+        // Bind counts from the same reconstructed geometry used for interpolation.
+        // The periodic observer retains only the bounded index ranges.
+        if(ballTopDown){
+            if(!polygonGeometry||continuation||mode!=SimulationMode::Wave||
+               !NCG76SphereRuntimeGeometry::Valid(*polygonGeometry))
+            {Withdraw(Reason::Configuration);return false;}
+            sphericalTopDown_=NCG76SphereRuntimeGeometry::SphericalSpiralMode(*polygonGeometry)==51U;
+            if(!sphericalTopDown_&&!NCG76OrbitContour::IsBallMeridian(*polygonGeometry))
+            {Withdraw(Reason::Configuration);return false;}
+        }
+        if(polygonGeometry&&!sphericalTopDown_){
             if(continuation||mode!=SimulationMode::Wave||
                polygonGeometry->kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour||
-               (!NCG76SphereRuntimeGeometry::QuadrantRestricted(*polygonGeometry)&&
-                !NCG76SphereRuntimeGeometry::HasJoinedBottomContour(*polygonGeometry)&&
-                !NCG76OrbitContour::IsRadial(*polygonGeometry)&&
-                !NCG76OrbitContour::IsFixedRadiusContour(*polygonGeometry)&&
-                !NCG76OrbitContour::IsAngleTaperContour(*polygonGeometry)&&
-                NCG76OrbitContour::ModeP(*polygonGeometry)!=16U&&
-                NCG76OrbitContour::ModeP(*polygonGeometry)!=17U&&
-                NCG76OrbitContour::ModeP(*polygonGeometry)!=21U&&
-                NCG76OrbitContour::ModeP(*polygonGeometry)!=22U&&
-                NCG76OrbitContour::ModeP(*polygonGeometry)!=23U&&
-                NCG76OrbitContour::ModeP(*polygonGeometry)!=24U&&
-                NCG76OrbitContour::ModeP(*polygonGeometry)!=25U&&
-                NCG76OrbitContour::ModeP(*polygonGeometry)!=26U&&
-                NCG76OrbitContour::ModeP(*polygonGeometry)!=27U)||
-               !NCG76SphereRuntimeGeometry::Valid(*polygonGeometry))
+               (!ballTopDown&&!NCG76SphereRuntimeGeometry::Valid(*polygonGeometry)))
             {Withdraw(Reason::Configuration);return false;}
             const unsigned count=NCG76OrbitContour::FinishLegCount(*polygonGeometry);
             const bool circle=NCG76OrbitContour::IsCircleContour(*polygonGeometry);
             const bool fourSide=NCG76OrbitContour::IsFourSideContour(*polygonGeometry);
             const bool restricted=NCG76SphereRuntimeGeometry::QuadrantRestricted(*polygonGeometry);
             const bool finish=NCG76OrbitContour::FinishEnabled(*polygonGeometry);
-            radialWork_.Bind(*polygonGeometry);
+            radialWork_.Bind(*polygonGeometry,ballTopDown);
             if(radialWork_.mode?(radialWork_.directions<1U||radialWork_.directions>12U||
                     count!=(finish?2U*radialWork_.directions:0U)):restricted?(finish?(count<1U||count>56U||
                     count!=NCG76SphereRuntimeGeometry::QuadrantPieceCount(*polygonGeometry)):count!=0U):
@@ -625,18 +618,7 @@ public:
                     (count<3U||count>12U||count!=polygonGeometry->orbit.source.polygonSides))))||
                 (!finish&&count!=0U)))
             {Withdraw(Reason::Configuration);return false;}
-            const unsigned authoredLegCount=NCG76OrbitContour::NominalLegCountFor(*polygonGeometry);
-            const bool approachLeg=NCG76OrbitContour::IsCenterApproachLeg(*polygonGeometry,0U)||
-                NCG76OrbitContour::IsFixedRadiusContour(*polygonGeometry);
-            // A full physical P11 taper owns one continuous growth span, followed by
-            // the rim-to-center witness and, when needed, preceded by an axial lead.
-            const bool spiral=NCG76OrbitContour::IsSpiralLeg(*polygonGeometry,approachLeg?1U:0U);
-            const unsigned expectedFullCount=(spiral?2U:25U)+(approachLeg?1U:0U);
-            if(radialWork_.mode?authoredLegCount<2U:restricted?(authoredLegCount<2U||authoredLegCount>56U):
-               authoredLegCount!=expectedFullCount)
-            {Withdraw(Reason::Configuration);return false;}
-            nominalWorkEndIndex_=authoredLegCount-1U;
-            nominalLegCount_=NCG76SphereRetreat::ContourApproachCount(*polygonGeometry);
+            if(!BindNominalLegCounts(*polygonGeometry)){Withdraw(Reason::Configuration);return false;}
             finishLegCount_=count;
         }
         config_=config;
@@ -1039,17 +1021,25 @@ public:
 
 private:
     friend class ::MotionCore;
-    // Legacy full-mask P11-P15 already bind the 25-leg contract in Begin.
-    // The loader owns the admitted geometry and scoped session. Only shorten
-    // the published index range; never rebuild geometry on this RT path.
-    bool BindFrozenLegacyContourApproach(std::uint64_t session,
-        const NCG76SphereRuntimeGeometry::Geometry& geometry) noexcept
+    bool BindNominalLegCounts(const NCG76SphereRuntimeGeometry::Geometry& geometry) noexcept
     {
-        if(!active_||feedback_.session!=session||!config_.physicalZManual||!config_.orbitFeedsEnabled||
-           !NCG76SphereRuntimeGeometry::HasJoinedBottomContour(geometry)||
-           nominalLegCount_!=25U||nominalWorkEndIndex_!=24U||
-           NCG76SphereRetreat::ContourApproachCount(geometry)!=nominalWorkEndIndex_)return false;
-        nominalLegCount_=nominalWorkEndIndex_;
+        const unsigned count=NCG76OrbitContour::NominalLegCountFor(geometry);
+        const unsigned approach=NCG76SphereRetreat::ContourApproachCount(geometry);
+        if(count<2U||(!radialWork_.mode&&count>56U)||!approach||approach>count)return false;
+        nominalWorkEndIndex_=count-1U;
+        nominalLegCount_=approach;
+        return true;
+    }
+    // The RT loader already admitted and froze this full legacy contour.
+    // Read its current topology; rebuilding its source curve here duplicates admission.
+    bool BindFrozenLegacyContour(std::uint64_t session,const NCG76SphereRuntimeGeometry::Geometry& geometry) noexcept
+    {
+        const unsigned mode=NCG76OrbitContour::ModeP(geometry);
+        if(!active_||feedback_.session!=session||config_.physicalZManual!=geometry.frame.physicalZManual||
+           !config_.orbitFeedsEnabled||geometry.quadrantMask!=NCG76QuadrantGeometry::FullMask||
+           (mode!=11U&&mode!=12U&&mode!=13U)||NCG76OrbitContour::IsAngleTaperContour(geometry)||
+           !BindNominalLegCounts(geometry))return false;
+        finishLegCount_=NCG76OrbitContour::FinishLegCount(geometry);
         return true;
     }
     static bool IsInitialTransportPoint(const NCG76SphereCycle::Feedback& n) noexcept
@@ -1231,6 +1221,7 @@ private:
         // Only actual GAP-controlled work phases may start a round. Ordinary
         // geometric return, HOLD and initial retreat cannot start E5.
         return phase==P::InitialDepth||phase==P::CircleEntry||phase==P::Orbit||phase==P::ReturnGapMachining||
+            (sphericalTopDown_&&phase==P::ReturnCenter)||
             (phase==P::AdvanceCenter&&config_.physicalZManual&&config_.orbitFeedsEnabled)||
             (phase==P::ContourNominal&&layer<nominalWorkEndIndex_)||(phase==P::ContourFinish&&layer<finishLegCount_);
     }
@@ -1362,6 +1353,7 @@ private:
         feedback_.layerIndex=0U;feedback_.nominalProgressMm=feedback_.nominalLengthMm=0.0;
     }
     NCG76SphereCycle::RadialWorkLayout radialWork_{};
+    bool sphericalTopDown_=false;
     unsigned finishLegCount_=4U,nominalLegCount_=25U,nominalWorkEndIndex_=24U;
     Config config_{};Config pendingLiveRecipeConfig_{};bool pendingLiveRecipeFlush_=false;
     Feedback feedback_{};EDM130::WorkEvidence work_{};

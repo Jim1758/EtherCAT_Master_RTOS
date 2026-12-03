@@ -1,22 +1,51 @@
 #include "NCManager.h"
 #include "NCG80Results.h"
+#include "NCG80Direct.h"
+#include "NCG80GrooveCall.h"
+#include "NCG80MeasureCall.h"
+#include "NCArcPlane.h"
+#include "G80GrooveGeometry.h"
 #include "G80AlarmDetail.h"
 #include "MotionCore_G80.h"
 #include "NCGCodeSemantics.h"
 #include "GlobalConfig.h"
 #include "AlarmManager.h"
+#include "G213Config.h"
+#include "G213Cycle.h"
+#include "NCPLCMap.h"
+#include "PLCManager.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
+#include <fstream>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <windows.h> // RTX rtapi.h requires the Windows SDK PVOID/ULONG/etc. first.
 #include <rtapi.h>
 
 namespace {
-constexpr std::uint32_t NCAdmission=100U,NCFrame=101U,NCRuntime=102U,NCCancelled=103U;
+constexpr std::uint32_t NCAdmission=100U,NCFrame=101U,NCRuntime=102U,NCCancelled=103U,NCQuality=104U;
+double ConfiguredGrooveBallDiameter() noexcept
+{
+    try {
+        std::ifstream file(GlobalConfig::GetInstance().ParameterDir+"ProbeBallDiameterMm.txt",std::ios::binary);
+        char diameterText[97]{};
+        if(!file||!file.get(diameterText,sizeof(diameterText))||
+            file.gcount()>=static_cast<std::streamsize>(sizeof(diameterText)-1))return 0.0;
+        const bool utf8Bom=static_cast<unsigned char>(diameterText[0])==0xEFU&&
+            static_cast<unsigned char>(diameterText[1])==0xBBU&&static_cast<unsigned char>(diameterText[2])==0xBFU;
+        std::istringstream input(utf8Bom?diameterText+3:diameterText);
+        input.imbue(std::locale::classic());
+        double value=0.0;
+        if(!(input>>value)||!std::isfinite(value)||!(value>0.0))return 0.0;
+        input>>std::ws;
+        return input.eof()?value:0.0;
+    }catch(...){return 0.0;}
+}
 bool FinitePoint(const G80::Point6& point) noexcept {
     for(double value:point)if(!std::isfinite(value))return false;
     return true;
@@ -148,9 +177,11 @@ bool NCManager::ValidateG80BlockSameThread(const NCBlock& block,int pc,int line,
 }
 
 bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
-    const G80::Point6* approachEnd,double rapidOverride)
+    const G80::Point6* approachEnd,double rapidOverride,const NCG80::Program* grooveProgram,
+    const G80Groove::Options* grooveOptions,const G80Measure::Options* measureOptions,
+    const G213::Options* sparkOptions)
 {
-    if(!ValidateG80BlockSameThread(block,pc,line))return false;
+    if(!grooveProgram&&!ValidateG80BlockSameThread(block,pc,line))return false;
     if(m_g80.active)return IsG80CompoundContinuationSameThread(block,pc,line);
     const auto reject=[this,line](const char* reason,int alarm,int axisIndex=-1) noexcept {
         m_g80.active=m_g80.staged=false;m_g80.success=false;m_g80.ncFault=NCAdmission;m_g80.alarmCode=alarm;
@@ -159,7 +190,28 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
         AlarmManager::GetInstance().Trigger(alarm,line,axisIndex);m_state=NCState::ALARM;return false;
     };
     G80NCSession candidate{};NCG80::Error syntax{};
-    if(!NCG80::Decode(block,GetBaseProgramCache().TryGetLine(pc)->parsedBlock.duplicateAddressMask,
+    if(grooveProgram){
+        if(!(grooveOptions&&grooveOptions->enabled)&&!(measureOptions&&G80Measure::Enabled(measureOptions->kind))&&
+           !(sparkOptions&&sparkOptions->enabled))
+            return reject("MEASURE_OPTIONS",AlarmManager::G80_GROOVE_CALL);
+        candidate.program=*grooveProgram;
+        if(grooveOptions)candidate.request.groove=*grooveOptions;
+        if(measureOptions)candidate.request.measure=*measureOptions;
+        if(sparkOptions)candidate.request.spark=*sparkOptions;
+        if(NCG80Direct::IsCode(block.gCode)){
+            if(!m_macroStack.empty()||m_isG66Active||pc!=GetActiveDispatchPC())
+                return reject("DIRECT_MEASUREMENT_SOURCE",AlarmManager::G80_GROOVE_CALL);
+            candidate.directGCode=block.gCode;
+            candidate.cache=GetBaseProgramCache().GetGeneration();
+        }else{
+            if(m_macroStack.empty()||!m_macroStack.back().program)
+                return reject("GROOVE_SCOPE",AlarmManager::G80_GROOVE_CALL);
+            candidate.grooveFrameId=m_macroStack.back().frameId;
+            candidate.cache=m_macroStack.back().program->GetGeneration();
+            if(!IsG80GrooveFrameCurrentSameThread(candidate.grooveFrameId,candidate.cache,pc))
+                return reject("GROOVE_SOURCE",AlarmManager::G80_GROOVE_CALL);
+        }
+    }else if(!NCG80::Decode(block,GetBaseProgramCache().TryGetLine(pc)->parsedBlock.duplicateAddressMask,
         candidate.program,syntax))return reject("SYNTAX",G80AlarmDetail::Syntax(syntax));
     // Retire the previous report immediately; a later admission failure cannot
     // expose an older successful measurement as the new request's result.
@@ -176,6 +228,17 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
             return reject("CONFIG_INVALID",G80AlarmDetail::Config(failure));
         }
         if (!candidate.request.config.enabled) return reject("CONFIG_DISABLED",AlarmManager::G80_CONFIG_DISABLED);
+        if (candidate.request.spark.enabled) {
+            if (m_mode!=NCOperationMode::MDI || !g_PLC || m_motion.IsRotarySpindleSessionClaimed() ||
+                GlobalConfig::GetInstance().systemMode!=SystemMode::EDM_SINKER_MODE)
+                return reject("G213_MDI_SINKER_SCOPE",AlarmManager::G_Code_Invalid_parameter);
+            auto& spark=candidate.request.spark;
+            if (candidate.program.simulation) G213::SimulationProfile(spark);
+            else if (!G213::LoadPhysicalProfile(GlobalConfig::GetInstance().ParameterDir+"DischargeEdgeFindConfig.ini",spark))
+                return reject("G213_PHYSICAL_PROFILE_DISABLED_OR_INVALID",AlarmManager::G80_CONFIG_DISABLED);
+            spark.seekSpeed*=candidate.program.feedPercent/100.0;
+            if (!G213::ValidOptions(spark)) return reject("G213_PROFILE_INVALID",AlarmManager::G80_CONFIG_EXCEPTION);
+        }
     }catch(...){return reject("CONFIG_READ",AlarmManager::G80_CONFIG_EXCEPTION);}
     if((m_mode!=NCOperationMode::MEMORY&&m_mode!=NCOperationMode::MDI)||m_state!=NCState::RUN||
        Close_System_Com_flag||Homing.IsActive()||IsFeedHoldActive()||
@@ -185,7 +248,7 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
        m_g76Orbit->active||m_edm94.latched||CoordSys.toolRadiusMode!=40||CoordSys.IsManualFrameEnabled())
         return reject("RUNTIME_OR_G40_SCOPE",AlarmManager::G_Code_Invalid_parameter);
     candidate.run=m_pathCoreLiveBookkeeping.currentRunToken;
-    candidate.cache=GetBaseProgramCache().GetGeneration();
+    if(!grooveProgram)candidate.cache=GetBaseProgramCache().GetGeneration();
     candidate.owner=m_motion.GetMotionOwnerLease();candidate.epoch=m_motion.GetCurrentExecutionEpoch();
     const MotionOwner expected=m_mode==NCOperationMode::MDI?MotionOwner::MDI:MotionOwner::AUTO;
     if(!candidate.run||!candidate.cache||!candidate.owner.IsValid()||candidate.owner.owner!=expected||
@@ -200,16 +263,123 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
     candidate.frame=CoordSys.GetTranslationSnapshot();
     if(!IsNCTranslationSnapshotValid(candidate.frame)||!CoordSys.IsTranslationRunCurrent())
         return reject("FRAME",AlarmManager::G80_FRAME_CHANGED);
+    if (candidate.request.spark.enabled) {
+        const auto& frame=candidate.frame;
+        if (frame.rotationMode!=69 || frame.workMode!=169 || frame.toolLengthMode!=49 ||
+            frame.scalingMode!=50 || frame.mirrorMask || frame.polarMode!=15 || frame.axisIdentity.eccentricEnabled)
+            return reject("G213_NATIVE_FRAME",AlarmManager::G80_DIRECTION_FRAME);
+        for (unsigned i=0U;i<3U;++i)
+            if (frame.axisIdentity.exists[i] && frame.axisIdentity.axisType[i]==0U &&
+                frame.axisIdentity.address[i]=="XYZ"[i]) candidate.machineMask|=1U<<i;
+        if (!(candidate.machineMask & (1U<<candidate.request.spark.axis)))
+            return reject("G213_AXIS_ABSENT",AlarmManager::G80_PARTICIPATING_AXIS_ABSENT);
+        candidate.request.spark.axisMask=candidate.machineMask;
+    }
     for(unsigned i=0;i<6U;++i){
         candidate.request.startMCS[i]=CoordSys.commandedMCS[i];
         if(!std::isfinite(candidate.request.startMCS[i]))return reject("COMMAND_POSITION",AlarmManager::G80_COMMAND_POSITION,i);
     }
+    auto& measure=candidate.request.measure;
+    const bool measuring=G80Measure::Enabled(measure.kind);
     G80::CoordinateError geometry{};
     const G80::Point6& directionStart=approachEnd?*approachEnd:candidate.request.startMCS;
-    if(!G80::ResolveDirection(candidate.frame,directionStart,candidate.program.direction,
+    if(!measuring&&!G80::ResolveDirection(candidate.frame,directionStart,candidate.program.direction,
         candidate.program.p==1U,candidate.request.direction,geometry))
         return reject("DIRECTION_FRAME",AlarmManager::G80_DIRECTION_FRAME);
+    if(measuring){
+        using G80Measure::Kind;
+        using G80Measure::ElectrodeMode;
+        const bool workpieceCheck = measure.kind == Kind::TwoHole || measure.kind == Kind::Height;
+        const bool remeasure = measure.kind == Kind::ElectrodeRemeasure;
+        const bool calibrating = measure.kind == Kind::Reference || measure.kind == Kind::Electrode || remeasure;
+        if(m_motion.IsRotarySpindleSessionClaimed())
+            return reject("MEASURE_SPINDLE_RUNNING",AlarmManager::PATH_EXECUTION_NOT_READY);
+        if(candidate.program.simulation&&(candidate.request.config.simulationScenario!=0U||
+           (measure.kind>=Kind::Angle&&measure.action==G80::SetOriginValue)))
+            return reject("MEASURE_SIMULATION_WRITE_OR_SCENE",AlarmManager::G80_MEASURE_SIMULATION);
+        measure.plane=static_cast<unsigned>(CoordSys.activePlane);
+        NCArcPlaneAxes plane{};
+        if(!TryGetNCArcPlaneAxes(static_cast<int>(measure.plane),plane))
+            return reject("MEASURE_PLANE",AlarmManager::G80_DIRECTION_FRAME);
+        if(measure.kind==Kind::Boss&&(measure.axis>=3U||(plane.mask&(1U<<measure.axis))==0U))
+            return reject("MEASURE_AXIS_PLANE",AlarmManager::G80_GROOVE_CALL);
+        const auto& axes=candidate.frame.axisIdentity;
+        for(unsigned i=0U;i<3U;++i)
+            if(axes.exists[i]&&axes.axisType[i]==0U&&axes.address[i]=="XYZ"[i])measure.axisMask|=1U<<i;
+        if(measure.kind<=Kind::Angle && (measure.axisMask&plane.mask)!=plane.mask)
+            return reject("MEASURE_PLANE_AXES",AlarmManager::G80_PARTICIPATING_AXIS_ABSENT);
+        if(workpieceCheck && ((measure.axisMask&7U)!=7U || measure.plane!=17U || candidate.frame.toolLengthMode!=49))
+            return reject("MEASURE_XY_MACHINE_CLEARANCE_FRAME",AlarmManager::G80_MEASURE_DATUM);
+        if(calibrating&&((measure.axisMask&7U)!=7U||candidate.frame.toolLengthMode!=49||
+           candidate.frame.rotationMode!=69||candidate.frame.workMode!=169||candidate.frame.polarMode==16||
+           candidate.frame.scalingMode==51||candidate.frame.mirrorMask!=0U))
+            return reject("MEASURE_NATIVE_CALIBRATION_FRAME",AlarmManager::G80_MEASURE_DATUM);
+        if(measure.tool.toolMode==G80Groove::Ball&&!(measure.tool.ballDiameter>0.0)){
+            measure.tool.ballDiameter=ConfiguredGrooveBallDiameter();
+            if(!(measure.tool.ballDiameter>0.0))return reject("MEASURE_BALL_DIAMETER",AlarmManager::G80_GROOVE_BALL);
+        }
+        const bool needsC=measure.kind==Kind::Electrode&&
+            (measure.electrodeMode==ElectrodeMode::Eccentric||measure.electrodeMode==ElectrodeMode::Orientation);
+        const bool hasC=G80Groove::HasElectrodeC(axes);
+        if(needsC&&!hasC)return reject("MEASURE_ELECTRODE_C_ABSENT",AlarmManager::G80_PARTICIPATING_AXIS_ABSENT,3);
+        if((measure.tool.sameSide||needsC)&&hasC){
+            if(axes.eccentricEnabled&&candidate.frame.toolLengthMode!=49)
+                return reject("MEASURE_C_WITH_ACTIVE_ECCENTRIC_H",AlarmManager::G80_GROOVE_CLEARANCE);
+            measure.axisMask|=1U<<3U;
+        }
+        if(measure.kind<=Kind::Corner){
+            const double first=measure.desiredWork[0],second=measure.desiredWork[1];
+            measure.desiredWork={};
+            if(measure.kind==Kind::Boss)measure.desiredWork[measure.axis]=first;
+            else{measure.desiredWork[plane.u]=first;measure.desiredWork[plane.v]=second;}
+            candidate.program.authoredMask=measure.kind==Kind::Boss?1U<<measure.axis:plane.mask;
+            candidate.program.presentMask=candidate.program.authoredMask;
+        }
+        if(measure.kind==Kind::Electrode || remeasure){
+            if(candidate.program.simulation){
+                measure.datum=candidate.request.startMCS;
+                measure.datum[2]-=measure.nominalU;
+                measure.datumValid=true;
+            }else if(!CoordSys.ReadG80ReferenceDatum(candidate.frame,measure.datum,measure.nominalU))
+                return reject("MEASURE_G954_REFERENCE",AlarmManager::G80_MEASURE_DATUM);
+            else measure.datumValid=true;
+        }
+        if (remeasure) {
+            if (!candidate.program.simulation && !CoordSys.ReadG80ElectrodeZBaseline(measure.destination, measure.electrodeBaselineZ))
+                return reject("MEASURE_H_Z_BASELINE", AlarmManager::G80_MEASURE_DATUM);
+            measure.electrodeBaselineValid = true;
+        }
+        candidate.machineMask=measure.axisMask;
+        PrintG80DiagnosticLine("[MEASURE] event=PLAN command=%c%u plane=%u source=%s A=%d axisMask=%u Crequested=%u\n",
+            candidate.directGCode?'G':'O',candidate.directGCode?static_cast<unsigned>(candidate.directGCode):G80Measure::Number(measure.kind),
+            measure.plane,candidate.program.simulation?"SIM":"PHYSICAL",measure.action,
+            measure.axisMask,measure.tool.sameSide?1U:0U);
+    }
+    auto& groove=candidate.request.groove;
+    if(groove.enabled){
+        if(m_motion.IsRotarySpindleSessionClaimed())
+            return reject("GROOVE_SPINDLE_RUNNING",AlarmManager::PATH_EXECUTION_NOT_READY);
+        if(groove.toolMode==G80Groove::Ball&&!(groove.ballDiameter>0.0)){
+            groove.ballDiameter=ConfiguredGrooveBallDiameter();
+            if(!(groove.ballDiameter>0.0))return reject("GROOVE_BALL_DIAMETER",AlarmManager::G80_GROOVE_BALL);
+        }
+        if(candidate.program.simulation&&candidate.request.config.simulationScenario!=0U)
+            return reject("GROOVE_SIMULATION_SCENARIO",AlarmManager::G80_GROOVE_CALL);
+        const auto& id=candidate.frame.axisIdentity;
+        const auto& d=candidate.request.direction;
+        groove.sameSide=groove.sameSide&&G80Groove::HasElectrodeC(id)&&G80Groove::IsLateralDirection(d);
+        if(d[3]!=0.0||d[4]!=0.0||d[5]!=0.0)return reject("GROOVE_LINEAR_DIRECTION",AlarmManager::G80_DIRECTION_FRAME);
+        if(groove.sameSide&&id.eccentricEnabled&&candidate.frame.toolLengthMode!=49)
+            return reject("GROOVE_C_WITH_ACTIVE_ECCENTRIC_H",AlarmManager::G80_GROOVE_CLEARANCE);
+        PrintG80DiagnosticLine("[GROOVE] event=PLAN Crequested=%u Cindex=%u axis=%u followWork=%u R=%.9f D=%.9f H=%.9f A=%d\n",
+            grooveOptions->sameSide?1U:0U,groove.sameSide?1U:0U,groove.axis,groove.mechanical?0U:1U,
+            groove.nominalWidth,groove.depth,groove.indexClearance,candidate.program.a);
+    }
     for(unsigned i=0;i<6U;++i)if(candidate.request.direction[i]!=0.0)candidate.machineMask|=1U<<i;
+    if(groove.enabled){
+        if(groove.depth>0.0||(groove.sameSide&&groove.indexClearance>0.0))candidate.machineMask|=1U<<2U;
+        if(groove.sameSide)candidate.machineMask|=1U<<3U;
+    }
     for(unsigned i=0;i<6U;++i){
         const auto& axis=m_motion.GetAxisContext(static_cast<int>(i));
         candidate.request.travelMin[i]=-(std::numeric_limits<double>::max)();
@@ -228,6 +398,10 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
            !std::isfinite(velocity)||velocity<=0.0)
             return reject("AXIS_CAPS",AlarmManager::G80_AXIS_CAPS,i);
         candidate.request.velocityCapsNative[i]=velocity;
+        if(groove.enabled||measuring||candidate.request.spark.enabled){
+            const double configSpeed=i<3U?candidate.request.config.fastSpeedMmMin:candidate.request.config.fastSpeedDegMin;
+            candidate.request.rapidVelocityNative[i]=(std::min)(velocity,configSpeed/60.0);
+        }
         // The G80 parameter file owns this parent's ramps. The installed native
         // velocity limit remains authoritative; ordinary G00 ramp settings do not.
         if(!G80::BuildNativeRampCaps(candidate.request.config,velocity,
@@ -281,6 +455,41 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
         static_cast<unsigned long long>(candidate.session),candidate.program.simulation?"SIM":"PHYSICAL",
         candidate.request.config.accelerationSeconds,candidate.request.config.decelerationSeconds);
     return true;
+}
+
+WaitConditionFunc NCManager::StartG80GrooveSameThread(const NCBlock& block)
+{
+    if(IsPositioningDryRunActive())return nullptr;
+    const int pc=GetActiveDispatchPC();
+    NCG80::Program program{};
+    G80Groove::Options options{};
+    G80Measure::Options measure{};
+    G213::Options spark{};
+    const NCProgramCacheLine* source=nullptr;
+    bool decoded=false;
+    if(NCG80Direct::IsCode(block.gCode)){
+        source=GetBaseProgramCache().TryGetLine(pc);
+        decoded=source&&CheckGrooveRowSameThread(block,pc,source->sourceLineNumber)&&
+            (block.gCode==213 ? NCG80Direct::DecodeSpark(block,program,spark) :
+                NCG80Direct::Decode(block,program,options,measure));
+    }else if(!m_macroStack.empty()&&m_macroStack.back().program){
+        const auto& macro=m_macroStack.back();
+        source=macro.program->TryGetLine(pc);
+        const bool groove=macro.grooveCall.val('P')==5000.0;
+        decoded=source&&IsG80GrooveFrameCurrentSameThread(macro.frameId,macro.program->GetGeneration(),pc)&&
+            (groove?NCG80Groove::DecodeCall(macro.grooveCall,program,options):
+                NCG80Measure::DecodeCall(macro.grooveCall,program,measure));
+    }
+    if(!decoded){
+        if(!AlarmManager::GetInstance().HasAlarm())
+            AlarmManager::GetInstance().Trigger(AlarmManager::G80_GROOVE_CALL,source?source->sourceLineNumber:0);
+        m_state=NCState::ALARM;
+        return nullptr;
+    }
+    if(!StageG80SameThread(block,pc,source->sourceLineNumber,nullptr,1.0,&program,
+        options.enabled?&options:nullptr,G80Measure::Enabled(measure.kind)?&measure:nullptr,
+        spark.enabled?&spark:nullptr))return nullptr;
+    return StartG80SameThread(block);
 }
 
 bool NCManager::PrepareG80TranslationSameThread(const NCBlock& block)
@@ -429,8 +638,132 @@ void NCManager::PublishG80SameThread() noexcept
             static_cast<unsigned>(s.feedback.fault):s.ncFault,
         s.success,s.voltage,m_g80Publication,s.session,s.runtimeFault,s.alarmCode,s.active,extension);
     NCG80::Results complete=image;NCG80::SetMachineDirection(complete,s.request.direction);
+    const bool outOfTolerance = s.alarmCode == AlarmManager::G80_MEASURE_TOLERANCE;
+    NCG80::SetMeasurementResults(complete,s.request.measure,s.measureResult,s.success,s.originCommitted,outOfTolerance);
+    if (s.success || outOfTolerance)
+        NCG80::SetQualityResults(complete,G80Measure::CheckQuality(s.request.groove,s.feedback.grooveWidthMm,
+            s.request.measure,s.measureResult));
+    if(s.directGCode)complete[716U-NCG80::ResultFirst]=static_cast<double>(s.directGCode);
+    if (s.request.spark.enabled) {
+        complete[756U-NCG80::ResultFirst]=static_cast<unsigned>(s.sparkStatus.stage);
+        complete[757U-NCG80::ResultFirst]=s.request.spark.axis+1U;
+        complete[758U-NCG80::ResultFirst]=s.active&&s.sparkStatus.stable?1.0:0.0;
+        complete[759U-NCG80::ResultFirst]=s.active&&s.sparkStatus.canSetOrigin?1.0:0.0;
+        complete[856U-NCG80::ResultFirst]=s.sparkStatus.filteredV;
+        complete[857U-NCG80::ResultFirst]=s.active&&!s.originCommitted?s.sparkOriginMask:0.0;
+        complete[796U-NCG80::ResultFirst]=s.originCommitted?1.0:0.0;
+    }
     NCG80::PublishImage(complete,[this](int index,double value) noexcept {MacroSys.SetSysVar(index,value);});
     SyncG80ActiveToPLCSameThread();
+}
+
+bool NCManager::IsG80SessionSourceCurrentSameThread() const noexcept
+{
+    const auto& s=m_g80;
+    if(s.grooveFrameId!=NC_PROGRAM_FRAME_ID_INVALID)
+        return IsG80GrooveFrameCurrentSameThread(s.grooveFrameId,s.cache,s.sourcePC);
+    return GetBaseProgramCache().GetGeneration()==s.cache&&
+        (s.directGCode==0||(m_macroStack.empty()&&!m_isG66Active&&GetActiveDispatchPC()==s.sourcePC));
+}
+
+bool NCManager::GetG213ManualScope(std::uint64_t& session,unsigned& lockedAxis,bool& manualReady,
+    bool& simulation) const noexcept
+{
+    const auto& s=m_g80;
+    if (!s.active || !s.request.spark.enabled) return false;
+    session=s.session;
+    lockedAxis=s.request.spark.axis;
+    simulation=s.program.simulation;
+    manualReady=s.sparkStatus.stable && !s.sparkFinishRequested && m_state==NCState::RUN &&
+        !IsFeedHoldActive() && !AlarmManager::GetInstance().HasAlarm();
+    return true;
+}
+
+bool NCManager::SubmitG213ManualIntent(std::uint64_t session,const G80::Point6& jog,const G80::Point6& mpg,
+    bool manualValid,bool neutral) noexcept
+{
+    auto& s=m_g80;
+    if (!s.active || session!=s.session || !s.request.spark.enabled || !g_PLC ||
+        m_mode!=NCOperationMode::MDI || m_state!=NCState::RUN || IsFeedHoldActive() ||
+        AlarmManager::GetInstance().HasAlarm() || m_motion.HasPendingSafetyOrRecoveryRequests()) return false;
+    MotionG80Feedback observed{};
+    if (!m_motion.ReadG80Feedback(observed) || !observed.sparkEnabled || !observed.started || observed.terminal ||
+        observed.session!=session || !observed.identity.Matches(s.identity) || !observed.cycle.tick ||
+        s.sparkIntentSequence==(std::numeric_limits<std::uint64_t>::max)()) return false;
+
+    G213::Intent intent{};
+    intent.session=session;
+    intent.tick=observed.cycle.tick;
+    intent.sequence=s.sparkIntentSequence+1ULL;
+    if (s.program.simulation) {
+        intent.permit=g_PLC->Get_C(NCPLC::C::SERVO_READY);
+        intent.powerOff=true;
+    } else {
+        if (!g_PLC->ReadG213HardwareFeedback(intent.permit,intent.powerOn,intent.powerOff)) intent.permit=false;
+    }
+    const bool finish=g_PLC->Get_C(NCPLC::C::SPARK_EDGE_FINISH);
+    if (!finish) s.sparkFinishReleased=true;
+    if (finish && s.sparkFinishReleased) s.sparkFinishRequested=true;
+    intent.finish=s.sparkFinishRequested;
+    intent.manualValid=manualValid && !intent.finish && intent.permit;
+    intent.manualNeutral=neutral && !intent.finish;
+    if (intent.manualValid) {
+        intent.jog=jog;
+        intent.mpg=mpg;
+        const unsigned axis=s.request.spark.axis;
+        intent.jog[axis]=intent.mpg[axis]=0.0;
+    }
+    s.sparkManualNeutral=neutral && intent.permit && !intent.finish;
+    if (!m_motion.SubmitG213Intent(intent)) {
+        s.sparkManualNeutral=false;
+        return false;
+    }
+    s.sparkIntentSequence=intent.sequence;
+    return true;
+}
+
+bool NCManager::StageG213OriginSameThread(int axis,double desiredWCS,bool save,bool& handled) noexcept
+{
+    auto& s=m_g80;
+    handled=s.active && s.request.spark.enabled;
+    if (!handled) return false;
+    if (axis<0 || axis>=3 || !std::isfinite(desiredWCS) ||
+        !(s.request.spark.axisMask&(1U<<static_cast<unsigned>(axis))) || s.sparkFinishRequested ||
+        !s.sparkManualNeutral || m_state!=NCState::RUN || !IsG80ActiveSameThread()) return false;
+
+    MotionG80Feedback observed{};
+    if (!m_motion.ReadG213StableFeedback(s.session,observed) || !observed.identity.Matches(s.identity)) return false;
+    auto captured=s.sparkOriginPose;
+    auto values=s.sparkOriginValue;
+    const auto mask=s.sparkOriginMask|(1U<<static_cast<unsigned>(axis));
+    captured[axis]=observed.spark.stableMCS[axis];
+    values[axis]=desiredWCS;
+    NCTranslationSnapshot candidate{};
+    G80::Point6 before{},desired{};
+    if (!CoordSys.PrepareG80OriginTransition(captured,mask,G80::SetOriginValue,values,candidate,before,desired) ||
+        !CoordSys.SetG213OriginPreview(s.frame,candidate)) return false;
+    s.sparkOriginPose=captured;
+    s.sparkOriginValue=values;
+    s.sparkOriginMask=mask;
+    s.originCandidate=candidate;
+    s.originPrepared=true;
+    s.sparkSaveRequested=s.sparkSaveRequested || save;
+    PrintG80DiagnosticLine("[G213] event=ORIGIN_STAGED session=%llu tick=%llu axis=%d mcs=%.9f desired=%.9f\n",
+        static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(observed.spark.tick),axis,
+        captured[axis],desiredWCS);
+    return true;
+}
+
+bool NCManager::StageG213OriginSaveSameThread(bool& handled) noexcept
+{
+    auto& s=m_g80;
+    handled=s.active && s.request.spark.enabled;
+    if (!handled || s.program.simulation || !s.sparkOriginMask || !s.originPrepared || s.sparkFinishRequested ||
+        m_state!=NCState::RUN || !IsG80ActiveSameThread()) return false;
+    s.sparkSaveRequested=true;
+    PrintG80DiagnosticLine("[G213] event=ORIGIN_SAVE_PENDING session=%llu mask=%u\n",
+        static_cast<unsigned long long>(s.session),s.sparkOriginMask);
+    return true;
 }
 
 bool NCManager::IsG80ActiveSameThread() const noexcept
@@ -443,7 +776,7 @@ bool NCManager::IsG80ActiveSameThread() const noexcept
     return m_mode==expected&&(s.owner.owner==MotionOwner::AUTO||s.owner.owner==MotionOwner::MDI)&&
         s.owner.IsValid()&&m_motion.IsMotionOwnerLeaseCurrent(s.owner)&&
         m_motion.GetCurrentExecutionEpoch()==s.epoch&&
-        GetBaseProgramCache().GetGeneration()==s.cache&&m_pathCoreLiveBookkeeping.currentRunToken==s.run&&
+        IsG80SessionSourceCurrentSameThread()&&m_pathCoreLiveBookkeeping.currentRunToken==s.run&&
         SameNCTranslationSnapshot(s.frame,CoordSys.GetTranslationSnapshot());
 }
 
@@ -451,6 +784,10 @@ void NCManager::CancelG80SameThread(const char* reason) noexcept
 {
     if(!m_g80.active&&!m_g80.staged)return;
     auto& s=m_g80;
+    if (s.request.spark.enabled) {
+        CoordSys.ClearG213OriginPreview();
+        ForceEDMPLCOutputsOffSameThread("G213_CANCEL");
+    }
     // Copy the reason into fixed session storage: callers may supply transient text.
     const char* text=reason&&*reason?reason:"UNSPECIFIED";
     unsigned n=0U;
@@ -479,7 +816,7 @@ void NCManager::ServiceG80SameThread()
     const auto state=m_state.load(std::memory_order_acquire);
     if(state!=NCState::RUN&&state!=NCState::HOLD){CancelG80SameThread("STATE");return;}
     if(m_mode!=(s.owner.owner==MotionOwner::MDI?NCOperationMode::MDI:NCOperationMode::MEMORY)||
-       GetBaseProgramCache().GetGeneration()!=s.cache||m_pathCoreLiveBookkeeping.currentRunToken!=s.run||
+       !IsG80SessionSourceCurrentSameThread()||m_pathCoreLiveBookkeeping.currentRunToken!=s.run||
        !m_motion.IsMotionOwnerLeaseCurrent(s.owner)||m_motion.GetCurrentExecutionEpoch()!=s.epoch||
        !SameNCTranslationSnapshot(s.frame,CoordSys.GetTranslationSnapshot())){
         s.ncFault=NCFrame;s.success=false;s.alarmCode=AlarmManager::G80_FRAME_CHANGED;
@@ -498,12 +835,24 @@ void NCManager::ServiceG80SameThread()
     if(m_motion.ReadG80Feedback(observed)&&observed.session==s.session&&observed.identity.Matches(s.identity)){
         const bool changed=observed.cycle.tick!=s.feedback.tick||observed.terminal;
         s.feedback=observed.cycle;s.voltage=observed.voltageV;s.runtimeFault=observed.runtimeFault;
+        if (s.request.spark.enabled && observed.sparkEnabled) {
+            if (s.sparkStatus.stage!=observed.spark.stage || s.sparkStatus.stable!=observed.spark.stable)
+                PrintG80DiagnosticLine("[G213] event=STAGE session=%llu stage=%u stable=%u powerRequest=%u rawV=%.6f filteredV=%.6f\n",
+                    static_cast<unsigned long long>(s.session),static_cast<unsigned>(observed.spark.stage),
+                    observed.spark.stable?1U:0U,observed.spark.requestPower?1U:0U,observed.voltageV,observed.spark.filteredV);
+            s.sparkStatus=observed.spark;
+        }
+        if(observed.terminal&&observed.completed)s.measureResult=observed.measurement;
         s.reportSource=observed.source;s.simScenario=observed.simScenario;
         s.inputSequence=observed.inputSequence;s.simProjectedDistance=observed.simProjectedDistance;
         s.simPlaneDistance=observed.simPlaneDistance;
         G80::CoordinateError error{};G80::Point6 mean{};
         if(s.feedback.statisticsValid&&G80::MachineToWork(s.measurementFrame,s.feedback.meanMCS,mean,error))s.meanWCS=mean;
         if(observed.runtimeFault||s.feedback.fault!=G80::Fault::None){
+            if (s.request.spark.enabled) {
+                CoordSys.ClearG213OriginPreview();
+                ForceEDMPLCOutputsOffSameThread("G213_RUNTIME_FAULT");
+            }
             s.ncFault=s.feedback.fault==G80::Fault::None?NCRuntime:0U;s.success=false;
             if(observed.alarmCode) s.alarmCode=observed.alarmCode;
             else if(s.feedback.fault!=G80::Fault::None) s.alarmCode=G80AlarmDetail::Cycle(s.feedback);
@@ -537,6 +886,10 @@ bool NCManager::PollG80SameThread()
     if(!m_motion.ReadG80Feedback(observed)||observed.session!=s.session||
        !observed.identity.Matches(s.identity)||!observed.terminal)return false;
     const auto fail=[this,&s](int alarm) noexcept {
+        if (s.request.spark.enabled) {
+            CoordSys.ClearG213OriginPreview();
+            ForceEDMPLCOutputsOffSameThread("G213_COMPLETION_FAULT");
+        }
         s.success=false;s.active=false;s.ncFault=NCFrame;s.alarmCode=alarm;PublishG80SameThread();
         AlarmManager::GetInstance().Trigger(alarm,s.sourceLine);m_state=NCState::ALARM;
         m_motion.RequestEmergencyStopAllAxes();
@@ -549,8 +902,20 @@ bool NCManager::PollG80SameThread()
     if(observed.source!=(s.program.simulation?2U:1U))return fail(AlarmManager::G80_INPUT_SOURCE_CHANGED);
     if(!observed.completed || s.feedback.phase!=G80::Phase::Complete)return fail(AlarmManager::G80_TERMINAL_INCOMPLETE);
     if(s.feedback.fault!=G80::Fault::None)return fail(observed.alarmCode ? observed.alarmCode : G80AlarmDetail::Cycle(s.feedback));
-    if(!s.feedback.statisticsValid)return fail(AlarmManager::G80_STATISTICS);
-    if(s.feedback.slowCount!=s.request.config.slowTouches)return fail(AlarmManager::G80_TOUCH_COUNT);
+    const bool spark=s.request.spark.enabled;
+    if (spark && (!observed.sparkEnabled || observed.spark.stage!=G213::Stage::Complete || observed.spark.requestPower))
+        return fail(AlarmManager::G80_TERMINAL_INCOMPLETE);
+    if(!spark&&!s.feedback.statisticsValid)return fail(AlarmManager::G80_STATISTICS);
+    if(s.request.groove.enabled&&!s.feedback.grooveMeasured)return fail(AlarmManager::G80_STATISTICS);
+    const auto& measure=s.request.measure;
+    const bool measuring=G80Measure::Enabled(measure.kind);
+    using G80Measure::Kind;
+    const bool tableWrite=measure.action==G80::SetOriginValue &&
+        (measure.kind==Kind::Angle || measure.kind==Kind::Reference || measure.kind==Kind::Electrode || measure.kind==Kind::TwoHole);
+    if(measuring&&(!s.measureResult.valid||s.measureResult.kind!=measure.kind||
+       (measure.kind<=G80Measure::Kind::Corner&&s.measureResult.mask!=s.program.authoredMask)))
+        return fail(AlarmManager::G80_STATISTICS);
+    if(!spark&&s.feedback.slowCount!=s.request.config.slowTouches)return fail(AlarmManager::G80_TOUCH_COUNT);
     if(!std::isfinite(s.feedback.linearMeanError))return fail(AlarmManager::G80_LINEAR_ERROR_INVALID);
     if(!std::isfinite(s.feedback.rotaryMeanError))return fail(AlarmManager::G80_ROTARY_ERROR_INVALID);
     if(s.feedback.linearMeanError>s.request.config.maxMeanErrorMm)return fail(AlarmManager::G80_LINEAR_REPEAT);
@@ -560,15 +925,34 @@ bool NCManager::PollG80SameThread()
         for(unsigned i=0;i<6U;++i)CoordSys.commandedMCS[i]=s.endpoint[i];
         s.endpointCommitted=true;
     }
-    if(s.program.a>=0&&!s.originCommitted){
+    const auto quality = G80Measure::CheckQuality(s.request.groove,s.feedback.grooveWidthMm,measure,s.measureResult);
+    if (quality.status == G80Measure::QualityStatus::Invalid) return fail(AlarmManager::G80_STATISTICS);
+    if (quality.status == G80Measure::QualityStatus::Outside) {
+        if (!m_motion.ReleaseG80Barrier(s.session,s.identity,s.owner)) return false;
+        s.success=false;s.active=false;s.claimed=true;s.ncFault=NCQuality;s.alarmCode=AlarmManager::G80_MEASURE_TOLERANCE;
+        PublishG80SameThread();
+        AlarmManager::GetInstance().Trigger(s.alarmCode,s.sourceLine);m_state=NCState::ALARM;
+        PrintG80DiagnosticLine("[MEASURE] event=TOLERANCE_FAIL session=%llu G=%d error1=%.9f error2=%.9f limit=%.9f coordinateWrite=0\n",
+            static_cast<unsigned long long>(s.session),s.directGCode,quality.differenceU,quality.differenceV,quality.limit);
+        return true;
+    }
+    const bool commitSparkOrigin=spark && !s.program.simulation && s.sparkOriginMask;
+    if((G80::ChangesWorkOrigin(s.program.a)||commitSparkOrigin)&&!s.originCommitted){
         if(!m_motion.HasExactExecutionDrainAcknowledgement(s.epoch,s.owner))return false;
         if(!s.originPrepared){
+            if (spark) return fail(AlarmManager::G80_ORIGIN_PREPARE);
             G80::Point6 desired{};
-            if(!CoordSys.PrepareG80OriginTransition(s.feedback.meanMCS,s.program.authoredMask,s.program.a,
-                s.program.l,s.originCandidate,s.meanWCS,desired))return fail(AlarmManager::G80_ORIGIN_PREPARE);
+            const bool prepared=tableWrite?
+                CoordSys.PrepareG80MeasurementTableEdit(s.frame,measure,s.measureResult,s.measureEdit,s.originCandidate):
+                measuring?CoordSys.PrepareG80OriginTransition(s.measureResult.centerMCS,s.program.authoredMask,
+                    s.program.a,measure.desiredWork,s.originCandidate,s.meanWCS,desired):
+                CoordSys.PrepareG80OriginTransition(s.feedback.meanMCS,s.program.authoredMask,s.program.a,
+                    s.program.l,s.originCandidate,s.meanWCS,desired);
+            if(!prepared)return fail(tableWrite?AlarmManager::G80_MEASURE_DATUM:AlarmManager::G80_ORIGIN_PREPARE);
             s.originPrepared=true;
         }
-        const auto commit=m_motion.TryCommitG80OriginTranslation(s.frame,s.originCandidate,s.epoch,s.owner,s.session);
+        const auto commit=m_motion.TryCommitG80OriginTranslation(s.frame,s.originCandidate,s.epoch,s.owner,s.session,
+            tableWrite?&s.measureEdit:nullptr);
         if(commit==MotionNCTranslationTransitionResult::DEFERRED)return false;
         if(commit!=MotionNCTranslationTransitionResult::ACCEPTED)return fail(AlarmManager::G80_ORIGIN_COMMIT);
         // Motion committed both the descriptor and CoordinateManager row under
@@ -578,10 +962,48 @@ bool NCManager::PollG80SameThread()
         m_motion.SetNextCommandTranslation(s.originCandidate);
         ClearPathCoreReplayHistorySameThread();InvalidatePathCoreReturnCursorSameThread();
         s.frame=s.originCandidate;s.originCommitted=true;
+        if (commitSparkOrigin) {
+            CoordSys.ClearG213OriginPreview();
+            if (s.sparkSaveRequested) {
+                bool saved=false;
+                try {saved=CoordSys.SaveWCSTable();} catch (...) {}
+                if (!saved) return fail(AlarmManager::G80_MEASURE_SAVE);
+            }
+        }
+        if(tableWrite){
+            bool saved=false;
+            try{saved=CoordSys.SaveG80MeasurementTableEdit(s.measureEdit);}catch(...){saved=false;}
+            if(!saved){
+                PrintG80DiagnosticLine("[MEASURE] event=SAVE_FAILED command=%c%u row=%d RAMcommit=1\n",
+                    s.directGCode?'G':'O',s.directGCode?static_cast<unsigned>(s.directGCode):G80Measure::Number(measure.kind),
+                    s.measureEdit.rowCode);
+                return fail(AlarmManager::G80_MEASURE_SAVE);
+            }
+        }
     }
     if(!m_motion.ReleaseG80Barrier(s.session,s.identity,s.owner))return false;
+    if (spark) {
+        CoordSys.ClearG213OriginPreview();
+        ForceEDMPLCOutputsOffSameThread("G213_COMPLETE");
+    }
     s.success=true;s.active=false;s.claimed=true;PublishG80SameThread();UpdateSystemVariables();
     LogG80CompletedCoordinatesSameThread();
+    if(s.request.groove.enabled)PrintG80DiagnosticLine("[GROOVE] event=COMPLETE command=%s session=%llu axis=%u widthMm=%.9f Cindexed=%u returnCenter=1 A=%d coordinateWrite=%u\n",
+        s.directGCode?"G200":"O5000",static_cast<unsigned long long>(s.session),s.request.groove.axis,s.feedback.grooveWidthMm,
+        s.feedback.grooveIndexed?1U:0U,s.program.a,s.originCommitted?1U:0U);
+    if(measuring)PrintG80DiagnosticLine("[MEASURE] event=COMPLETE command=%c%u session=%llu hits=%u mask=%u size1=%.9f size2=%.9f angle=%.9f residual=%.9f Cindexed=%u virtual=%u write=%u\n",
+        s.directGCode?'G':'O',s.directGCode?static_cast<unsigned>(s.directGCode):G80Measure::Number(measure.kind),
+        static_cast<unsigned long long>(s.session),s.measureResult.touchCount,
+        s.measureResult.mask,s.measureResult.sizeU,s.measureResult.sizeV,s.measureResult.angleDeg,s.measureResult.errorMm,
+        s.measureResult.indexed?1U:0U,s.measureResult.virtualCenter?1U:0U,s.originCommitted?1U:0U);
+    if (measure.kind==Kind::TwoHole) PrintG80DiagnosticLine("[MEASURE] event=TWO_HOLE firstXY=(%.9f,%.9f) secondXY=(%.9f,%.9f) span=%.9f correction=%.9f\n",
+        s.measureResult.centerMCS[0],s.measureResult.centerMCS[1],s.measureResult.auxiliaryMCS[0],s.measureResult.auxiliaryMCS[1],
+        s.measureResult.span,G80Measure::TwoHoleCorrection(measure,s.measureResult));
+    if (measure.kind==Kind::Height) PrintG80DiagnosticLine("[MEASURE] event=Z_SAMPLES count=%u Z=(%.9f,%.9f,%.9f,%.9f) step=%.9f range=%.9f\n",
+        s.measureResult.heightCount,s.measureResult.heights[0],s.measureResult.heights[1],s.measureResult.heights[2],
+        s.measureResult.heights[3],s.measureResult.sizeU,s.measureResult.sizeV);
+    if (measure.kind==Kind::ElectrodeRemeasure) PrintG80DiagnosticLine("[MEASURE] event=ELECTRODE_RECHECK H=%u baselineZ=%.9f measuredZ=%.9f deltaZ=%.9f\n",
+        measure.destination,s.measureResult.sizeU,s.measureResult.sizeV,s.measureResult.electrodeDeltaZ);
     PrintG80DiagnosticLine("[G80] build=EDM279 event=COMPLETE session=%llu slowCount=%u origin=%d retreat=%u coordinateWrite=%u\n",
         static_cast<unsigned long long>(s.session),s.feedback.slowCount,s.program.a,s.program.k,s.originCommitted?1U:0U);
     return true;

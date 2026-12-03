@@ -146,6 +146,14 @@ namespace NCPhysicalProgramControl
         return -1;
     }
 
+    inline bool SingleG76FollowsStop(const NCProgramCache& cache,int first,int target) noexcept
+    {
+        // Keep existing marker adjacency. The cached comment path cannot
+        // traverse the controls accepted by a full program preflight.
+        return first>=0 && target>=first && cache.TryGetLine(target) &&
+            (target==cache.FirstNonMarkerPC(first) || target==cache.FirstSingleG76CandidatePC(first));
+    }
+
     inline bool Scoped(const NCProgramCache& cache,int first,int terminal,int pc) noexcept
     {
         const auto* row=cache.TryGetLine(pc);

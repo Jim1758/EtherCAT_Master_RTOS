@@ -9,6 +9,8 @@
 struct MotionG80Feedback
 {
     G80::Feedback cycle{};
+    G80Measure::Result measurement{};
+    G213::Status spark{};
     MotionExecutionIdentity identity{};
     MotionOwnerLease owner{};
     G80::Point6 endpointMCS{};
@@ -16,6 +18,7 @@ struct MotionG80Feedback
     // velocityNative is commanded native units/s, never inferred actual speed).
     G80::Point6 commandMCS{}, velocityNative{}, actualMCS{};
     std::uint64_t session=0;
+    std::uint64_t sparkSampleUs=0,sparkClockFrequency=0;
     double voltageV=0.0;
     std::uint32_t runtimeFault=0;
     bool alarmReported=false; // Set by RT only after it submitted this event to AlarmManager.
@@ -27,6 +30,7 @@ struct MotionG80Feedback
     double simProjectedDistance=0.0,simPlaneDistance=0.0;
     bool simContact=false;
     bool accepted=false,started=false,terminal=false,completed=false,endpointCommitted=false;
+    bool sparkEnabled=false;
 
     bool ReportedAlarmFor(std::uint64_t expectedSession,const MotionExecutionIdentity& expectedIdentity,
         const MotionOwnerLease& expectedOwner,int expectedCode) const noexcept

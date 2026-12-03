@@ -311,7 +311,9 @@ inline Status Build(const Geometry& source,Descriptor& output) noexcept
         }
         if(NCG76OrbitContour::FinishEnabled(geometry)&&NCG76OrbitContour::IsStraightSideContour(geometry)){
             const unsigned count=NCG76OrbitContour::FinishLegCount(geometry);
-            for(unsigned i=NCG76SphereRuntimeGeometry::HasJoinedBottomContour(geometry)?1U:0U;i<count+2U;++i){
+            const bool ball=NCG76OrbitContour::IsBallRadial(geometry);
+            for(unsigned i=(ball||NCG76SphereRuntimeGeometry::HasJoinedBottomContour(geometry))?1U:0U;
+                i<count+(ball?1U:2U);++i){
                 const Stage stage=i==0U?Stage::CircleEntry:i==count+1U?Stage::ReturnCenter:Stage::ContourFinish;
                 const unsigned side=stage==Stage::ContourFinish?i-1U:0U;
                 Span span{};const auto status=Detail::SpanUnchecked(p,stage,side,span);
@@ -504,6 +506,13 @@ inline Status Evaluate(const Descriptor& p,const Cursor& cursor,Sample& output) 
            !NCG76SphereRetreat::SphericalSpiralSample(p.geometry,span,cursor.fraction,
                sample.position,sample.center,sample.tangent))return Status::InvalidGeometry;
     }
+    else if((!NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)||NCG76OrbitContour::IsBallMeridian(p.geometry))&&
+            NCG76SphereRetreat::IsContourCurve(p.geometry,Detail::ContourRetreatStage(stage),cursor.span.layerIndex)){
+        const unsigned layer=NCG76SphereRetreat::CurveLayer(p.geometry,Detail::ContourRetreatStage(stage),cursor.span.layerIndex);
+        Point3 curvature{};
+        if(!NCG76OrbitContour::GrowthCurveAt(p.geometry,layer,cursor.fraction,sample.position,sample.center,
+            sample.tangent,curvature))return Status::InvalidGeometry;
+    }
     else if(NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)){
         NCG76SphereRetreat::Span span{};
         if(!NCG76SphereRetreat::GetSpan(p.geometry,Detail::ContourRetreatStage(stage),cursor.span.layerIndex,span,pieceIndex)||
@@ -524,19 +533,16 @@ inline Status Evaluate(const Descriptor& p,const Cursor& cursor,Sample& output) 
             for(unsigned a=0U;a<3U;++a)sample.tangent[a]=delta[a]/norm;
         }
     }
-    else if(stage==Stage::ContourNominal&&NCG76OrbitContour::IsSpiralLeg(p.geometry,cursor.span.layerIndex)){
-        Point3 curvature{};
-        if(!NCG76OrbitContour::SpiralAt(p.geometry,cursor.fraction,sample.position,sample.center,
-            sample.tangent,curvature))return Status::InvalidGeometry;
-    }
     else if(p.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour){
         NCG76SphereRetreat::Span span{};const auto mapped=Detail::ContourRetreatStage(stage);
         if(!NCG76SphereRetreat::GetSpan(p.geometry,mapped,cursor.span.layerIndex,span)||
            !NCG76SphereRetreat::Evaluate(p.geometry,span,cursor.fraction,sample.position,sample.center))return Status::InvalidGeometry;
-        if(stage==Stage::Orbit){
+        double angleStart=0.0,angleEnd=0.0,radius=0.0;unsigned circleLayer=0U;
+        if(NCG76SphereRetreat::ArcParameters(p.geometry,span,angleStart,angleEnd,radius,circleLayer)){
             Point8 point{};Point3 curvature{};
-            if(!NCG76SphereRuntimeGeometry::CircleAt(p.geometry,0U,
-                cursor.fraction==1.0?NCG76SphereRuntimeGeometry::TwoPi:cursor.fraction*NCG76SphereRuntimeGeometry::TwoPi,
+            const double angle=cursor.fraction==0.0?angleStart:cursor.fraction==1.0?angleEnd:
+                angleStart+cursor.fraction*(angleEnd-angleStart);
+            if(!NCG76SphereRuntimeGeometry::CircleAt(p.geometry,circleLayer,angle,
                 point,sample.tangent,curvature))return Status::InvalidGeometry;
         }else{
             Point8 begin{},end{},center{};double length=0.0,prefix=0.0;

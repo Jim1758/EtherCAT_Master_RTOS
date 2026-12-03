@@ -4,6 +4,7 @@
 #include "PLCManager.h"
 #include "NCPLCMap.h"
 #include "AlarmManager.h"
+#include <algorithm>
 #include <cstdint>
 #include <cmath>
 #include <cstdarg>
@@ -24,6 +25,15 @@ void PrintCollisionDiagnostic(const char* format, ...) noexcept {
         return;
     }
     RtPrintf("%s",line);
+}
+
+// DR200 is a signed 32-bit counter. A wrap is one count in the same direction.
+std::int32_t ManualMpgDelta(std::int32_t current, std::int32_t previous) noexcept
+{
+    std::int64_t delta = static_cast<std::int64_t>(current) - previous;
+    if (delta > 2147483647LL) delta -= 4294967296LL;
+    else if (delta < -2147483648LL) delta += 4294967296LL;
+    return static_cast<std::int32_t>(delta);
 }
 }
 
@@ -153,7 +163,11 @@ void NCPLCManager::Process()
     {
         m_prevCycleStart = diagnosticStartLevel;
         m_cycleStartRearmRequired = true;
-        m_lastMPGCount = static_cast<int32_t>(m_plc.GetMemory("DR", NCPLC::DR::MPG_ENCODER_COUNT)); // Safety gate skips ProcessManualInputs(). Keep DR200 baseline synchronized so clearing safety cannot replay handwheel counts accumulated during the stop.
+        if (!ProcessG213ManualInputs(true))
+        {
+            // The normal manual input handler is skipped by the safety gate.
+            m_lastMPGCount = static_cast<std::int32_t>(m_plc.GetMemory("DR", NCPLC::DR::MPG_ENCODER_COUNT));
+        }
         SyncNCStateToPLC();
         return;
     }
@@ -677,8 +691,161 @@ bool NCPLCManager::ApplyManualCollisionGateSameThread(bool mpgInputSelected) noe
     return true;
 }
 
+bool NCPLCManager::ProcessG213ManualInputs(bool safetyBlocked) noexcept
+{
+    std::uint64_t session = 0U;
+    unsigned lockedAxis = 0U;
+    bool gapStable = false, simulation = false;
+    const bool active = m_nc.GetG213ManualScope(session, lockedAxis, gapStable, simulation);
+    if (!active && m_g213ManualSession == 0U && !m_g213ManualReleaseRequired) return false;
+
+    const auto count = static_cast<std::int32_t>(m_plc.GetMemory("DR", NCPLC::DR::MPG_ENCODER_COUNT));
+    const auto delta = ManualMpgDelta(count, m_lastMPGCount);
+    m_lastMPGCount = count;
+    bool neutral = delta == 0;
+    for (int i = 0; i < NCPLC::AXIS_COUNT; ++i)
+    {
+        m_prevJogPositive[i] = m_plc.Get_C(NCPLC::C::AxisPoint(NCPLC::C::JOG_POSITIVE_BASE, i));
+        m_prevJogNegative[i] = m_plc.Get_C(NCPLC::C::AxisPoint(NCPLC::C::JOG_NEGATIVE_BASE, i));
+        neutral = neutral && !m_prevJogPositive[i] && !m_prevJogNegative[i];
+        m_jogPositive[i] = m_jogNegative[i] = false;
+    }
+    m_manualMoveMode = ManualMoveMode::NONE;
+    if (!active)
+    {
+        // Consume held inputs through handoff. A fresh press is required to
+        // start ordinary manual motion after a G213 stop or fault.
+        m_g213ManualSession = 0U;
+        m_g213ManualInputMode = ManualMoveMode::NONE;
+        m_g213MpgAxis = -1;
+        m_g213MpgMultiplier = 0U;
+        m_g213ManualReleaseRequired = safetyBlocked || !neutral;
+        return true;
+    }
+
+    const bool jog = m_plc.Get_C(NCPLC::C::JOG_MODE);
+    const bool fineJog = m_plc.Get_C(NCPLC::C::FINE_JOG_MODE);
+    const bool inch = m_plc.Get_C(NCPLC::C::INCH_JOG_MODE);
+    const bool mpg = m_plc.Get_C(NCPLC::C::MPG_MODE);
+    const bool modeValid = !inch && (static_cast<unsigned>(jog) + fineJog + mpg) <= 1U;
+    const auto mode = !modeValid ? ManualMoveMode::NONE : jog ? ManualMoveMode::CONTINUOUS_JOG :
+        fineJog ? ManualMoveMode::FINE_JOG : mpg ? ManualMoveMode::MPG : ManualMoveMode::NONE;
+
+    if (m_manualMotionLease.IsValid() && !m_motion.IsMotionOwnerLeaseCurrent(m_manualMotionLease))
+        m_manualMotionLease = MotionOwnerLease{};
+    if (!m_manualMotionLease.IsValid())
+        for (auto& moving : m_jogActive) moving = false;
+
+    const bool controlAllowed = !safetyBlocked && m_servoReady &&
+        m_nc.GetMode() == NCOperationMode::MDI && m_nc.GetState() == NCState::RUN &&
+        !m_nc.Homing.IsActive() && !AlarmManager::GetInstance().HasAlarm() &&
+        !m_manualMotionLease.IsValid() && !m_nc.GetCoordSys().IsManualFrameEnabled() &&
+        !m_plc.Get_C(NCPLC::C::CONTROLLED_STOP) && !m_plc.Get_C(NCPLC::C::RESET) &&
+        (simulation || m_collisionValid) && !m_collisionShortActive && lockedAxis < 3U;
+    bool selectionChanged = session != m_g213ManualSession || mode != m_g213ManualInputMode;
+    m_g213ManualSession = session;
+    m_g213ManualInputMode = mode;
+
+    int mpgAxis = -1;
+    unsigned multiplier = 0U, axisSelections = 0U, multiplierSelections = 0U;
+    if (mode == ManualMoveMode::MPG)
+    {
+        for (int i = 0; i < NCPLC::AXIS_COUNT; ++i)
+            if (m_plc.Get_C(NCPLC::C::AxisPoint(NCPLC::C::MPG_AXIS_SELECT_BASE, i)))
+            {
+                mpgAxis = i;
+                ++axisSelections;
+            }
+        constexpr int points[] = {NCPLC::C::MPG_MULTIPLIER_X1, NCPLC::C::MPG_MULTIPLIER_X10,
+            NCPLC::C::MPG_MULTIPLIER_X100, NCPLC::C::MPG_MULTIPLIER_X1000};
+        constexpr unsigned scales[] = {1U, 10U, 100U, 1000U};
+        for (unsigned i = 0U; i < 4U; ++i)
+            if (m_plc.Get_C(points[i]))
+            {
+                multiplier = scales[i];
+                ++multiplierSelections;
+            }
+        if (axisSelections != 1U || multiplierSelections != 1U)
+        {
+            mpgAxis = -1;
+            multiplier = 0U;
+        }
+        selectionChanged = selectionChanged || mpgAxis != m_g213MpgAxis || multiplier != m_g213MpgMultiplier;
+    }
+    m_g213MpgAxis = mpgAxis;
+    m_g213MpgMultiplier = multiplier;
+
+    const bool mayRearm = controlAllowed && modeValid && gapStable;
+    if (!mayRearm || selectionChanged) m_g213ManualReleaseRequired = true;
+    if (mayRearm && neutral) m_g213ManualReleaseRequired = false;
+    bool manualValid = mayRearm && !selectionChanged && !m_g213ManualReleaseRequired;
+    G80::Point6 jogVelocity{}, mpgStep{};
+    const auto driveReady = [&](unsigned i, bool positive) noexcept {
+        const auto& axis = m_motion.GetAxisContext(static_cast<int>(i));
+        return axis.isExist && axis.axisType == AxisType::LINEAR && axis.isServoOn &&
+            !axis.isFault && !axis.isLagAlarm && axis.state == MotionState::MotionState_INTERPOLATING &&
+            !axis.hardLimitPositive && !axis.hardLimitNegative &&
+            !(positive ? axis.positiveTravelBlocked : axis.negativeTravelBlocked) &&
+            m_nc.GetCoordSys().GetInvalidSoftwareTravelLimitMask(axis) == 0U;
+    };
+    if (manualValid && mode == ManualMoveMode::MPG)
+    {
+        manualValid = mpgAxis >= 0 && mpgAxis < 3 && static_cast<unsigned>(mpgAxis) != lockedAxis;
+        if (manualValid && delta != 0)
+        {
+            const auto& axis = m_motion.GetAxisContext(mpgAxis);
+            const double step = static_cast<double>(delta) * axis.MPG_BASE_DISTANCE * multiplier;
+            manualValid = driveReady(mpgAxis, delta > 0) && std::isfinite(step) && axis.MPG_BASE_DISTANCE > 0.0 &&
+                std::isfinite(axis.MPG_MAX_PPS) && axis.MPG_MAX_PPS > 0.0;
+            if (manualValid) mpgStep[mpgAxis] = step;
+        }
+    }
+    else if (manualValid && (mode == ManualMoveMode::CONTINUOUS_JOG || mode == ManualMoveMode::FINE_JOG))
+    {
+        const double speedPercent = m_plc.GetMemory("R", NCPLC::R::JOG_SPEED_PERCENT);
+        const double percent = std::isfinite(speedPercent) ?
+            (std::min)(100.0, (std::max)(0.0, std::trunc(speedPercent))) : 0.0;
+        const bool f1 = m_plc.Get_C(NCPLC::C::FINE_JOG_SPEED_0001);
+        const bool f10 = m_plc.Get_C(NCPLC::C::FINE_JOG_SPEED_0010);
+        const bool f100 = m_plc.Get_C(NCPLC::C::FINE_JOG_SPEED_0100);
+        const bool f1000 = m_plc.Get_C(NCPLC::C::FINE_JOG_SPEED_1000);
+        manualValid = jog || (static_cast<unsigned>(f1) + f10 + f100 + f1000) == 1U;
+        for (unsigned i = 0U; manualValid && i < 3U; ++i)
+        {
+            const bool positive = m_prevJogPositive[i], negative = m_prevJogNegative[i];
+            if (i == lockedAxis || (!positive && !negative)) continue;
+            const auto& axis = m_motion.GetAxisContext(static_cast<int>(i));
+            manualValid = positive != negative && driveReady(i, positive) &&
+                std::isfinite(axis.resolution_PPR) && axis.resolution_PPR > 0.0 &&
+                std::isfinite(axis.finalLead) && axis.finalLead > 0.0 &&
+                std::isfinite(axis.maxVel_PPS) && axis.maxVel_PPS > 0.0;
+            if (!manualValid) break;
+            const double requestedPPS = jog ? axis.JOG_MAX_PPS * (percent / 100.0) :
+                f1 ? axis.FINE_JOG_0001_PPS : f10 ? axis.FINE_JOG_0010_PPS :
+                f100 ? axis.FINE_JOG_0100_PPS : axis.FINE_JOG_1000_PPS;
+            if (!std::isfinite(requestedPPS) || requestedPPS <= 0.0) continue;
+            const double velocity = (std::min)(requestedPPS, axis.maxVel_PPS) / (axis.resolution_PPR / axis.finalLead);
+            if (std::isfinite(velocity)) jogVelocity[i] = positive ? velocity : -velocity;
+        }
+    }
+    else manualValid = false;
+    if (!manualValid)
+    {
+        // Terminate a pending RT handwheel target on invalid or changed
+        // selections. Return to neutral before accepting new input.
+        jogVelocity = {};
+        mpgStep = {};
+        if (!neutral) m_g213ManualReleaseRequired = true;
+    }
+    (void)m_nc.SubmitG213ManualIntent(session, jogVelocity, mpgStep, manualValid,
+        neutral && controlAllowed && modeValid);
+    return true;
+}
+
 void NCPLCManager::ProcessManualInputs()
 {
+    if (ProcessG213ManualInputs(false)) return;
+
     // =========================================================
     // Manual Move Mode (四種模式必須 One-Hot)
     // C19=Normal Continuous JOG, C23=Fine Continuous JOG, C24=INCH JOG, C21=MPG
@@ -1059,11 +1226,7 @@ void NCPLCManager::ProcessManualInputs()
     else if (mpgX1000) mpgMultiplier = 1000.0;
 
     const int32_t currentMPGCount = static_cast<int32_t>(m_plc.GetMemory("DR", NCPLC::DR::MPG_ENCODER_COUNT));
-    int64_t mpgDelta64 = static_cast<int64_t>(currentMPGCount) - static_cast<int64_t>(m_lastMPGCount); // Signed 32-bit wrap-safe delta
-
-    if (mpgDelta64 > 2147483647LL) mpgDelta64 -= 4294967296LL;
-    else if (mpgDelta64 < -2147483648LL) mpgDelta64 += 4294967296LL;
-    int32_t mpgDeltaCount = static_cast<int32_t>(mpgDelta64);
+    std::int32_t mpgDeltaCount = ManualMpgDelta(currentMPGCount, m_lastMPGCount);
 
     m_lastMPGCount = currentMPGCount; // Always consume the current counter value.
 

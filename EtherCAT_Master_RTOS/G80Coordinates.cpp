@@ -231,9 +231,20 @@ bool BuildOriginSnapshot(const NCTranslationSnapshot& previous,
     NCTranslationSnapshot& candidate, Point6& meanWCS, Point6& desiredWCS,
     CoordinateError& error) noexcept
 {
+    Point6 requestedWCS{};
+    requestedWCS.fill(lValue);
+    return BuildOriginSnapshot(previous,meanMCS,authoredMask,action,requestedWCS,
+        candidate,meanWCS,desiredWCS,error);
+}
+
+bool BuildOriginSnapshot(const NCTranslationSnapshot& previous,
+    const Point6& meanMCS, std::uint32_t authoredMask, int action, const Point6& requestedWCS,
+    NCTranslationSnapshot& candidate, Point6& meanWCS, Point6& desiredWCS,
+    CoordinateError& error) noexcept
+{
     error = CoordinateError::None;
     if (!ValidateFrame(previous, error)) return false;
-    if (action < 0 || action > 2 || (action == 1 && !std::isfinite(lValue)))
+    if (!ChangesWorkOrigin(action) || (action == SetOriginValue && !Finite(requestedWCS)))
         return Fail(CoordinateError::InvalidOriginAction, error);
     if (!authoredMask || (authoredMask & ~63U)) return Fail(CoordinateError::InvalidOriginMask, error);
     for (unsigned axis = 0U; axis < 6U; ++axis)
@@ -247,7 +258,7 @@ bool BuildOriginSnapshot(const NCTranslationSnapshot& previous,
     desired = mean;
     for (unsigned axis = 0U; axis < 6U; ++axis)
         if (authoredMask & (1U << axis))
-            desired[axis] = action == 0 ? 0.0 : (action == 1 ? lValue : mean[axis] * 0.5);
+            desired[axis] = action == ZeroOrigin ? 0.0 : (action == SetOriginValue ? requestedWCS[axis] : mean[axis] * 0.5);
 
     NCTranslationSnapshot evaluated{};
     if (!FrameAtAngle(previous, meanMCS, evaluated, error)) return false;

@@ -782,6 +782,8 @@ void PLCManager::Init()
     std::memset(m_O, 0, sizeof(m_O));
     std::memset(m_A, 0, sizeof(m_A));
     m_edmOutputWord.store(0U, std::memory_order_release);
+    m_g213HardwareWord.store(0U, std::memory_order_release);
+    m_edmScanOutputWord = 0U;
     PublishAuxiliaryOutputs(-1, -1, 0U);
     m_auxiliaryFinishLevel.store(0U, std::memory_order_release);
     std::memset(m_S, 0, sizeof(m_S));
@@ -827,6 +829,8 @@ void PLCManager::Close_PLC()
     std::memset(m_O, 0, sizeof(m_O));
     std::memset(m_A, 0, sizeof(m_A));
     m_edmOutputWord.store(0U, std::memory_order_release);
+    m_g213HardwareWord.store(0U, std::memory_order_release);
+    m_edmScanOutputWord = 0U;
     PublishAuxiliaryOutputs(-1, -1, 0U);
     m_auxiliaryFinishLevel.store(0U, std::memory_order_release);
     std::memset(m_S, 0, sizeof(m_S));
@@ -868,6 +872,11 @@ bool PLCManager::LoadLogicProgram(const std::string& filepath)
     {
         AutoLockCS lock(&m_logicCS);
         NCPlcExchange::Instance().NewProgram();
+        m_g213HardwareWord.store(0U, std::memory_order_release);
+        Set_C(NCPLC::C::SPARK_EDGE_PERMIT, false);
+        Set_C(NCPLC::C::SPARK_EDGE_POWER_ON, false);
+        Set_C(NCPLC::C::SPARK_EDGE_FINISH, false);
+        Set_C(NCPLC::C::SPARK_EDGE_POWER_OFF, false);
         m_tasks.swap(tempTasks);
         m_customVars.swap(tempVars);
         ResetAllStatefulDevices();
@@ -1002,7 +1011,12 @@ double PLCManager::GetOperandAsDouble(const PLCOperand& op) {
     case 0: return m_I[addr];
     case 1: return m_O[addr];
     case 2: return Get_C(addr);
-    case 3: return Get_S(addr); // V7.4.3: restore S as readable operand.
+    case 3:
+        if (addr == NCPLC::S::SPARK_EDGE_REQUEST)
+            return (m_edmScanOutputWord & G213PLC::RequestBit) != 0U;
+        if (EDM137PLC::ReservedPoint(addr))
+            return (m_edmScanOutputWord & EDM137PLC::PointBit(addr)) != 0U;
+        return Get_S(addr);
     case 4: return m_A[addr]; // V7.4.3: restore A as readable operand.
     case 5: return m_T[addr].done ? 1.0 : 0.0;
     case 6: return GetReg_R(addr);
@@ -1087,7 +1101,12 @@ void PLCManager::SetOperandFromDouble(const PLCOperand& op, double val) {
         }
         break;
     case 1: m_O[addr] = (val != 0); break;
-    case 2: Set_C(addr, val != 0); break;
+    case 2:
+        if (addr == NCPLC::C::SPARK_EDGE_PERMIT) m_g213FeedbackWrites |= G213PLC::PermitBit;
+        if (addr == NCPLC::C::SPARK_EDGE_POWER_ON) m_g213FeedbackWrites |= G213PLC::PowerOnBit;
+        if (addr == NCPLC::C::SPARK_EDGE_POWER_OFF) m_g213FeedbackWrites |= G213PLC::PowerOffBit;
+        Set_C(addr, val != 0);
+        break;
     case 3: Set_S(addr, val != 0); break;
     case 4: m_A[addr] = (val != 0); break;
     case 0:
@@ -1250,6 +1269,13 @@ void PLCManager::RunCycleLocked(int delta_ms, std::uint64_t ioStampMs)
         }
     }
 
+    // Latch all EDM bits together for this ladder scan. In a software-only
+    // scan or on missing PDO feedback, hide both G213 bits together.
+    m_edmScanOutputWord = ReadEDMOutputWord();
+    if (!ioStampMs && (m_edmScanOutputWord & G213PLC::RequestBit) != 0U)
+        m_edmScanOutputWord = 0U;
+
+    m_g213FeedbackWrites = 0U;
     // RTOS Task Scheduler based on Cycle Time
     for (size_t taskIndex = 0; taskIndex < m_tasks.size(); ++taskIndex) {
         PLCTask& task = m_tasks[taskIndex];
@@ -1305,6 +1331,23 @@ void PLCManager::RunCycleLocked(int delta_ms, std::uint64_t ioStampMs)
             }
         }
     }
+
+    bool sparkSafetyReady = Get_C(NCPLC::C::SERVO_READY) &&
+        !Get_C(NCPLC::C::EMERGENCY_STOP) && !Get_C(NCPLC::C::CONTROLLED_STOP) &&
+        !Get_C(NCPLC::C::RESET) && !Get_C(NCPLC::C::EDM_PROTECTION_BYPASS);
+    for (int axis = 0; sparkSafetyReady && axis < NCPLC::AXIS_COUNT; ++axis)
+        if (Get_C(NCPLC::C::AxisPoint(NCPLC::C::AXIS_PROTECT_STOP_BASE, axis))) sparkSafetyReady = false;
+    // A retained C value cannot count as fresh hardware evidence. A ladder
+    // task must update all three proof bits together; on scans where that task
+    // does not run, the old proof ages naturally instead of being restamped.
+    constexpr unsigned completeProof = G213PLC::PermitBit | G213PLC::PowerOnBit | G213PLC::PowerOffBit;
+    if (m_g213FeedbackWrites == completeProof)
+        m_g213HardwareWord.store(G213PLC::PackFeedback(ioStampMs,
+            sparkSafetyReady && Get_C(NCPLC::C::SPARK_EDGE_PERMIT),
+            Get_C(NCPLC::C::SPARK_EDGE_POWER_ON), Get_C(NCPLC::C::SPARK_EDGE_POWER_OFF)),
+            std::memory_order_release);
+    else if (!ioStampMs || !sparkSafetyReady || m_g213FeedbackWrites != 0U)
+        m_g213HardwareWord.store(0U, std::memory_order_release);
 
     ncExchange.PublishScan(m_I, m_O, m_R, m_DR, ioStampMs, GetReg_R(1), GetReg_R(2));
 
@@ -2575,8 +2618,49 @@ bool PLCManager::Get_A(int index) const {
 }
 
 void PLCManager::PublishEDMOutputs(unsigned word) noexcept {
-    // Only the NC owner can publish one coherent S80/S92/S93 image.
+    // Ordinary NC machining owns the existing S80/S92/S93 image.
     m_edmOutputWord.store(word & EDM137PLC::OutputMask, std::memory_order_release);
+}
+
+bool PLCManager::ReadG213HardwareFeedback(bool& permit, bool& powerOn, bool& powerOff) const noexcept
+{
+    return G213PLC::ReadFeedback(m_g213HardwareWord.load(std::memory_order_acquire),
+        NCPlcClockMs(), permit, powerOn, powerOff);
+}
+
+void PLCManager::PublishG213PowerRequest(
+    std::uint64_t session, const void* context, G213PowerGuard guard) noexcept
+{
+    G213PowerRequest request{};
+    request.context = context;
+    request.guard = guard;
+    request.session = session;
+    request.issuedMs = NCPlcClockMs();
+    if (!session || !request.issuedMs || !context || !guard || !guard(context, session) ||
+        !m_g213PowerRequest.Publish(request))
+    {
+        PublishEDMOutputs(0U);
+        return;
+    }
+    m_edmOutputWord.store(G213PLC::RequestWord, std::memory_order_release);
+}
+
+unsigned PLCManager::ReadEDMOutputWord() const noexcept
+{
+    const unsigned word = m_edmOutputWord.load(std::memory_order_acquire);
+    if ((word & G213PLC::RequestBit) == 0U) return word;
+    G213PowerRequest request{};
+    bool permit = false, powerOn = false, powerOff = false;
+    // Independent PLC consumption revalidates NC age, the physical ladder
+    // snapshot and the exact RT grant, including when the NC scan is stalled.
+    if (word != G213PLC::RequestWord || !m_g213PowerRequest.Read(request).Ready() ||
+        !request.session || !request.context || !request.guard ||
+        !G213PLC::Fresh(NCPlcClockMs(), request.issuedMs, G213PLC::PublisherMaxAgeMs) ||
+        !ReadG213HardwareFeedback(permit, powerOn, powerOff) || !permit ||
+        !request.guard(request.context, request.session) ||
+        m_edmOutputWord.load(std::memory_order_acquire) != word)
+        return 0U;
+    return word;
 }
 
 void PLCManager::PublishAuxiliaryOutputs(
@@ -2624,7 +2708,7 @@ void PLCManager::Set_S(int index, bool value) {
     if (index >= NCPLC::S::ROTARY_SPINDLE_ACTIVE_BASE &&
         index < NCPLC::S::ROTARY_SPINDLE_ACTIVE_BASE + NCPLC::S::ROTARY_SPINDLE_COUNT) return;
     if (index == 51 || index == 52) return; // EDM282: NC-owned request levels.
-    if (EDM137PLC::ReservedPoint(index)) return;
+    if (EDM137PLC::ReservedPoint(index) || index == NCPLC::S::SPARK_EDGE_REQUEST) return;
     if (index >= 0 && index < MAX_PLC_S) {
         m_S[index] = value ? 1 : 0;
     }
@@ -2641,8 +2725,10 @@ bool PLCManager::Get_S(int index) const {
     if (index == 51 || index == 52)
         return (m_auxiliaryRequestWord.load(std::memory_order_acquire) &
             (index == 51 ? 1U : 2U)) != 0U;
+    if (index == NCPLC::S::SPARK_EDGE_REQUEST)
+        return (ReadEDMOutputWord() & G213PLC::RequestBit) != 0U;
     if (EDM137PLC::ReservedPoint(index))
-        return (m_edmOutputWord.load(std::memory_order_acquire) & EDM137PLC::PointBit(index)) != 0U;
+        return (ReadEDMOutputWord() & EDM137PLC::PointBit(index)) != 0U;
     if (index >= 0 && index < MAX_PLC_S) {
         return m_S[index] != 0;
     }
@@ -2700,7 +2786,15 @@ void PLCManager::SetMemory(const std::string& prefix, int index, double value) {
     else if (prefix == "O" && index >= 0 && index < MAX_PLC_O) m_O[index] = (value != 0);
     else if (prefix == "A" && index >= 0 && index < MAX_PLC_A) m_A[index] = (value != 0); // 🌟 A 點
     else if (prefix == "S" && index >= 0 && index < MAX_PLC_S) Set_S(index, value != 0); // 🌟 S 點
-    else if (prefix == "C" && index >= 0 && index < MAX_PLC_C) Set_C(index, value != 0);
+    else if (prefix == "C" && index >= 0 && index < MAX_PLC_C)
+    {
+        // Only the PLC program may supply these physical feedback channels.
+        // C27 is an operator request and is still writable by HMI.
+        if (index != NCPLC::C::SPARK_EDGE_PERMIT &&
+            index != NCPLC::C::SPARK_EDGE_POWER_ON &&
+            index != NCPLC::C::SPARK_EDGE_POWER_OFF)
+            Set_C(index, value != 0);
+    }
     else if (prefix == "R" && index >= 0 && index < MAX_PLC_R) SetReg_R(index, ClampDoubleToInt32(value));
     else if (prefix == "DR" && index >= 0 && index < MAX_PLC_DR) SetReg_DR(index, ClampDoubleToInt32(value));
     else if (prefix == "F" && index >= 0 && index < MAX_PLC_F) m_F[index] = ClampDoubleToFloat(value);
@@ -2821,10 +2915,11 @@ void PLCManager::ExportPLCStatus(SHM_PLC_Status* pStatus) const
     std::memcpy(pStatus->O, m_O, sizeof(m_O));
     std::memcpy(pStatus->A, m_A, sizeof(m_A));
     std::memcpy(pStatus->S, m_S, sizeof(m_S));
-    const unsigned edmWord = m_edmOutputWord.load(std::memory_order_acquire);
+    const unsigned edmWord = ReadEDMOutputWord();
     pStatus->S[80] = (edmWord & EDM137PLC::FlushBit) != 0U;
     pStatus->S[92] = (edmWord & EDM137PLC::DischargeBit) != 0U;
     pStatus->S[93] = (edmWord & EDM137PLC::PolarityBit) != 0U;
+    pStatus->S[NCPLC::S::SPARK_EDGE_REQUEST] = (edmWord & G213PLC::RequestBit) != 0U;
     std::memcpy(pStatus->C, m_C, sizeof(m_C));
     std::memcpy(pStatus->R, m_R, sizeof(m_R));
     std::memcpy(pStatus->DR, m_DR, sizeof(m_DR));

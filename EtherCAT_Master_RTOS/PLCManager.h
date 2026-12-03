@@ -6,6 +6,7 @@
 #include "EDMManualShortRelease.h"
 #include "NCPLCMap.h"
 #include "NCPlcRuntimeFeedback.h"
+#include "G213PLCSignals.h"
 #include "EDMExecutionFeedbackChannel.h"
 static_assert(ATOMIC_INT_LOCK_FREE == 2, "EDM137 PLC image requires lock-free atomic unsigned");
 #include <string>
@@ -300,8 +301,8 @@ public:
     PLCLogicVerificationState GetLogicVerificationState() const;
 
     // EDM286 coherent commanded-output intent; not physical HV feedback.
-    unsigned ReadEDMOutputWord() const noexcept
-    { return m_edmOutputWord.load(std::memory_order_acquire); }
+    unsigned ReadEDMOutputWord() const noexcept;
+    bool ReadG213HardwareFeedback(bool& permit, bool& powerOn, bool& powerOff) const noexcept;
 
     // V7.6.3 Runtime Scan Health.
     // Read-only; no SHM dependency inside PLCManager.
@@ -311,8 +312,19 @@ private:
     void RunCycleLocked(int delta_ms, std::uint64_t ioStampMs);
     EDMManualShortRelease::Requests m_hmiShortRequests;
     friend class NCManager;
-    // Only the NC owner can publish these three reserved S points.
+    // The normal EDM publisher cannot assert the spark-edge request.
     void PublishEDMOutputs(unsigned word) noexcept;
+    using G213PowerGuard = bool (*)(const void*, std::uint64_t);
+    void PublishG213PowerRequest(std::uint64_t session, const void* context, G213PowerGuard guard) noexcept;
+    struct G213PowerRequest {
+        const void* context = nullptr;
+        G213PowerGuard guard = nullptr;
+        std::uint64_t session = 0U, issuedMs = 0U;
+    };
+    EDM53::Channel<G213PowerRequest, 128U> m_g213PowerRequest{};
+    std::atomic<std::uint64_t> m_g213HardwareWord{0U};
+    unsigned m_edmScanOutputWord = 0U; // PLC scan owner only.
+    unsigned m_g213FeedbackWrites = 0U; // C25/C26/C28 destinations written by the ladder in this scan.
     friend class NCPLCManager;
     void SetPositioningDryRunStatus(bool active) noexcept;
     void PublishNCRuntimeFeedback(const NCPlcRuntimeFeedback& feedback) noexcept;

@@ -1,6 +1,7 @@
 #include "NCPreparedBlockQueueShadow.h"
 #include "NCWorkCoordinateCode.h"
 #include "NCMachiningTimePolicy.h"
+#include "NCG80Direct.h"
 
 #include <cerrno>
 #include <cmath>
@@ -1139,6 +1140,15 @@ NCPreparedBlockQueueShadow::ClassifyLiteralBlock(
     result.primaryGCode = plan.primaryActionCode;
     result.firstMCode = block.mCount > 0 ? block.mCode[0] : -1;
 
+    if (NCG80Direct::Contains(block))
+    {
+        // Cycle arguments such as T and H belong to the measurement.
+        result.blockClass = NCPreparedBlockClass::AUXILIARY;
+        AddBarrier(result, NCPreparedBarrierKind::TABLE_WRITE,
+            NC_PREPARED_BARRIER_FLAG_TABLE_WRITE);
+        return result;
+    }
+
     bool hasPureModal = false;
     bool hasExplicitMotion = false;
     const int gCount = SafeGCodeCount(block);
@@ -1192,9 +1202,9 @@ NCPreparedBlockQueueShadow::ClassifyLiteralBlock(
             continue;
         }
 
-        // G80 may commit a new origin, including when its A word is absent.
-        // Never form later endpoints from the pre-contact coordinate frame.
-        if (code == 80)
+        // G80 resolves its final position at contact and may update the work origin.
+        // Later endpoints need the completed position and coordinate frame.
+        if (code == 80 || code == 185)
         {
             AddBarrier(result, NCPreparedBarrierKind::TABLE_WRITE,
                 NC_PREPARED_BARRIER_FLAG_TABLE_WRITE);
@@ -1333,6 +1343,15 @@ NCPreparedModalSnapshot NCPreparedBlockQueueShadow::ReduceModalSnapshot(
 {
     NCPreparedModalSnapshot after = before;
     afterValid = before.imageValid;
+    if (NCG80Direct::Contains(block))
+    {
+        // Keep the live modal settings as diagnostic context. The next
+        // commanded position and coordinate image need the cycle receipt.
+        afterValid = false;
+        after.imageValid = false;
+        after.commandedMCSValid = false;
+        return after;
+    }
     if (block.has('H') && !(NCMachiningTimePolicy::Requests(block) &&
         NCMachiningTimePolicy::ResolvedOwner(block,true))) afterValid = false;
 
@@ -1340,7 +1359,7 @@ NCPreparedModalSnapshot NCPreparedBlockQueueShadow::ReduceModalSnapshot(
     for (int i = 0; i < count; ++i)
     {
         const int code = StoredGCode(block, i);
-        if(code==80){afterValid=false;after.commandedMCSValid=false;continue;}
+        if(code==80 || code==185){afterValid=false;after.commandedMCSValid=false;continue;}
         // Coordinate settings depend on the actual table revision. Never
         // predict a new translation from only a G-code or a table index.
         if ((code >= 54 && code <= 959 && IsExtendedWorkCoordinateCode(code)) ||

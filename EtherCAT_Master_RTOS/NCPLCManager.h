@@ -36,6 +36,7 @@ private:
     void ProcessGlobalInputs();       // 處理 Start / Reset / Servo Ready 等全域輸入
     void ProcessSafetyInputs();       // 處理 Emergency / Protection / Hard Limit
     void ProcessManualInputs();       // 處理 JOG / Fine JOG / INCH / MPG
+    bool ProcessG213ManualInputs(bool safetyBlocked) noexcept;
     void ProcessHomeInputs();         // 處理 HOME Sensor / HOME Request
     void ProcessAuxiliaryHandshake(); // 處理 M / S / T Auxiliary Handshake
 
@@ -146,6 +147,12 @@ private:
     bool m_jogActive[NCPLC::AXIS_COUNT] = { false, false, false, false, false, false, false, false }; // 各軸 Manual Motion Ownership
 
     int m_lastMPGCount = 0;             // 上一個 Scan 的 DR200 累積 Count (用來取得本 Scan 的 MPG Delta Count)
+
+    std::uint64_t m_g213ManualSession = 0U;
+    ManualMoveMode m_g213ManualInputMode = ManualMoveMode::NONE;
+    int m_g213MpgAxis = -1;
+    unsigned m_g213MpgMultiplier = 0U;
+    bool m_g213ManualReleaseRequired = false;
 
     // Temporary Compatibility 
     double m_incrementDistance = 0.001; // Incremental JOG Distance

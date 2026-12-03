@@ -1,7 +1,8 @@
 #pragma once
 #include "NCG76PhysicalOrbitCoverage.h"
 #include "NCG76SphereRuntimeGeometry.h"
-#include "NCG76SphereRetreat.h"
+#include "NCG76BallFlushRoute.h"
+#include "NCG76CenterB2Route.h"
 #include "NCG76SphereDeepFlush.h"
 #include "HoldConfig.h"
 #include "EDMFlushAxisLimits.h"
@@ -112,6 +113,7 @@ struct Request
     // -1 selects the legacy path limit when no catalog limit is attached.
     std::int64_t recipeFlushHeightLimitScaled=-1LL;
     std::uint32_t concurrentSpindleMask=0U; // Physical slots owned by independent rotary speed commands.
+    bool ballTopDown = false; // P51/P52: cut the return after the outward path reaches the rim.
 };
 
 struct Input
@@ -188,6 +190,7 @@ struct Feedback
     double flushSelectedHeightMm = 0.0;
     bool flushDeepActive = false;
     std::uint8_t flushPreviousParentsUsed = 0U;
+    bool flushCenterRoute = false;
     unsigned retreatMode = 0U;
     std::uint64_t flushLegSequence = 0ULL;
     double flushPathStationMm = 0.0, flushAnchorStationMm = 0.0;
@@ -315,11 +318,12 @@ inline unsigned EffectiveFlushRouteMode(const Request& request) noexcept
 struct RadialWorkLayout
 {
     unsigned mode=0U, directions=0U, nominalCount=0U;
-    bool taperLead=false,zeroDepth=false;
-    void Bind(const Geometry& geometry) noexcept
+    bool taperLead=false,zeroDepth=false,topDown=false;
+    void Bind(const Geometry& geometry,bool topDownFinish=false) noexcept
     {
         mode=NCG76OrbitContour::IsRadial(geometry)?NCG76OrbitContour::ModeP(geometry):0U;
         zeroDepth=mode&&NCG76OrbitContour::IsZeroDepthExpansion(geometry);
+        topDown=mode==52U&&topDownFinish;
         if(!mode){directions=nominalCount=0U;taperLead=false;return;}
         directions=NCG76OrbitContour::RadialDirectionCount(geometry);
         nominalCount=NCG76OrbitContour::NominalLegCountFor(geometry);
@@ -339,12 +343,13 @@ struct RadialWorkLayout
         if(phase==Phase::ContourNominal){
             if(index>=nominalCount)return false;
             if(AxialNominal(index))return true;
+            if(topDown)return true; // The first outward stroke clears the same inward meridian.
             if(mode<10U)return (index%(directions*2U+1U))%2U==1U;
             const unsigned lead=Taper()?(taperLead?1U:0U):(zeroDepth?0U:1U);
             return (index-lead)%2U==0U;
         }
         if(phase==Phase::ContourFinish)
-            return index<2U*directions&&(index%2U==0U)==Taper();
+            return index<2U*directions&&(index%2U==0U)==(!topDown&&(Taper()||mode==52U||mode==54U));
         return phase==Phase::ReturnCenter&&Taper();
     }
 };
@@ -386,6 +391,22 @@ public:
     // live leg may instead be an earlier pure depth or circle-entry segment.
     Phase ResolveGapFeedPhase() const noexcept
     {
+        // A deep B2 return can touch an axial lead while its growth
+        // or rim cursor is parked. The returned span owns the GAP gain.
+        if((feedback_.phase==Phase::FlushPathReturn||feedback_.phase==Phase::ReturnGapMachining)&&
+           leg_.returnGapFeedPhase!=Phase::Idle)return leg_.returnGapFeedPhase;
+        if(feedback_.phase==Phase::FlushReturn&&returnGapWork_.washing&&
+           returnGapWork_.pathLeg.returnGapFeedPhase!=Phase::Idle)return returnGapWork_.pathLeg.returnGapFeedPhase;
+        if(radialWork_.mode==54U&&!BorrowedFlushGeometry()){
+            // P54's B2 return first descends the axial lead to the hub,
+            // then follows the retained ray. Contact can take over on either.
+            auto returning=feedback_.phase;
+            if(returning==Phase::ReturnGapMachining||
+               (returning==Phase::FlushReturn&&returnGapWork_.washing&&returnGapWork_.centerStage==CenterWashStage::None))
+                returning=returnGapWork_.returnPhase;
+            if(returning==Phase::FlushReturn)return Phase::InitialDepth;
+            if(returning==Phase::FlushFromCenter)return Phase::Orbit;
+        }
         const Phase phase=feedback_.gapHistoryActive?previousPhase_:feedback_.nominalPhase;
         const unsigned index=feedback_.gapHistoryActive?previousLayer_:feedback_.layerIndex;
         if(radialWork_.mode&&phase==Phase::ContourNominal)
@@ -395,7 +416,9 @@ public:
             return index+1U<NCG76OrbitContour::NominalLegCountFor(request_.geometry)?
                 Phase::Orbit:Phase::ReturnCenter;
         }
-        return phase==Phase::ContourFinish?Phase::Orbit:phase;
+        return phase==Phase::ContourFinish||
+            (request_.ballTopDown&&phase==Phase::ReturnCenter&&
+             request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)?Phase::Orbit:phase;
     }
     const Output& Command() const noexcept { return output_; }
     const Point8& TimedCompletionEndpoint() const noexcept {return machiningTime_.endpoint;}
@@ -477,9 +500,14 @@ private:
         double stopPosition = 0.0, stopTime = 0.0, stopElapsed = 0.0, stopDirection = 1.0;
         bool circle = false;
         bool growth = false;
-        double growthFrom = 0.0, growthTo = 0.0; // Fractions of the full spiral arc length.
+        Phase returnGapFeedPhase = Phase::Idle;
+        double growthFrom = 0.0, growthTo = 0.0; // Fractions of this curve's arc length.
         bool flushAxisLimits = false;
         unsigned circleLayer = 0U;
+        unsigned growthLayer = 0U;
+        // A clipped polygon can require walking its outline to find this side.
+        // Freeze the side with the stroke so the 250 us evaluator never does that work.
+        NCG76OrbitContour::PolygonGrowthCurve polygonGrowth{};
         // Restricted P50 rings retain one exact stop-delimited boundary piece.
         // This value travels with saved/history/recovery legs across all pauses.
         unsigned boundaryPiece = NCG76SphereRetreat::NoPiece;
@@ -491,11 +519,11 @@ private:
     bool InsideTravel(const Point8& point) const noexcept;
     bool AtCommand(const Point8& actual) const noexcept;
     static double GrowthFractionAt(const Leg& leg,double position) noexcept;
-    bool InitializeGrowth(Leg& next,const NCG76SphereCycle::Geometry& geometry,double from,double to,
+    bool InitializeGrowth(Leg& next,const NCG76SphereCycle::Geometry& geometry,unsigned layer,double from,double to,
         const Point8& end) noexcept;
     bool EvaluateGrowthLeg(const NCG76SphereCycle::Geometry& geometry,const Leg& leg,double position,
         Point8& point,Point3& tangent,Point3& curvature) const noexcept;
-    bool StartFlushGrowth(const NCG76SphereCycle::Geometry& geometry,double from,double to,
+    bool StartFlushGrowth(const NCG76SphereCycle::Geometry& geometry,unsigned layer,double from,double to,
         const Point8& end,Phase phase,double feed) noexcept;
     bool StartProfile(Leg& leg) noexcept;
     bool BuildProfilePart(double length,double startSpeed,double endSpeed,double speedLimit,
@@ -513,7 +541,7 @@ private:
     double FlushDeceleration(double targetSpeed,bool circle=false,const Native6* direction=nullptr) const noexcept;
     double FlushRampTime(bool acceleration,bool circle,const Native6& direction) const noexcept;
     bool StartNominal(Phase phase) noexcept;
-    bool StartSphericalStroke(Phase phase,double from,double to,double feed) noexcept;
+    bool StartSphericalStroke(Phase phase,double from,double to,double feed,unsigned layer=0U) noexcept;
     bool StartBoundaryPiece(Phase phase,unsigned pieceIndex) noexcept;
     bool MachiningWorkPhase(Phase phase) const noexcept;
     bool EvaluateLeg() noexcept;
@@ -577,11 +605,23 @@ private:
     void BeginFlush(const Input& input) noexcept;
     void CaptureFlush(const Input& input) noexcept;
     bool FlushDistanceAvailable() const noexcept;
+    bool BallHubWash() const noexcept {return NCG76SphereRetreat::BallHubWash(request_.geometry,request_.retreatMode);}
+    NCG76BallFlushRoute::Route ballFlushRoute_{},ballHoldRoute_{};
+    NCG76CenterB2Route::Route centerB2Route_{},centerHoldRoute_{};
+    bool centerHoldRouteBound_=false,layeredWashSurfaceLeg_=false;
+    const NCG76CenterB2Route::Route* ActiveCenterHoldRoute(const NCG76SphereRuntimeGeometry::Geometry& g) const noexcept;
+    bool LayeredSphereWash() const noexcept
+    {return NCG76SphereRetreat::LayeredSphereWash(request_.geometry,request_.retreatMode);}
+    bool CenterB2Wash() const noexcept {return feedback_.flushCenterRoute;}
+    bool IssuedCenterB2Wash() const noexcept
+    {return CenterB2Wash()&&(feedback_.flushCheckpointSaved||returnGapWork_.active);}
+    bool BallWashPlanAt(const NCG76BallFlushRoute::Route&,double station,double requested,double& floor,double& applied) const noexcept;
     bool SameParentHistoryFlushAvailable(const Leg& historyLeg) const noexcept;
     double NextFlushHeight(bool& deep,std::uint64_t& ordinal) const noexcept;
     bool StartFlushPathLeg(bool reverse) noexcept;
     bool StartFlushSpan(const NCG76SphereRuntimeGeometry::Geometry&,const NCG76SphereRetreat::Span&,
-        double start,double finish,Phase,const Point8* exactEnd=nullptr) noexcept;
+        double start,double finish,Phase,const Point8* exactEnd=nullptr,
+        const NCG76SphereRetreat::Span* local=nullptr,const NCG76CenterB2Route::Route* centerRoute=nullptr) noexcept;
     struct PreviousFlushState {
         unsigned ordinal=0U,firstOrdinal=0U,used=0U;
         double floor=0.0,station=0.0,start=0.0,end=0.0;
@@ -594,7 +634,9 @@ private:
         &recovery_.history[previousFlush_.ordinal]:nullptr;}
     bool PreviousFlushTotal(const NCG76SphereRuntimeGeometry::Geometry&,double&) const noexcept;
     bool PreviousFlushPoint(const NCG76SphereRuntimeGeometry::Geometry&,double,Point8&) const noexcept;
-    double PlanPreviousFlush(double requested,double local,PreviousFlushState&) const noexcept;
+    double PlanPreviousFlush(double requested,double local,PreviousFlushState&,bool allowLocalPartial=false) const noexcept;
+    double CenterB2Plan(const NCG76CenterB2Route::Route&,double station,double requested,
+        PreviousFlushState&,double& floor) const noexcept;
     bool StartPreviousFlush() noexcept;
     bool DrivePreviousFlush(bool returning) noexcept;
     bool CanReverseBorrowedReturn() const noexcept;
@@ -662,7 +704,7 @@ private:
     bool StartRecoveryPath(const NCG76SphereRuntimeGeometry::Geometry&,double,double,bool returning) noexcept;
     void StepRecoveryMove(const Input&,double dt) noexcept;
     bool BeginRecoveryHold(const Input&) noexcept;
-    bool PhysicalStoppedStation(double& station,bool contourApproachOnly) const noexcept;
+    bool PhysicalStoppedStation(double& station,bool contourApproachOnly) noexcept;
     bool PrepareHoldOnIssuedFlush() noexcept;
     bool PrepareHoldOnCenterReturn() noexcept;
     bool IsStoppedJoinedReentry() const noexcept;
@@ -727,11 +769,15 @@ private:
         std::array<double,5> edge{};
         std::array<double,4> excluded{},error{};
         double frontier=0.0;
-        bool Begin(const NCG76P51::Curve& curve) noexcept
+        bool Begin(const NCG76P51::Curve& curve,bool descending=false) noexcept
         {
             edge={{0.0,NCG76P51::StationAtPolarFraction(curve,1.0/3.0),
                 NCG76P51::StationAtPolarFraction(curve,2.0/3.0),
                 NCG76P51::GrowthLength(curve),NCG76P51::Length(curve)}};
+            if(descending){
+                const auto outward=edge;
+                for(unsigned z=0U;z<edge.size();++z)edge[z]=outward.back()-outward[4U-z];
+            }
             frontier=0.0;excluded.fill(0.0);error.fill(0.0);
             for(unsigned z=0U;z<4U;++z)if(!std::isfinite(edge[z+1U])||edge[z+1U]<=edge[z])return false;
             return true;
@@ -941,7 +987,12 @@ inline bool ResolveStoppedFlushStation(const Geometry& geometry,NCG76SphereRetre
     if(!NCG76SphereRetreat::Evaluate(geometry,span,atStart?0.0:1.0,endpoint,center))return false;
     // Exact coordinate aliases can retain the endpoint station unchanged.
     if(std::memcmp(endpoint.data(),anchor.data(),sizeof(Point8))==0){station=rounded;return true;}
-    const double projectionBudget=(std::min)(budget,stationUlp);
+    // The local residual fits within one global station ULP.
+    // Three reconstructed machine coordinates on a quadratic side have
+    // separate rounding errors, covered by the admitted frame budget.
+    const bool boundedCurve=(NCG76OrbitContour::HasGrowingPolygon(geometry)||NCG76OrbitContour::IsBallMeridian(geometry))&&
+        NCG76SphereRetreat::IsContourCurve(geometry,stage,layer);
+    const double projectionBudget=boundedCurve?budget:(std::min)(budget,stationUlp);
     bool mixedLine=false;
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line)
         for(unsigned axis=3U;axis<6U;++axis)mixedLine=mixedLine||geometry.endMCS[axis]!=geometry.startMCS[axis];
@@ -955,7 +1006,10 @@ inline bool ResolveStoppedFlushStation(const Geometry& geometry,NCG76SphereRetre
     // A distinct stopped point must never gain unvisited station distance.
     // Use the representable floor, and prove its coordinate projection under
     // the SAME admitted error budget; no new physical phase or cursor change.
-    const double floor=atStart?span.start:interiorStation;
+    double floor=atStart?span.start:interiorStation;
+    double mappedResidualUpper=0.0;
+    if(atEnd&&boundedCurve&&(!NCG76SphereRetreat::ConservativeEndStation(span,length,residual,true,floor,mappedResidualUpper)||
+       span.end-floor>budget))return false;
     if(atEnd&&!(floor>span.start&&floor<span.end))return false;
     Point8 projected{};
     if(!NCG76SphereRetreat::Evaluate(geometry,span,NCG76SphereRetreat::Fraction(span,floor),projected,center))return false;
@@ -969,7 +1023,7 @@ inline bool ResolveStoppedFlushStation(const Geometry& geometry,NCG76SphereRetre
     const double target=floor-height;
     const double distanceError=std::fabs((floor-target)-height);
     if(!Finite(error)||!std::isfinite(target)||!std::isfinite(distanceError)||
-       projection>projectionBudget||projection+distanceError>budget)return false;
+       projection>projectionBudget||projection+distanceError+mappedResidualUpper>budget)return false;
     station=floor;return true;
 }
 }
@@ -984,6 +1038,8 @@ inline NCG76SphereRetreat::Stage RecoveryNominalStage(Phase phase) noexcept
 inline bool Cycle::MachiningWorkPhase(Phase phase) const noexcept
 {
     if(radialWork_.mode)return radialWork_.Cutting(phase,feedback_.layerIndex);
+    if(request_.ballTopDown&&phase==Phase::ReturnCenter&&
+       request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)return true;
     return Detail::IsFlushWorkPhase(phase,feedback_.layerIndex,NCG76OrbitContour::FinishLegCount(request_.geometry),
         Detail::NominalWorkEndIndex(request_.geometry),NCG76SphereRuntimeGeometry::QuadrantRestricted(request_.geometry))||
         (request_.physicalZManual&&request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere&&phase==Phase::AdvanceCenter);
@@ -1028,8 +1084,10 @@ inline bool ValidRecipeFlushHeightLimit(const Request& r) noexcept
 inline bool ValidateRequest(const Request& r) noexcept
 {
     const bool sphericalSpiral=r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral;
-    if(sphericalSpiral&&(r.retreatMode!=2U||r.parameterFeeds||
-       r.concurrentSpindleMask||r.geometry.quadrantMask!=15U))return false;
+    if(r.ballTopDown&&NCG76SphereRuntimeGeometry::SphericalSpiralMode(r.geometry)!=51U&&
+       !NCG76OrbitContour::IsBallMeridian(r.geometry))return false;
+    if((sphericalSpiral||NCG76OrbitContour::IsBallRadial(r.geometry))&&(!NCG76Mode::BallRetreatAllowed(r.retreatMode)||
+       r.parameterFeeds||r.concurrentSpindleMask||r.geometry.quadrantMask!=15U))return false;
     if(!ValidRecipeFlushHeightLimit(r))return false;
     if(r.concurrentSpindleMask){
         const auto& frame=r.geometry.frame;
@@ -1143,11 +1201,13 @@ inline bool ValidateFlushHeight(const Request& r,double height) noexcept
     // Zero G01 can only settle and complete. Typed configuration remains
     // checked, while no unused lift or retained-path capacity is invented.
     if(r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line&&r.geometry.travelMm==0.0)return true;
-    if(routeMode==2U||(r.physicalZManual&&r.retreatMode==2U)){
+    if(routeMode==2U||((r.physicalZManual||NCG76OrbitContour::IsBallRadial(r.geometry))&&r.retreatMode==2U)){
         double maximum=0.0;
         if(!NCG76SphereRetreat::MaximumFlushStation(r.geometry,maximum))return false;
         height=RetainedFlushHeight(r.geometry,maximum,height,
-            r.physicalZManual||NCG76OrbitContour::IsZeroDepthExpansion(r.geometry));
+            r.physicalZManual||NCG76SphereRetreat::LayeredSphereWash(r.geometry,r.retreatMode)||
+            NCG76SphereRetreat::BallHubWash(r.geometry,r.retreatMode)||
+            NCG76OrbitContour::IsBallRadial(r.geometry)||NCG76OrbitContour::IsZeroDepthExpansion(r.geometry));
         if(!Detail::Positive(height))return false;
         const double ulp=std::nextafter(maximum,std::numeric_limits<double>::infinity())-maximum;
         const double delta=maximum-(maximum-height);
@@ -1656,6 +1716,12 @@ inline bool Cycle::EvaluateProfilePart(const ProfilePart& part,double elapsed,do
 inline double Cycle::FlushFeed(Phase phase) const noexcept
 {
     if(!flush_.independentFeedsEnabled)return flush_.feedMmMin;
+    if((BallHubWash()||LayeredSphereWash())&&(phase==Phase::FlushPathRetreat||phase==Phase::FlushPathReturn)){
+        const bool arm=LayeredSphereWash()?layeredWashSurfaceLeg_:
+            (std::min)(flushPathLegStart_,flushPathLegEnd_)>=ballFlushRoute_.lead;
+        if(phase==Phase::FlushPathRetreat)phase=arm?Phase::FlushToCenter:Phase::FlushLift;
+        else phase=arm?Phase::FlushFromCenter:Phase::FlushReturn;
+    }
     double feed=flush_.feedMmMin;
     if(phase==Phase::FlushToCenter)feed=flush_.centerRetreatFeedMmMin;
     else if(phase==Phase::FlushFromCenter)feed=flush_.centerReturnFeedMmMin;
@@ -1755,49 +1821,55 @@ inline double Cycle::GrowthFractionAt(const Leg& leg,double position) noexcept
     if(position==leg.length)return leg.growthTo;
     return leg.growthFrom+(leg.growthTo-leg.growthFrom)*(position/leg.length);
 }
-inline double ContinuousCurveLength(const Geometry& geometry) noexcept
+inline double ContinuousCurveLength(const Geometry& geometry,unsigned layer) noexcept
 {
     return geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral?
-        NCG76P51::Length(geometry.sphericalSpiral):NCG76OrbitContour::SpiralLength(geometry);
+        NCG76P51::Length(geometry.sphericalSpiral):NCG76OrbitContour::GrowthCurveLength(geometry,layer);
 }
-inline double ContinuousCurveCurvatureBound(const Geometry& geometry) noexcept
+inline double ContinuousCurveCurvatureBound(const Geometry& geometry,unsigned layer) noexcept
 {
     return geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral?
-        NCG76P51::CurvatureBound(geometry.sphericalSpiral):NCG76OrbitContour::SpiralCurvatureBound(geometry);
+        NCG76P51::CurvatureBound(geometry.sphericalSpiral):NCG76OrbitContour::GrowthCurveCurvatureBound(geometry,layer);
 }
-inline bool ContinuousCurveAt(const Geometry& geometry,double fraction,Point8& point,
+inline bool ContinuousCurveAt(const Geometry& geometry,unsigned layer,double fraction,Point8& point,
     Point3& tangent,Point3& curvature) noexcept
 {
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)
         return NCG76SphereRuntimeGeometry::SphericalSpiralAt(geometry,
             fraction*NCG76P51::Length(geometry.sphericalSpiral),point,tangent,curvature);
     Point8 center{};
-    return NCG76OrbitContour::SpiralAt(geometry,fraction,point,center,tangent,curvature);
+    return NCG76OrbitContour::GrowthCurveAt(geometry,layer,fraction,point,center,tangent,curvature);
 }
-inline bool Cycle::InitializeGrowth(Leg& next,const NCG76SphereCycle::Geometry& geometry,
+inline bool Cycle::InitializeGrowth(Leg& next,const NCG76SphereCycle::Geometry& geometry,unsigned layer,
     double from,double to,const Point8& end) noexcept
 {
     if(!std::isfinite(from)||!std::isfinite(to)||from<0.0||from>1.0||to<0.0||to>1.0||from==to||
        !InsideTravel(end))return false;
+    next=Leg{};
+    if(NCG76OrbitContour::HasGrowingPolygon(geometry)&&
+       !NCG76OrbitContour::BuildPolygonGrowthCurve(geometry,layer,next.polygonGrowth))return false;
+    const bool polygon=next.polygonGrowth.length>0.0;
     // Accept a saved endpoint only on this same arc, up to the frame's
     // established floating-point error. Do not bridge a discontinuity by
     // snapping the first or last outgoing command to an unrelated point.
     const auto matches=[&](double fraction,const Point8& saved) noexcept {
         Point8 canonical{};
         Point3 tangent{},curvature{},offset{};
-        if(!ContinuousCurveAt(geometry,fraction,canonical,tangent,curvature)||
-           !NCG76OrbitContour::Detail::SameFixed(saved,canonical))return false;
+        const bool evaluated=polygon?
+            NCG76OrbitContour::EvaluatePolygonGrowthCurve(next.polygonGrowth,fraction,canonical,tangent,curvature):
+            ContinuousCurveAt(geometry,layer,fraction,canonical,tangent,curvature);
+        if(!evaluated||!NCG76OrbitContour::Detail::SameFixed(saved,canonical))return false;
         for(unsigned axis=0U;axis<3U;++axis)offset[axis]=saved[axis]-canonical[axis];
         return Detail::Norm(offset)<=geometry.arithmeticErrorBoundMm;
     };
     if(!matches(from,output_.commandMCS)||!matches(to,end))return false;
-    next=Leg{};
     next.growth=true;
+    next.growthLayer=layer;
     next.growthFrom=from;
     next.growthTo=to;
     next.start=output_.commandMCS;
     next.end=end;
-    next.length=std::fabs(to-from)*ContinuousCurveLength(geometry);
+    next.length=std::fabs(to-from)*(polygon?next.polygonGrowth.length:ContinuousCurveLength(geometry,layer));
     return Detail::Positive(next.length);
 }
 inline bool Cycle::EvaluateGrowthLeg(const NCG76SphereCycle::Geometry& geometry,const Leg& leg,
@@ -1805,8 +1877,11 @@ inline bool Cycle::EvaluateGrowthLeg(const NCG76SphereCycle::Geometry& geometry,
 {
     if(!leg.growth||!Detail::Positive(leg.length)||!std::isfinite(position)||
        position<0.0||position>leg.length)return false;
-    if(!ContinuousCurveAt(geometry,GrowthFractionAt(leg,position),point,tangent,curvature))
-        return false;
+    const double fraction=GrowthFractionAt(leg,position);
+    const bool evaluated=leg.polygonGrowth.length>0.0?
+        NCG76OrbitContour::EvaluatePolygonGrowthCurve(leg.polygonGrowth,fraction,point,tangent,curvature):
+        ContinuousCurveAt(geometry,leg.growthLayer,fraction,point,tangent,curvature);
+    if(!evaluated)return false;
     if(leg.growthTo<leg.growthFrom)for(auto& value:tangent)value=-value;
     // Sub-strokes retain their previously transmitted endpoints exactly.
     if(position==0.0)point=leg.start;
@@ -1841,8 +1916,10 @@ inline bool Cycle::LimitNativeLine(Leg& next,const NCG76SphereRuntimeGeometry::G
     if(next.length==0.0)return true;
     if(next.growth){
         const auto& geometry=limitGeometry?*limitGeometry:ActiveLegGeometry();
-        const double curvature=ContinuousCurveCurvatureBound(geometry);
-        if(!Detail::Positive(curvature))return false;
+        const bool polygon=next.polygonGrowth.length>0.0;
+        const double curvature=polygon?next.polygonGrowth.curvatureBound:
+            ContinuousCurveCurvatureBound(geometry,next.growthLayer);
+        if(!std::isfinite(curvature)||curvature<0.0||(!polygon&&curvature==0.0))return false;
         double budget=(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
         if(flush_.axisLimitsEnabled){
             const EDM384Axes::Budget installed{flush_.axisVelocityMmS,flush_.axisAccelerationMmS2,
@@ -1858,7 +1935,7 @@ inline bool Cycle::LimitNativeLine(Leg& next,const NCG76SphereRuntimeGeometry::G
         // Unit arc tangent and curvature bound apply in every native direction.
         // Reserve half for tangential ramps and half for the v² curvature term.
         const double tangentBudget=0.5*budget;
-        next.speedLimit=(std::min)(next.speedLimit,std::sqrt(tangentBudget)/std::sqrt(curvature));
+        if(curvature>0.0)next.speedLimit=(std::min)(next.speedLimit,std::sqrt(tangentBudget)/std::sqrt(curvature));
         next.acceleration=(std::min)(next.acceleration,tangentBudget);
         next.deceleration=(std::min)(next.deceleration,tangentBudget);
         return Detail::Positive(next.speedLimit)&&Detail::Positive(next.acceleration)&&Detail::Positive(next.deceleration);
@@ -1971,12 +2048,12 @@ inline bool Cycle::StartBoundaryPiece(Phase phase,unsigned pieceIndex) noexcept
     }
     return true;
 }
-inline bool Cycle::StartSphericalStroke(Phase phase,double from,double to,double feed) noexcept
+inline bool Cycle::StartSphericalStroke(Phase phase,double from,double to,double feed,unsigned layer) noexcept
 {
     const auto& geometry=request_.geometry;
     Point8 endpoint{};Point3 tangent{},curvature{};Leg next{};
-    if(!ContinuousCurveAt(geometry,to,endpoint,tangent,curvature)||
-       !InitializeGrowth(next,geometry,from,to,endpoint)){Fail(Fault::Numeric);return false;}
+    if(!ContinuousCurveAt(geometry,layer,to,endpoint,tangent,curvature)||
+       !InitializeGrowth(next,geometry,layer,from,to,endpoint)){Fail(Fault::Numeric);return false;}
     next.speedLimit=(std::min)(feed/60.0,request_.velocityCapMmS);
     next.acceleration=request_.accelerationMmS2;next.deceleration=request_.decelerationMmS2;
     if(!LimitNativeLine(next)||!StartProfile(next)){Fail(Fault::Numeric);return false;}
@@ -1994,7 +2071,8 @@ inline bool Cycle::StartNominal(Phase phase) noexcept
         if(phase==Phase::InitialDepth)return StartLine(geometry.endMCS,phase,nominalFeed);
         if(phase!=Phase::Orbit&&phase!=Phase::ReturnCenter){Fail(Fault::InvalidRequest);return false;}
         const bool forward=phase==Phase::Orbit;
-        return StartSphericalStroke(phase,forward?0.0:1.0,forward?1.0:0.0,forward?nominalFeed:returnFeed);
+        return StartSphericalStroke(phase,forward?0.0:1.0,forward?1.0:0.0,
+            forward||request_.ballTopDown?nominalFeed:returnFeed);
     }
     if(contour&&(phase==Phase::InitialDepth||phase==Phase::ContourNominal)){
         Point8 begin{},end{},center{};double length=0.0,prefix=0.0;
@@ -2005,11 +2083,13 @@ inline bool Cycle::StartNominal(Phase phase) noexcept
         feedback_.nominalPhase=Phase::ContourNominal;
         const bool cutting=radialWork_.mode?radialWork_.Cutting(Phase::ContourNominal,feedback_.layerIndex):
             feedback_.layerIndex<Detail::NominalWorkEndIndex(request_.geometry);
-        if(NCG76OrbitContour::IsSpiralLeg(request_.geometry,feedback_.layerIndex)){
+        if(NCG76OrbitContour::IsGrowthCurveLeg(request_.geometry,feedback_.layerIndex)){
             Leg next{};
-            if(!InitializeGrowth(next,request_.geometry,0.0,1.0,end)){Fail(Fault::Numeric);return false;}
+            if(!InitializeGrowth(next,request_.geometry,feedback_.layerIndex,0.0,1.0,end)){
+                Fail(Fault::Numeric);return false;
+            }
             next.center=center;
-            next.speedLimit=(std::min)(nominalFeed/60.0,request_.velocityCapMmS);
+            next.speedLimit=(std::min)((cutting?nominalFeed:returnFeed)/60.0,request_.velocityCapMmS);
             next.acceleration=request_.accelerationMmS2;
             next.deceleration=request_.decelerationMmS2;
             if(!LimitNativeLine(next)||!StartProfile(next)){Fail(Fault::Numeric);return false;}
@@ -2069,12 +2149,15 @@ inline bool Cycle::StartNominal(Phase phase) noexcept
         }
         feedback_.nominalPhase=phase;
         const bool cutting=radialWork_.mode?radialWork_.Cutting(phase,feedback_.layerIndex):phase!=Phase::ReturnCenter;
-        if(!StartLine(end,phase,cutting?nominalFeed:returnFeed))return false;
+        const double feed=cutting?nominalFeed:returnFeed;
+        if(phase==Phase::ContourFinish&&NCG76OrbitContour::IsBallMeridian(request_.geometry)){
+            if(!StartSphericalStroke(phase,0.0,1.0,feed,feedback_.layerIndex+1U))return false;
+        }else if(!StartLine(end,phase,feed))return false;
         leg_.center=center;
         if(radialWork_.mode&&phase==Phase::ContourFinish&&orbitInspection_.active&&cutting){
             unsigned spoke=0U;bool outward=false;
             if(!NCG76OrbitContour::RadialFinishStroke(request_.geometry,feedback_.layerIndex,spoke,outward)||
-               !outward||spoke>=12U||orbitInspection_.circleOpen||
+               outward==radialWork_.topDown||spoke>=12U||orbitInspection_.circleOpen||
                (orbitInspection_.diagnostic.radialVisited&(1U<<spoke))||
                !orbitInspection_.BeginCoverage(leg_.length)){Fail(Fault::Numeric);return false;}
             orbitInspection_.radialSpoke=spoke;
@@ -2480,9 +2563,25 @@ inline void Cycle::NextNominal(const Input& input) noexcept
         }else if(nominal==Phase::Orbit){
             if(gap_.enabled&&(!input.gapValid||!std::isfinite(input.signedGapSpeedMmMin))){Fail(Fault::SourceLost);return;}
             if(gap_.enabled&&input.signedGapSpeedMmMin<=0.0){feedback_.phase=nominal;RefreshOutput();return;}
-            if(orbitInspection_.active)FinishOrbitInspectionCircle();
+            if(request_.ballTopDown&&
+               (leg_.position!=leg_.length||leg_.speed!=0.0||output_.commandMCS!=leg_.end||!AtCommand(input.actualMCS))){
+                Fail(Fault::Numeric);return;
+            }
+            if(orbitInspection_.active){
+                if(request_.ballTopDown){
+                    if(orbitInspection_.circleOpen||!orbitInspection_.BeginCoverage(leg_.length)){Fail(Fault::Numeric);return;}
+                    orbitInspection_.circleOpen=true;
+                    orbitInspection_.lastStation=0.0;orbitInspection_.lastStationValid=true;
+                }else FinishOrbitInspectionCircle();
+            }
             if(!output_.faulted)(void)StartNominal(Phase::ReturnCenter);
         }else if(nominal==Phase::ReturnCenter&&output_.commandMCS==geometry.endMCS&&AtCommand(input.actualMCS)){
+            if(request_.ballTopDown){
+                if(leg_.position!=leg_.length||leg_.speed!=0.0){Fail(Fault::Numeric);return;}
+                if(gap_.enabled&&(!input.gapValid||!std::isfinite(input.signedGapSpeedMmMin))){Fail(Fault::SourceLost);return;}
+                if(gap_.enabled&&input.signedGapSpeedMmMin<=0.0){feedback_.phase=nominal;RefreshOutput();return;}
+                if(orbitInspection_.active){FinishOrbitInspectionCircle();if(output_.faulted)return;}
+            }
             feedback_.completedLayers=1U;
             if(orbitInspection_.active)CompleteOrbitInspectionSweep(input);
             else if(request_.additionalUs&&!machiningTime_.additionalSatisfied){
@@ -2537,6 +2636,9 @@ inline void Cycle::NextNominal(const Input& input) noexcept
             {Fail(Fault::Numeric);return;}
             if(feedback_.layerIndex+1U<finishLegCount){
                 ++feedback_.layerIndex;(void)StartNominal(Phase::ContourFinish);return;
+            }
+            if(NCG76OrbitContour::IsBallRadial(geometry)){
+                CompleteContourWithAdditional(input);return;
             }
             if(orbitInspection_.active)FinishOrbitInspectionCircle();
             feedback_.layerIndex=0U;(void)StartNominal(Phase::ReturnCenter);return;
@@ -2650,12 +2752,40 @@ inline void Cycle::BeginFlush(const Input& input) noexcept
     feedback_.flushSelectedHeightMm=NextFlushHeight(feedback_.flushDeepActive,feedback_.flushOrdinal);
     feedback_.flushRequestedHeightMm=static_cast<float>(feedback_.flushSelectedHeightMm);
     feedback_.flushPreviousParentsUsed=0U;
+    if(!returnGapWork_.washing)feedback_.flushCenterRoute=false;
     flushHighWater_=input.flushRequestSequence;
     feedback_.flushRequestSequence=flushHighWater_;
     feedback_.flushOrigin=static_cast<std::uint8_t>(FlushOrigin::Periodic);
     feedback_.flushActive=true;feedback_.flushCheckpointSaved=false;
     if(leg_.speed==0.0)StartSettle(Phase::FlushSettle,SettleAction::CaptureFlush,input);
     else (void)StartBrake(Phase::FlushBrake);
+}
+// The branch travel of B3 is independent of its requested axial jet height.
+// B4 consumes the request from the stopped point. Both use only this parent.
+inline bool Cycle::BallWashPlanAt(const NCG76BallFlushRoute::Route& route,double station,double requested,
+    double& floor,double& applied) const noexcept
+{
+    if(!NCG76BallFlushRoute::Plan(route,request_.retreatMode,station,requested,floor,applied))return false;
+    const double origin=request_.retreatMode==3U?(std::min)(station,route.lead):station;
+    const auto& g=request_.geometry;
+    return RetainedFlushHeight(g,origin,applied,true)>0.0&&
+        std::fabs((origin-floor)-applied)<=(std::min)(g.arithmeticErrorBoundMm,applied/64.0);
+}
+inline double Cycle::CenterB2Plan(const NCG76CenterB2Route::Route& route,double station,double requested,
+    PreviousFlushState& plan,double& floor) const noexcept
+{
+    if(!std::isfinite(station)||station<0.0||station>(route.lead+route.spoke)+route.arc)return 0.0;
+    // B4 measures E6 from the cut point. B2 and B3 start counting
+    // only at the verified shaft after clearing the current ring and spoke.
+    const double origin=request_.retreatMode==4U?station:(std::min)(route.lead,station);
+    const double selected=PlanPreviousFlush(requested,origin,plan,true);
+    if(!Detail::Positive(selected))return 0.0;
+    floor=origin-plan.localDistance;
+    if(floor<0.0||(plan.planned&&floor!=0.0)||
+       (plan.localDistance>0.0&&(!(floor<origin)||std::fabs((origin-floor)-plan.localDistance)>
+           (std::min)(request_.geometry.arithmeticErrorBoundMm,plan.localDistance/64.0))))return 0.0;
+    plan.spokeDistance=station-origin;
+    return selected;
 }
 inline bool Cycle::FlushDistanceAvailable() const noexcept
 {
@@ -2666,7 +2796,7 @@ inline bool Cycle::FlushDistanceAvailable() const noexcept
     if(returnGapWork_.active&&feedback_.phase==Phase::ReturnGapMachining){
         if(returnGapWork_.b2RootAnchor>0.0&&returnGapWork_.returnPhase==Phase::FlushPathReturn)
             return !returnGapWork_.washing&&B2ReturnWashAvailable();
-        if(request_.retreatMode==2U&&NCG76OrbitContour::IsRadial(request_.geometry)&&
+        if(request_.retreatMode==2U&&NCG76SphereRetreat::UsesRadialClearance(request_.geometry)&&
             CenterReturnWashEnabled()&&CenterReturnWashRouteValid()){
             double seconds=0.0,stop=0.0;
             if(returnGapWork_.washing||!BrakeEndpoint(seconds,stop)||!Detail::Positive(leg_.length))return false;
@@ -2688,7 +2818,8 @@ inline bool Cycle::FlushDistanceAvailable() const noexcept
         return !returnGapWork_.washing&&std::isfinite(stop)&&stop<=leg_.length+tolerance&&
             (stop>tolerance||(priorLift&&stop>=-tolerance));
     }
-    const bool radialB2=request_.physicalZManual&&request_.retreatMode==2U&&NCG76OrbitContour::IsRadial(request_.geometry);
+    const bool radialB2=(request_.physicalZManual||NCG76OrbitContour::IsBallRadial(request_.geometry))&&
+        request_.retreatMode==2U&&NCG76SphereRetreat::UsesRadialClearance(request_.geometry);
     if(EffectiveFlushRouteMode()!=2U&&!radialB2)return true;
     if(!Detail::Positive(leg_.length)||(!request_.physicalZManual&&leg_.speed<0.0))return false;
     const auto phase=feedback_.gapHistoryActive?previousPhase_:feedback_.nominalPhase;
@@ -2697,6 +2828,23 @@ inline bool Cycle::FlushDistanceAvailable() const noexcept
     const auto piece=phase==Phase::Orbit?leg_.boundaryPiece:NCG76SphereRetreat::NoPiece;
     bool deep=false;std::uint64_t ordinal=0ULL;
     const double height=NextFlushHeight(deep,ordinal);
+    if(((request_.retreatMode==2U&&!finish_.forcedFlush)||LayeredSphereWash())&&
+       NCG76CenterB2Route::Eligible(request_.geometry,stage,layer,piece)){
+        double seconds=0.0,stop=0.0,station=0.0,floor=0.0;
+        NCG76CenterB2Route::Route route{};PreviousFlushState plan{};
+        if(BrakeEndpoint(seconds,stop)&&
+           NCG76CenterB2Route::Bind(request_.geometry,stage,layer,piece,stop,leg_.length,route,station,
+               feedback_.completedLayers>layer)&&
+           CenterB2Plan(route,station,height,plan,floor)>0.0)return true;
+    }
+    if(BallHubWash()){
+        NCG76BallFlushRoute::Route route{};bool axial=false,outward=false;
+        double seconds=0.0,stop=0.0,here=0.0,afterStop=0.0,floor=0.0,applied=0.0;
+        if(!BrakeEndpoint(seconds,stop)||!NCG76BallFlushRoute::Bind(request_.geometry,stage,layer,route,axial,outward)||
+           !NCG76BallFlushRoute::Cursor(route,axial,outward,leg_.position,leg_.length,here)||
+           !NCG76BallFlushRoute::Cursor(route,axial,outward,stop,leg_.length,afterStop))return false;
+        return BallWashPlanAt(route,(std::min)(here,afterStop),height,floor,applied);
+    }
     if(radialB2){
         double seconds=0.0,stop=0.0;
         if(!BrakeEndpoint(seconds,stop)||leg_.circle||leg_.growth)return false;
@@ -2747,7 +2895,7 @@ inline bool Cycle::SameParentHistoryFlushAvailable(const Leg& historyLeg) const 
         historyLeg.length==previousLeg_.length&&historyLeg.center==previousLeg_.center&&
         historyLeg.direction==previousLeg_.direction&&historyLeg.circle==previousLeg_.circle&&
         historyLeg.growth==previousLeg_.growth&&historyLeg.growthFrom==previousLeg_.growthFrom&&
-        historyLeg.growthTo==previousLeg_.growthTo&&
+        historyLeg.growthTo==previousLeg_.growthTo&&historyLeg.growthLayer==previousLeg_.growthLayer&&
         historyLeg.boundaryPiece==previousLeg_.boundaryPiece&&
         (!historyLeg.circle||(historyLeg.circleLayer==previousLeg_.circleLayer&&
          historyLeg.circleStartAngle==previousLeg_.circleStartAngle&&historyLeg.circleEndAngle==previousLeg_.circleEndAngle));
@@ -2805,12 +2953,12 @@ inline bool Cycle::StartFlushLine(const Point8& end,Phase phase) noexcept
     if(leg_.length>0.0)++feedback_.flushLegSequence;
     return true;
 }
-inline bool Cycle::StartFlushGrowth(const NCG76SphereCycle::Geometry& geometry,double from,double to,
+inline bool Cycle::StartFlushGrowth(const NCG76SphereCycle::Geometry& geometry,unsigned layer,double from,double to,
     const Point8& end,Phase phase,double feed) noexcept
 {
     if(feedback_.flushLegSequence==(std::numeric_limits<std::uint64_t>::max)()){Fail(Fault::FlushLegCount);return false;}
     Leg next{};
-    if(!InitializeGrowth(next,geometry,from,to,end)){Fail(Fault::FlushPathEndpoint);return false;}
+    if(!InitializeGrowth(next,geometry,layer,from,to,end)){Fail(Fault::FlushPathEndpoint);return false;}
     next.flushAxisLimits=true;
     next.speedLimit=(std::min)(feed/60.0,request_.velocityCapMmS);
     const Native6 xyz{{1.0,1.0,1.0,0.0,0.0,0.0}};
@@ -2830,28 +2978,58 @@ inline bool Cycle::StartFlushPathLeg(bool reverse) noexcept
 {
     using namespace NCG76SphereRetreat;
     const double start=feedback_.flushPathStationMm;
-    Span span{};
-    if(!Locate(request_.geometry,start,reverse,span)) {Fail(Fault::FlushPathLocate);return false;}
-    const double finish=reverse?(std::max)(flushPathTarget_,span.start):
-        (std::min)(feedback_.flushAnchorStationMm,span.end);
+    Span span{},local{};
+    if(CenterB2Wash()){
+        if(!NCG76CenterB2Route::SpanAt(request_.geometry,centerB2Route_,start,reverse,span,local))
+        {Fail(Fault::FlushPathLocate);return false;}
+    }else if(BallHubWash()){
+        if(!NCG76BallFlushRoute::SpanAt(request_.geometry,ballFlushRoute_,start,reverse,span,local))
+        {Fail(Fault::FlushPathLocate);return false;}
+    }else{
+        if(!Locate(request_.geometry,start,reverse,span)){Fail(Fault::FlushPathLocate);return false;}
+        local=span;
+    }
+    const double finish=reverse?(std::max)(flushPathTarget_,local.start):
+        (std::min)(feedback_.flushAnchorStationMm,local.end);
+    Point8 joint{};
     const Point8* exactEnd=!reverse&&finish==feedback_.flushAnchorStationMm?
         (returnGapWork_.b2WashActive?&returnGapWork_.workAnchor:&savedAnchor_):nullptr;
     flushPathLegStart_=start;flushPathLegEnd_=finish;
-    return StartFlushSpan(request_.geometry,span,start,finish,
-        reverse?Phase::FlushPathRetreat:Phase::FlushPathReturn,exactEnd);
+    const auto& geometry=request_.geometry;
+    if(CenterB2Wash()&&!exactEnd){
+        if(!NCG76CenterB2Route::PointAt(geometry,centerB2Route_,finish,joint)){Fail(Fault::FlushPathEndpoint);return false;}
+        exactEnd=&joint;
+    }
+    if(LayeredSphereWash())layeredWashSurfaceLeg_=span.stage==Stage::CircleEntry||span.stage==Stage::Orbit||span.stage==Stage::ReturnCenter;
+    if(!StartFlushSpan(geometry,span,start,finish,reverse?Phase::FlushPathRetreat:Phase::FlushPathReturn,
+                       exactEnd,&local,CenterB2Wash()?&centerB2Route_:nullptr))
+        return false;
+    using Kind=NCG76SphereRuntimeGeometry::Kind;
+    if(LayeredSphereWash())leg_.returnGapFeedPhase=layeredWashSurfaceLeg_?Phase::Orbit:Phase::InitialDepth;
+    else if(CenterB2Wash()||BallHubWash())leg_.returnGapFeedPhase=local.start==0.0?Phase::InitialDepth:Phase::Orbit;
+    else if(geometry.kind==Kind::OrbitContour&&!NCG76SphereRetreat::UsesRadialClearance(geometry)){
+        const bool axial=span.stage==Stage::ContourNominal&&NCG76OrbitContour::IsCenterApproachLeg(geometry,span.layer);
+        leg_.returnGapFeedPhase=axial?Phase::InitialDepth:Phase::Orbit;
+    }else if(geometry.kind==Kind::SphericalSpiral){
+        leg_.returnGapFeedPhase=span.stage==Stage::InitialDepth?Phase::InitialDepth:Phase::Orbit;
+    }
+    return true;
 }
 inline bool Cycle::StartFlushSpan(const NCG76SphereRuntimeGeometry::Geometry& geometry,
-    const NCG76SphereRetreat::Span& span,double start,double finish,Phase phase,const Point8* exactEnd) noexcept
+    const NCG76SphereRetreat::Span& span,double start,double finish,Phase phase,const Point8* exactEnd,
+    const NCG76SphereRetreat::Span* local,const NCG76CenterB2Route::Route* centerRoute) noexcept
 {
     using namespace NCG76SphereRetreat;
-    const double from=Fraction(span,start),to=Fraction(span,finish);
+    const auto& cursor=local?*local:span;
+    const double from=centerRoute?NCG76CenterB2Route::NominalFraction(*centerRoute,span,cursor,start):Fraction(cursor,start);
+    const double to=centerRoute?NCG76CenterB2Route::NominalFraction(*centerRoute,span,cursor,finish):Fraction(cursor,finish);
     Point8 end{},center{};
     if(start==finish||!Evaluate(geometry,span,to,end,center))
     {Fail(Fault::FlushPathEndpoint);return false;}
     if(exactEnd)end=*exactEnd;
     double curveFrom=0.0,curveTo=0.0;
     if(ContinuousCurveRange(geometry,span,from,to,curveFrom,curveTo))
-        return StartFlushGrowth(geometry,curveFrom,curveTo,end,phase,FlushFeed(phase));
+        return StartFlushGrowth(geometry,CurveLayer(geometry,span.stage,span.layer),curveFrom,curveTo,end,phase,FlushFeed(phase));
     double angleStart=0.0,angleEnd=0.0,arcRadius=0.0;unsigned circleLayer=0U;
     if(!ArcParameters(geometry,span,angleStart,angleEnd,arcRadius,circleLayer))return StartFlushLine(end,phase);
     if(!InsideTravel(end)){Fail(Fault::FlushArcTravel);return false;}
@@ -2886,6 +3064,37 @@ inline void Cycle::CaptureFlush(const Input& input) noexcept
     if(EffectiveFlushRouteMode()==2U){
         const auto stage=RecoveryNominalStage(savedPhase_);
         double station=0.0;
+        const auto piece=savedPhase_==Phase::Orbit?savedLeg_.boundaryPiece:NCG76SphereRetreat::NoPiece;
+        if((request_.retreatMode==2U&&!finish_.forcedFlush)||LayeredSphereWash()){
+            NCG76CenterB2Route::Route route{};Point8 mapped{};
+            if(NCG76CenterB2Route::Bind(request_.geometry,stage,layer,piece,savedLeg_.position,savedLeg_.length,route,station,
+                   feedback_.completedLayers>layer)&&
+               NCG76CenterB2Route::PointAt(request_.geometry,route,station,mapped)&&
+               NCG76OrbitContour::Detail::SameFixed(savedAnchor_,mapped)&&
+               NCG76OrbitContour::Detail::Distance(savedAnchor_,mapped)<=request_.geometry.arithmeticErrorBoundMm){
+                PreviousFlushState plan{};double floor=0.0;
+                const double selected=CenterB2Plan(route,station,feedback_.flushSelectedHeightMm,plan,floor);
+                if(selected>0.0&&station>floor){
+                    centerB2Route_=route;previousFlush_=plan;feedback_.flushCenterRoute=true;
+                    feedback_.flushSelectedHeightMm=selected;
+                    feedback_.flushPreviousParentsUsed=static_cast<std::uint8_t>(plan.used);
+                    feedback_.flushAnchorStationMm=feedback_.flushPathStationMm=station;flushPathTarget_=floor;
+                    (void)StartFlushPathLeg(true);return;
+                }
+            }
+        }
+        if(BallHubWash()){
+            bool axial=false,outward=false;Point8 mapped{};
+            if(!NCG76BallFlushRoute::Bind(request_.geometry,stage,layer,ballFlushRoute_,axial,outward)||
+               !NCG76BallFlushRoute::Cursor(ballFlushRoute_,axial,outward,savedLeg_.position,savedLeg_.length,station)||
+               !NCG76BallFlushRoute::PointAt(request_.geometry,ballFlushRoute_,station,mapped)||
+               !NCG76OrbitContour::Detail::SameFixed(savedAnchor_,mapped)||
+               NCG76OrbitContour::Detail::Distance(savedAnchor_,mapped)>request_.geometry.arithmeticErrorBoundMm||
+               !BallWashPlanAt(ballFlushRoute_,station,feedback_.flushSelectedHeightMm,flushPathTarget_,feedback_.flushSelectedHeightMm))
+            {Fail(Fault::FlushPathEndpoint);return;}
+            feedback_.flushAnchorStationMm=feedback_.flushPathStationMm=station;
+            (void)StartFlushPathLeg(true);return;
+        }
         if(!Detail::ResolveStoppedFlushStation(request_.geometry,stage,layer,
                 savedLeg_.position,savedLeg_.length,savedAnchor_,feedback_.flushSelectedHeightMm,station,
                 savedPhase_==Phase::Orbit?savedLeg_.boundaryPiece:NCG76SphereRetreat::NoPiece))
@@ -2916,7 +3125,7 @@ inline void Cycle::CaptureFlush(const Input& input) noexcept
                !NCG76SphereRetreat::RadialClearanceHub(geometry,RecoveryNominalStage(savedPhase_),layer,
                    savedLeg_.position/savedLeg_.length,savedAnchor_,savedCenter_)||!InsideTravel(savedCenter_))
             {Fail(Fault::ContourCenter);return;}
-            if(request_.retreatMode==2U&&request_.physicalZManual){
+            if(request_.retreatMode==2U&&(request_.physicalZManual||NCG76OrbitContour::IsBallRadial(geometry))){
                 if(!CaptureRadialB2()&&!output_.faulted)Fail(Fault::FlushPathEndpoint);
                 return;
             }
@@ -3125,8 +3334,13 @@ inline bool Cycle::PreviousLegJoinsNominal(const Leg& nominal) const noexcept
     const auto& geometry=request_.geometry;
     // The end of an inward spoke is the hub. Reversing that completed
     // return under negative GAP would feed outward on a different arm.
-    if(radialWork_.mode&&(previousPhase_==Phase::ContourFinish||previousPhase_==Phase::ContourNominal)&&
-       !radialWork_.Cutting(previousPhase_,previousLayer_))return false;
+    if(radialWork_.mode&&(previousPhase_==Phase::ContourFinish||previousPhase_==Phase::ContourNominal)){
+        // An inward cutting leg starts at a turnaround. Do not feed through
+        // that rim or from a shared pole into a different meridian under GAP.
+        if(radialWork_.topDown){
+            if(previousPhase_!=Phase::ContourNominal||!radialWork_.AxialNominal(previousLayer_))return false;
+        }else if(!radialWork_.Cutting(previousPhase_,previousLayer_))return false;
+    }
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)
         return feedback_.nominalPhase==Phase::Orbit&&previousPhase_==Phase::InitialDepth&&
             previousLayer_==0U&&nominal.growth&&nominal.growthFrom==0.0&&nominal.start==geometry.endMCS;
@@ -3360,9 +3574,9 @@ inline bool Cycle::Begin(const Request& request,const Input& input,const FlushCo
        !Detail::Finite(input.actualMCS)) {Fail(Fault::InvalidRequest,false);return false;}
     if(frozen.additionalUs||frozen.orbitInspectionRounds)
         NCG76SphereRuntimeGeometry::SelectJoinedBottomContour(request_.geometry,frozen.retreatMode);
-    radialWork_.Bind(request_.geometry);
-    if(radialWork_.mode&&NCG76OrbitContour::FinishEnabled(request_.geometry)&&
-       !NCG76SphereRuntimeGeometry::HasJoinedBottomContour(request_.geometry))
+    radialWork_.Bind(request_.geometry,request_.ballTopDown);
+    if(radialWork_.mode&&!NCG76OrbitContour::IsBallRadial(request_.geometry)&&
+       NCG76OrbitContour::FinishEnabled(request_.geometry)&&!NCG76SphereRuntimeGeometry::HasJoinedBottomContour(request_.geometry))
     {Fail(Fault::InvalidRequest,false);return false;}
     if(frozenGap.previousPrimitive&&!SeedPreviousPrimitive(*frozenGap.previousPrimitive))
         {Fail(Fault::InvalidRequest,false);return false;}
@@ -3377,7 +3591,7 @@ inline bool Cycle::Begin(const Request& request,const Input& input,const FlushCo
     if(frozen.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Line&&frozen.geometry.travelMm==0.0){
         StartSettle(Phase::Settle,SettleAction::Complete,input);
         if(input.hold)BeginHold(input);
-    }else if(input.hold&&IsPhysicalOrbit(request_)){
+    }else if(input.hold&&(IsPhysicalOrbit(request_)||LayeredSphereWash())){
         // Before optional route configuration, only a proved stop is available.
         StartSettle(Phase::Settle,SettleAction::BeginNominal,input);
         recovery_.enabled=true;
@@ -3426,7 +3640,7 @@ inline bool Cycle::TransportStopReference(const Point8& actual,Point8& reference
     constexpr double MaximumAdvanceMm=0.05;
     const auto phase=feedback_.phase;
     const bool retainedPath=phase==Phase::FlushPathRetreat&&EffectiveFlushRouteMode()==2U;
-    const bool radialCenter=request_.retreatMode==2U&&NCG76OrbitContour::IsRadial(request_.geometry)&&
+    const bool radialCenter=request_.retreatMode==2U&&NCG76SphereRetreat::UsesRadialClearance(request_.geometry)&&
         (phase==Phase::FlushToCenter||phase==Phase::FlushLift);
     if(!allowAdvance||(!retainedPath&&!radialCenter)||!feedback_.flushActive||
        !feedback_.flushCheckpointSaved||leg_.circle||
@@ -3437,8 +3651,10 @@ inline bool Cycle::TransportStopReference(const Point8& actual,Point8& reference
         // Fit only the short, forward, already issued stroke. A bound on
         // tangent rotation prevents selecting another branch of the spiral.
         const auto& geometry=ActiveLegGeometry();
-        const double curvatureBound=ContinuousCurveCurvatureBound(geometry);
-        if(!Detail::Positive(curvatureBound))return false;
+        const bool polygon=leg_.polygonGrowth.length>0.0;
+        const double curvatureBound=polygon?leg_.polygonGrowth.curvatureBound:
+            ContinuousCurveCurvatureBound(geometry,leg_.growthLayer);
+        if(!std::isfinite(curvatureBound)||curvatureBound<0.0||(!polygon&&curvatureBound==0.0))return false;
         for(unsigned pass=0U;pass<4U;++pass){
             Point3 tangent{},curvature{};
             if(!EvaluateGrowthLeg(geometry,leg_,projected,candidate,tangent,curvature))return false;
@@ -3595,12 +3811,12 @@ inline Output Cycle::Step(const Input& input) noexcept
 
     // Physical G76 always captures its own stopped cursor. With no admitted
     // route configuration it can still hold and resume without an excursion.
-    const bool physicalOrbit=IsPhysicalOrbit(request_);
-    if(holdEdge&&physicalOrbit)recovery_.enabled=true;
-    if((!machiningTime_.totalExpired||physicalOrbit)&&recovery_.enabled){
+    const bool capturesStoppedPath=IsPhysicalOrbit(request_)||LayeredSphereWash();
+    if(holdEdge&&capturesStoppedPath)recovery_.enabled=true;
+    if((!machiningTime_.totalExpired||capturesStoppedPath)&&recovery_.enabled){
         if(holdEdge&&!recovery_.active&&!feedback_.holdActive){
             if(!BeginRecoveryHold(input)){
-                if(physicalOrbit&&!output_.faulted)Fail(Fault::HoldCapture);
+                if(capturesStoppedPath&&!output_.faulted)Fail(Fault::HoldCapture);
                 return output_;
             }
         }

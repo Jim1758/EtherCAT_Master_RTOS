@@ -1,6 +1,7 @@
 #pragma once
 #include "NCG80Block.h"
 #include "G80Cycle.h"
+#include "G80MeasurementQuality.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -8,7 +9,8 @@
 namespace NCG80
 {
 constexpr int ResultFirst=701,ResultLast=899;
-constexpr unsigned ResultCount=199U,SchemaMagic=27701U,SchemaVersion=1U;
+// Version 2 reports the resolved A0/A1/A2/A3 action in slot 816.
+constexpr unsigned ResultCount=199U,SchemaMagic=27701U,SchemaVersion=2U;
 using Results=std::array<double,ResultCount>;
 enum CoordinateValid : std::uint32_t {
     ActualMeanMachine=1U,ActualMeanWork=2U,CommandedMeanMachine=4U,
@@ -32,6 +34,7 @@ inline Results BuildResults(const Program& p,const G80::Feedback& f,
     const auto put=[&r](int n,double v) noexcept {r[static_cast<unsigned>(n-ResultFirst)]=v;};
     put(701,SchemaMagic);put(702,SchemaVersion);put(703,ext.source);put(704,ext.simScenario);
     put(705,ext.coordinateValidMask);put(706,ext.held?1.0:0.0);
+    put(707,f.grooveBallDiameterMm);
     put(708,static_cast<double>(ext.frameGeneration));put(709,static_cast<double>(ext.frameRevision));
     put(710,ext.wcsCode);put(711,ext.rotationMode);put(712,ext.workMode);
     put(713,ext.toolLengthMode);put(714,ext.hCode);put(715,ext.rotationAngle);
@@ -45,7 +48,9 @@ inline Results BuildResults(const Program& p,const G80::Feedback& f,
     put(816,p.a);put(817,p.feedPercent);put(818,f.contact?1.0:0.0);put(819,voltage);
     put(890,static_cast<double>(session));put(891,f.rotaryMaxDeviation);
     put(892,runtimeFault);put(893,alarmCode);put(894,active?1.0:0.0);
+    put(786,f.grooveWidthMm);put(787,success&&f.grooveMeasured?1.0:0.0);put(788,f.grooveIndexed?1.0:0.0);
     for(unsigned i=0;i<6U;++i){
+        put(770+i,f.grooveNegativeTouchMCS[i]);put(780+i,f.groovePositiveTouchMCS[i]);
         put(720+i,ext.meanCommandedMCS[i]);put(730+i,ext.meanCommandedWCS[i]);
         put(740+i,ext.rotationRemovedMCS[i]);put(750+i,ext.toolRemovedMCS[i]);put(760+i,ext.bothRemovedMCS[i]);
         put(820+i,f.meanMCS[i]);put(830+i,meanWCS[i]);put(840+i,f.lastContactMCS[i]);
@@ -56,6 +61,40 @@ inline Results BuildResults(const Program& p,const G80::Feedback& f,
 }
 inline void SetMachineDirection(Results& r,const G80::Point6& direction) noexcept
 {for(unsigned i=0;i<6U;++i)r[850U+i-ResultFirst]=direction[i];}
+
+inline void SetMeasurementResults(Results& r,const G80Measure::Options& options,
+    const G80Measure::Result& measured,bool success,bool written,bool outOfTolerance=false) noexcept
+{
+    if(!G80Measure::Enabled(options.kind))return;
+    const auto put=[&r](unsigned n,double value) noexcept {r[n-ResultFirst]=value;};
+    put(716,G80Measure::Number(options.kind));
+    if(options.tool.toolMode==G80Groove::Ball)put(707,options.tool.ballDiameter);
+    if((!success&&!outOfTolerance)||!measured.valid)return;
+    put(717,measured.touchCount);put(718,measured.mask);put(719,measured.orientationValid?1.0:0.0);
+    put(776,measured.sizeU);put(777,measured.sizeV);put(778,measured.errorMm);put(779,measured.angleDeg);
+    put(786,measured.sizeU);put(787,success?1.0:0.0);put(788,measured.indexed?1.0:0.0);put(789,measured.virtualCenter?1.0:0.0);
+    for(unsigned i=0U;i<3U;++i)put(793U+i,measured.offset[i]);
+    put(796,written?1.0:0.0);put(797,measured.toolMask);
+    if (options.kind == G80Measure::Kind::TwoHole || options.kind == G80Measure::Kind::Height)
+        for (unsigned i = 0U; i < 3U; ++i) put(826U + i, measured.auxiliaryMCS[i]);
+    if (options.kind == G80Measure::Kind::TwoHole) {
+        put(829, measured.span);
+        put(848, G80Measure::TwoHoleCorrection(options, measured));
+    }
+    if (options.kind == G80Measure::Kind::Height) {
+        put(846, measured.heightCount);
+        for (unsigned i = 0U; i < measured.heights.size(); ++i) put(836U + i, measured.heights[i]);
+    }
+    if (options.kind == G80Measure::Kind::ElectrodeRemeasure) put(847, measured.electrodeDeltaZ);
+}
+
+inline void SetQualityResults(Results& results, const G80Measure::Quality& quality) noexcept
+{
+    results[726U - ResultFirst] = quality.differenceU;
+    results[727U - ResultFirst] = quality.differenceV;
+    results[728U - ResultFirst] = quality.limit;
+    results[729U - ResultFirst] = static_cast<unsigned>(quality.status);
+}
 
 // One supervisory writer owns both the NC image and its SHM mirror. A reader
 // accepts only matching nonzero 799/801/899 before and after its full copy.

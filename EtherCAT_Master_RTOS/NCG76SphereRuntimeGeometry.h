@@ -4,6 +4,7 @@
 #include "NCG76OrbitContourGeometry.h"
 #include "NCG76QuadrantGeometry.h"
 #include "NCG76P51Curve.h"
+#include "NCG76QuadraticPath.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -455,17 +456,24 @@ inline bool BuildArc(const NCG76SphereCoordinates::FrozenFrame& frame,const Poin
 // Pole and sphere basis are already resolved in native machine millimetres.
 // Projecting a mapped program basis vector also keeps the original handedness
 // through mirror and coordinate rotation.
-inline bool BuildSphericalSpiral(const NCG76SphereCoordinates::FrozenFrame& frame,const Point8& pole,
-    double radiusMm,double maxPitchMm,double angleDeg,double feedMmMin,Geometry& result) noexcept
+inline unsigned SphericalSpiralMode(const Geometry& g) noexcept
 {
-    Geometry g{};
-    if(!Detail::PrimitiveSource(frame,pole,feedMmMin,g)||frame.fixedEccentric||
-       !std::isfinite(radiusMm)||radiusMm<=0.0||radiusMm>1000.0||
-       !std::isfinite(maxPitchMm)||maxPitchMm<=0.0||maxPitchMm>1000.0)return false;
+    if(g.kind!=Kind::SphericalSpiral)return 0U;
+    return g.arcDirection==0?51U:g.arcDirection==53?53U:0U;
+}
+inline Point3 SphericalSurfaceAxis(const Geometry& g) noexcept
+{
+    Point3 axis=g.axis;
+    if(SphericalSpiralMode(g)==53U)for(double& component:axis)component=-component;
+    return axis;
+}
+namespace Detail {
+inline bool BuildBallBasis(const NCG76SphereCoordinates::FrozenFrame& frame,const Point8& pole,Geometry& g) noexcept
+{
     Point3 travel{};
     for(unsigned i=0U;i<3U;++i)travel[i]=pole[i]-g.startMCS[i];
-    g.travelMm=Detail::Norm(travel);
-    if(!Detail::Positive(g.travelMm)||g.travelMm>10000.0)return false;
+    g.travelMm=Norm(travel);
+    if(!Positive(g.travelMm)||g.travelMm>10000.0)return false;
     for(unsigned i=0U;i<3U;++i)g.axis[i]=travel[i]/g.travelMm;
     std::array<Point3,3U> basis{};
     unsigned reference=0U;
@@ -473,19 +481,34 @@ inline bool BuildSphericalSpiral(const NCG76SphereCoordinates::FrozenFrame& fram
         Point3 cardinal{};cardinal[i]=1.0;
         if(NCG76SphereCoordinates::MapVector(frame,cardinal,basis[i])!=NCG76SphereCoordinates::Status::Ok)return false;
         for(auto& value:basis[i])value/=frame.nativeScale;
-        if(std::fabs(Detail::Dot(g.axis,basis[i]))<std::fabs(Detail::Dot(g.axis,basis[reference])))reference=i;
+        if(std::fabs(Dot(g.axis,basis[i]))<std::fabs(Dot(g.axis,basis[reference])))reference=i;
     }
-    const double axial=Detail::Dot(g.axis,basis[reference]);
+    const double axial=Dot(g.axis,basis[reference]);
     for(unsigned i=0U;i<3U;++i)g.u[i]=basis[reference][i]-axial*g.axis[i];
-    const double normal=Detail::Norm(g.u);
-    if(!Detail::Positive(normal))return false;
+    const double normal=Norm(g.u);
+    if(!Positive(normal))return false;
     for(auto& value:g.u)value/=normal;
-    g.v=Detail::Cross(g.axis,g.u);
-    const double handedness=Detail::Dot(Detail::Cross(basis[0],basis[1]),basis[2]);
+    g.v=Cross(g.axis,g.u);
+    const double handedness=Dot(Cross(basis[0],basis[1]),basis[2]);
     if(handedness<0.0)for(auto& value:g.v)value=-value;
+    return true;
+}
+}
+inline bool BuildBallRadial(unsigned mode,const NCG76SphereCoordinates::FrozenFrame& frame,const Point8& hub,
+    double radiusMm,double angleDeg,unsigned directions,double feedMmMin,bool finish,Geometry& result) noexcept;
+inline bool BuildSphericalScan(unsigned mode,const NCG76SphereCoordinates::FrozenFrame& frame,const Point8& pole,
+    double radiusMm,double maxPitchMm,double angleDeg,double feedMmMin,Geometry& result) noexcept
+{
+    Geometry g{};
+    if((mode!=51U&&mode!=53U)||!Detail::PrimitiveSource(frame,pole,feedMmMin,g)||frame.fixedEccentric||
+       !std::isfinite(radiusMm)||radiusMm<=0.0||radiusMm>1000.0||
+       !std::isfinite(maxPitchMm)||maxPitchMm<=0.0||maxPitchMm>1000.0)return false;
+    if(!Detail::BuildBallBasis(frame,pole,g))return false;
+    g.kind=Kind::SphericalSpiral;
+    g.arcDirection=mode==53U?53:0;
     NCG76P51::Curve curve{};
     if(!Detail::Basis(g)||!NCG76P51::Build(radiusMm,angleDeg,maxPitchMm,curve)||
-       !NCG76P51::Bounds(curve,pole,g.axis,g.u,g.v,g.boundsMinMCS,g.boundsMaxMCS))return false;
+       !NCG76P51::Bounds(curve,pole,SphericalSurfaceAxis(g),g.u,g.v,g.boundsMinMCS,g.boundsMaxMCS))return false;
     double envelope=0.0;
     for(unsigned i=0U;i<3U;++i){
         g.boundsMinMCS[i]=(std::min)(g.boundsMinMCS[i],g.startMCS[i]);
@@ -506,16 +529,18 @@ inline bool BuildSphericalSpiral(const NCG76SphereCoordinates::FrozenFrame& fram
     g.circleLayerCount=1U;
     g.maxCircleTangentAbs.fill(1.0);
     // The active P51 leg applies its curvature limit. Do not slow the axial lead.
-    g.kind=Kind::SphericalSpiral;
     g.version=Version;
     g.valid=true;
     result=g;
     return true;
 }
+inline bool BuildSphericalSpiral(const NCG76SphereCoordinates::FrozenFrame& frame,const Point8& pole,
+    double radiusMm,double maxPitchMm,double angleDeg,double feedMmMin,Geometry& result) noexcept
+{return BuildSphericalScan(51U,frame,pole,radiusMm,maxPitchMm,angleDeg,feedMmMin,result);}
 inline bool SphericalSpiralAt(const Geometry& g,double station,Point8& point,Point3& tangent,Point3& curvature) noexcept
 {
-    return g.valid&&g.kind==Kind::SphericalSpiral&&
-        NCG76P51::At(g.sphericalSpiral,g.endMCS,g.axis,g.u,g.v,station,point,tangent,curvature);
+    return g.valid&&SphericalSpiralMode(g)!=0U&&
+        NCG76P51::At(g.sphericalSpiral,g.endMCS,SphericalSurfaceAxis(g),g.u,g.v,station,point,tangent,curvature);
 }
 // Full admission check. Never call this from the periodic interpolation path.
 inline bool Valid(const Geometry& g) noexcept
@@ -524,6 +549,12 @@ inline bool Valid(const Geometry& g) noexcept
         if(HasJoinedBottomContour(g))Detail::SetProvenBottomJoin(rebuilt,true);
         return SameGeometry(g,rebuilt);
     };
+    if(NCG76OrbitContour::IsBallRadial(g)){
+        Geometry expected{};
+        return g.valid&&g.version==Version&&BuildBallRadial(g.orbit.contourMode,g.frame,g.endMCS,
+            g.radiusMm,g.orbit.source.shapeAngleDeg,g.orbit.source.polygonSides,g.feedMmMin,g.orbit.finishEnabled,expected)&&
+            SameGeometry(g,expected);
+    }
     if(NCG76OrbitContour::IsRadial(g)){
         if(!g.valid||g.version!=Version||!NCG76QuadrantGeometry::ValidMask(g.quadrantMask))return false;
         const auto& src=g.orbit.source;
@@ -554,7 +585,7 @@ inline bool Valid(const Geometry& g) noexcept
     if(!g.valid||g.version!=Version)return false;
     if(g.kind==Kind::SphericalSpiral){
         Geometry expected{};
-        return BuildSphericalSpiral(g.frame,g.endMCS,g.radiusMm,g.layerStepMm,
+        return BuildSphericalScan(SphericalSpiralMode(g),g.frame,g.endMCS,g.radiusMm,g.layerStepMm,
             g.sphericalSpiral.polarAngleDeg,g.feedMmMin,expected)&&SameGeometry(g,expected);
     }
     if(g.kind==Kind::OrbitContour){
@@ -676,7 +707,11 @@ inline bool CircleAt(const Geometry& g,unsigned layerIndex,double angleRad,Point
         Detail::Overlap(&position,sizeof(position),&curvature,sizeof(curvature))||
         Detail::Overlap(&tangent,sizeof(tangent),&curvature,sizeof(curvature)))return false;
     position=Point8{};tangent=Point3{};curvature=Point3{};
-    if(!g.valid||g.version!=Version||!std::isfinite(angleRad)||angleRad<0.0||angleRad>TwoPi)return false;
+    if(!g.valid||g.version!=Version||!std::isfinite(angleRad)||angleRad<0.0)return false;
+    if(angleRad>TwoPi){
+        if(!QuadrantRestricted(g)||angleRad>2.0*TwoPi)return false;
+        angleRad-=TwoPi;
+    }
     if(g.kind==Kind::Arc)return layerIndex==0U&&ArcAt(g,angleRad,position,tangent,curvature);
     if(g.kind!=Kind::Sphere&&g.kind!=Kind::OrbitContour)return false;
     Layer layer{};if(!LayerAt(g,layerIndex,layer)||layer.terminal)return false;
@@ -746,13 +781,19 @@ static_assert(std::is_trivially_copyable<Geometry>::value,"P50 analytic geometry
 
 namespace NCG76OrbitContour
 {
+#include "NCG76BallRadialGeometry.inl"
 #include "NCG76RadialGeometry.inl"
 namespace Detail
 {
 inline unsigned RawMode(const Geometry& g) noexcept
-{return (g.orbit.contourMode>=1U&&g.orbit.contourMode<=7U)?g.orbit.contourMode:g.orbit.contourMode==0U?11U:g.orbit.contourMode==12U?12U:g.orbit.contourMode==13U?13U:g.orbit.contourMode==14U?14U:g.orbit.contourMode==15U?15U:g.orbit.contourMode==16U?16U:g.orbit.contourMode==17U?17U:g.orbit.contourMode==21U?21U:g.orbit.contourMode==22U?22U:g.orbit.contourMode==23U?23U:g.orbit.contourMode==24U?24U:g.orbit.contourMode==25U?25U:g.orbit.contourMode==26U?26U:g.orbit.contourMode==27U?27U:0U;}
+{if(IsBallRadial(g))return g.orbit.contourMode;
+return (g.orbit.contourMode>=1U&&g.orbit.contourMode<=7U)?g.orbit.contourMode:g.orbit.contourMode==0U?11U:g.orbit.contourMode==12U?12U:g.orbit.contourMode==13U?13U:g.orbit.contourMode==14U?14U:g.orbit.contourMode==15U?15U:g.orbit.contourMode==16U?16U:g.orbit.contourMode==17U?17U:g.orbit.contourMode==21U?21U:g.orbit.contourMode==22U?22U:g.orbit.contourMode==23U?23U:g.orbit.contourMode==24U?24U:g.orbit.contourMode==25U?25U:g.orbit.contourMode==26U?26U:g.orbit.contourMode==27U?27U:0U;}
 inline bool Ready(const Geometry& g) noexcept
 {
+    if(IsBallRadial(g))return g.valid&&g.version==NCG76SphereRuntimeGeometry::Version&&
+        g.orbit.valid&&g.orbit.version==Version&&g.quadrantMask==15U&&
+        g.orbit.source.polygonSides>=4U&&g.orbit.source.polygonSides<=12U&&
+        g.orbit.source.polygonSides==g.arcNormal[2]&&g.radiusMm>0.0&&g.orbit.nominalLengthMm>0.0;
     return g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&g.valid&&
         g.version==NCG76SphereRuntimeGeometry::Version&&g.orbit.valid&&g.orbit.version==Version&&
         NCG76SphereRuntimeGeometry::Detail::Positive(g.radiusMm)&&
@@ -767,6 +808,18 @@ inline bool Ready(const Geometry& g) noexcept
             g.orbit.source.TaperLeadFraction()<1.0))&&
         (NCG76Mode::IsPolygon(RawMode(g))?NCG76Mode::ValidPolygonSides(g.orbit.source.polygonSides):g.orbit.source.polygonSides==0U);
 }
+// A constant-R polygon and its center advance linearly between authored
+// corners. The original 24 samples remain independent admission witnesses.
+inline unsigned FixedSideCount(const Geometry& g) noexcept
+{
+    return g.quadrantMask==15U&&NCG76Mode::HasFixedStraightSides(g.orbit.contourMode)?
+        (g.orbit.contourMode==6U?g.orbit.source.polygonSides:4U):0U;
+}
+inline unsigned FixedSideWitness(unsigned sides,unsigned vertex) noexcept
+{
+    if(!sides||vertex==0U)return vertex;
+    return vertex==sides+2U?26U:1U+NCG76Mode::PolygonCornerSample(sides,vertex-1U);
+}
 inline bool SameFixed(const Point8& a,const Point8& b) noexcept
 {for(unsigned i=3U;i<8U;++i)if(std::memcmp(&a[i],&b[i],sizeof(double))!=0)return false;return true;}
 inline bool HasExpansionApproach(const Geometry& g) noexcept
@@ -777,9 +830,9 @@ inline unsigned FullNominalCount(const Geometry& g) noexcept
         (g.orbit.taperMode==1U&&g.orbit.source.TaperLeadFraction()>0.0);
     return hasExtraLeg?26U:NominalLegCount;
 }
-// Full-circle, physical P11 with a specified taper has one continuously
-// differentiable conical spiral. Its 24 authored samples remain admission
-// witnesses. Leads, rim and return are separate stop-delimited features.
+// The unrestricted P11 taper and P21 hole expansion each have a single
+// growing spiral. Their 24 authored samples remain admission witnesses.
+// Leads, rim and return are separate stop-delimited features.
 // In an unrestricted orbit descriptor arcDirection is otherwise unused.
 constexpr int ContinuousSpiralDirection=-1;
 inline bool AnalyticSpiral(const Geometry& g) noexcept
@@ -788,7 +841,17 @@ inline bool AnalyticSpiral(const Geometry& g) noexcept
         g.quadrantMask==15U&&g.arcDirection==ContinuousSpiralDirection;
 }
 inline unsigned SpiralIndex(const Geometry& g) noexcept
-{return g.orbit.source.TaperLeadFraction()>0.0?1U:0U;}
+{
+    if(g.orbit.contourMode==1U)return 1U; // Radial entry to the fixed-radius helix.
+    if(g.orbit.contourMode==21U)return g.orbit.source.zeroDepth?0U:1U;
+    return g.orbit.source.TaperLeadFraction()>0.0?1U:0U;
+}
+inline double SpiralLeadFraction(const Geometry& g) noexcept
+{
+    // P21 grows wholly in the target plane, including its I1 form whose
+    // target center equals the start and whose XYZ words specify the normal.
+    return g.orbit.contourMode==21U?1.0:g.orbit.source.TaperLeadFraction();
+}
 inline unsigned SpiralWitnessVertex(const Geometry& g,unsigned vertex) noexcept
 {
     const unsigned grow=SpiralIndex(g);
@@ -804,6 +867,7 @@ inline double SpiralDistance(double t,double a,double ratio) noexcept
     const double root=std::sqrt(1.0+x2);
     return 0.5*t*a*(root+std::log(x+root)/x);
 }
+#include "NCG76CircularQuadrants.inl"
 inline unsigned RestrictedNominalCount(const Geometry& g) noexcept
 {
     if(!NCG76SphereRuntimeGeometry::QuadrantRestricted(g))return 0U;
@@ -905,6 +969,8 @@ inline bool NativeVertex(const Geometry& g,unsigned vertex,Point8& output) noexc
     }
     return NCG76SphereRuntimeGeometry::Detail::Finite(output)&&SameFixed(output,g.startMCS);
 }
+inline bool PathVertex(const Geometry& g,unsigned vertex,Point8& output) noexcept
+{return NativeVertex(g,FixedSideWitness(FixedSideCount(g),vertex),output);}
 inline double Distance(const Point8& a,const Point8& b) noexcept
 {return std::hypot(std::hypot(b[0]-a[0],b[1]-a[1]),b[2]-a[2]);}
 inline bool NativeFinishVertex(const Geometry& g,unsigned vertex,Point8& output) noexcept
@@ -933,14 +999,20 @@ inline bool Within(const Geometry& g,const Point8& p) noexcept
 }
 }
 
+#include "NCG76GrowingPolygonGeometry.inl"
 inline unsigned ModeP(const Geometry& g) noexcept
 {return Detail::Ready(g)?Detail::RawMode(g):0U;}
 inline unsigned NominalCoarseStride(const Geometry& g) noexcept
-{return IsRadial(g)?(Radial::Count(g)+6U)/7U:NCG76SphereRuntimeGeometry::QuadrantRestricted(g)?(Detail::RestrictedNominalCount(g)+6U)/7U:CoarseStride;}
+{if(HasGrowingPolygon(g))return GrowingPolygon::Stride(g);
+return IsRadial(g)?(Radial::Count(g)+6U)/7U:NCG76SphereRuntimeGeometry::QuadrantRestricted(g)?(Detail::RestrictedNominalCount(g)+6U)/7U:CoarseStride;}
 inline unsigned NominalLegCountFor(const Geometry& g) noexcept
-{if(IsRadial(g))return Detail::Ready(g)?Radial::Count(g):0U;
+{if(HasGrowingPolygon(g))return Detail::Ready(g)?GrowingPolygon::Count(g):0U;
+if(IsRadial(g))return Detail::Ready(g)?Radial::Count(g):0U;
+if(Detail::CircularQuadrants::Enabled(g))return Detail::Ready(g)?Detail::CircularQuadrants::Count(g):0U;
 if(NCG76SphereRuntimeGeometry::QuadrantRestricted(g))return Detail::Ready(g)?Detail::RestrictedNominalCount(g):0U;
-return Detail::Ready(g)?(Detail::AnalyticSpiral(g)?Detail::SpiralIndex(g)+2U:Detail::FullNominalCount(g)):0U;}
+if(!Detail::Ready(g))return 0U;
+const unsigned sides=Detail::FixedSideCount(g);
+return sides?sides+2U:Detail::AnalyticSpiral(g)?Detail::SpiralIndex(g)+2U:Detail::FullNominalCount(g);}
 inline bool IsExpansionContour(const Geometry& g) noexcept
 {const unsigned mode=ModeP(g);return mode==21U||mode==22U||mode==23U||mode==24U||mode==25U||mode==26U||mode==27U;}
 inline bool IsZeroDepthExpansion(const Geometry& g) noexcept
@@ -984,20 +1056,35 @@ inline bool IsCircleContour(const Geometry& g) noexcept
 inline bool IsFourSideContour(const Geometry& g) noexcept
 {const unsigned mode=ModeP(g);return mode!=0U&&(NCG76Mode::CanonicalContourMode(mode)==12U||NCG76Mode::CanonicalContourMode(mode)==13U);}
 inline bool IsStraightSideContour(const Geometry& g) noexcept
-{return (NCG76SphereRuntimeGeometry::QuadrantRestricted(g)&&ModeP(g)!=0U)||IsFourSideContour(g)||NCG76Mode::IsPolygon(ModeP(g));}
+{return IsBallRadial(g)||(NCG76SphereRuntimeGeometry::QuadrantRestricted(g)&&ModeP(g)!=0U)||IsFourSideContour(g)||NCG76Mode::IsPolygon(ModeP(g));}
 inline bool EndpointAt(const Geometry& g,unsigned vertex,Point8& output) noexcept
 {
     if(NCG76SphereRuntimeGeometry::Detail::Overlap(&g,sizeof(g),&output,sizeof(output)))return false;
     output=Point8{};
     if(!Detail::Ready(g)||vertex>NominalLegCountFor(g))return false;
+    if(HasGrowingPolygon(g)){
+        Point8 center{};
+        return GrowingPolygon::Vertex(g,vertex,output,center)&&Detail::Within(g,output);
+    }
+    if(Detail::CircularQuadrants::Enabled(g)){
+        Point8 center{};
+        return Detail::CircularQuadrants::Vertex(g,vertex,output,center)&&Detail::Within(g,output);
+    }
     const unsigned witness=Detail::AnalyticSpiral(g)?Detail::SpiralWitnessVertex(g,vertex):vertex;
-    return Detail::NativeVertex(g,witness,output)&&Detail::Within(g,output);
+    return Detail::PathVertex(g,witness,output)&&Detail::Within(g,output);
 }
 inline bool IsSpiralLeg(const Geometry& g,unsigned layer) noexcept
-{return Detail::AnalyticSpiral(g)&&layer==Detail::SpiralIndex(g);}
+{
+    return Detail::CircularQuadrants::Enabled(g)?Detail::CircularQuadrants::CurveLayer(g,layer):
+        Detail::AnalyticSpiral(g)&&layer==Detail::SpiralIndex(g);
+}
 inline double SpiralLength(const Geometry& g) noexcept {return g.orbit.coarsePrefix[4];}
 inline double SpiralCurvatureBound(const Geometry& g) noexcept
 {
+    if(g.orbit.contourMode==1U){
+        const double omega=NCG76SphereRuntimeGeometry::TwoPi/SpiralLength(g);
+        return (1.0+16.0*NCG76SphereRuntimeGeometry::OrthonormalTolerance)*g.radiusMm*omega*omega;
+    }
     // |K| <= |p''(t)|/|p'(t)|^2. With u=2*pi*t and k=R/A the
     // dimensionless maximum of sqrt(4+u^2)/(1+k^2*u^2) occurs at zero
     // or at sqrt(1/k^2-8), clamped to one revolution.
@@ -1015,8 +1102,9 @@ inline bool SpiralAt(const Geometry& g,double fraction,Point8& point,Point8& cen
     const auto& cache=g.orbit.coarsePrefix;
     const double length=cache[4],a=cache[5],ratio=cache[6];
     if(!Runtime::Detail::Positive(length)||!Runtime::Detail::Positive(a)||!Runtime::Detail::Positive(ratio))return false;
+    const bool fixed=g.orbit.contourMode==1U;
     double t=fraction;
-    if(t>0.0&&t<1.0){
+    if(!fixed&&t>0.0&&t<1.0){
         // The monotone convex integral has derivative >= A and ratio <= 2*pi.
         // Newton from the arc fraction reaches binary64 accuracy in <= 7 updates.
         const double target=length*fraction;
@@ -1030,7 +1118,7 @@ inline bool SpiralAt(const Geometry& g,double fraction,Point8& point,Point8& cen
     const double w=Runtime::TwoPi;
     const double cosine=t==0.0||t==1.0?1.0:std::cos(w*t);
     const double sine=t==0.0||t==1.0?0.0:std::sin(w*t);
-    const double lead=g.orbit.source.TaperLeadFraction();
+    const double lead=Detail::SpiralLeadFraction(g);
     const double z=lead+(1.0-lead)*t;
     center=g.startMCS;point=g.startMCS;
     Point3 first{},second{};
@@ -1038,10 +1126,11 @@ inline bool SpiralAt(const Geometry& g,double fraction,Point8& point,Point8& cen
         const double delta=g.orbit.centerEndMCS[axis]-g.orbit.centerStartMCS[axis];
         const double radial=g.u[axis]*cosine+g.v[axis]*sine;
         const double angular=g.v[axis]*cosine-g.u[axis]*sine;
-        center[axis]=t==1.0?g.orbit.centerEndMCS[axis]:g.orbit.centerStartMCS[axis]+delta*z;
-        point[axis]=center[axis]+g.radiusMm*t*radial;
-        first[axis]=delta*(1.0-lead)+g.radiusMm*(radial+t*w*angular);
-        second[axis]=g.radiusMm*w*(2.0*angular-t*w*radial);
+        center[axis]=(lead==1.0||t==1.0)?g.orbit.centerEndMCS[axis]:g.orbit.centerStartMCS[axis]+delta*z;
+        const double radius=fixed?g.radiusMm:g.radiusMm*t;
+        point[axis]=center[axis]+radius*radial;
+        first[axis]=delta*(1.0-lead)+(fixed?g.radiusMm*w*angular:g.radiusMm*(radial+t*w*angular));
+        second[axis]=fixed?-g.radiusMm*w*w*radial:g.radiusMm*w*(2.0*angular-t*w*radial);
     }
     // Preserve immutable endpoint bits at lead/rim joins, including signed zero.
     if(fraction==0.0||fraction==1.0){
@@ -1055,6 +1144,52 @@ inline bool SpiralAt(const Geometry& g,double fraction,Point8& point,Point8& cen
     for(unsigned axis=0U;axis<3U;++axis)curvature[axis]=(second[axis]-tangent[axis]*tangential)/(speed*speed);
     return Detail::Within(g,point)&&Detail::Within(g,center)&&
         Runtime::Detail::Finite(curvature)&&Runtime::Detail::Finite(tangent);
+}
+inline bool HasPiecewiseCircle(const Geometry& g) noexcept {return Detail::CircularQuadrants::Enabled(g);}
+inline double SpiralLength(const Geometry& g,unsigned layer) noexcept
+{
+    if(!IsSpiralLeg(g,layer))return 0.0;
+    return HasPiecewiseCircle(g)?g.orbit.coarsePrefix[layer+1U]-g.orbit.coarsePrefix[layer]:SpiralLength(g);
+}
+inline double SpiralCurvatureBound(const Geometry& g,unsigned layer) noexcept
+{
+    if(!IsSpiralLeg(g,layer))return 0.0;
+    return HasPiecewiseCircle(g)?Detail::CircularQuadrants::CurvatureLimit(g):SpiralCurvatureBound(g);
+}
+inline bool SpiralAt(const Geometry& g,unsigned layer,double fraction,Point8& point,
+    Point8& center,Point3& tangent,Point3& curvature) noexcept
+{
+    if(!IsSpiralLeg(g,layer))return false;
+    if(HasPiecewiseCircle(g))return Detail::CircularQuadrants::At(g,layer,fraction,point,center,tangent,curvature)&&
+        Detail::Within(g,point)&&Detail::Within(g,center);
+    return SpiralAt(g,fraction,point,center,tangent,curvature);
+}
+inline bool IsGrowthCurveLeg(const Geometry& g,unsigned layer) noexcept
+{if(IsBallMeridian(g))return layer>=1U&&layer<=2U*g.orbit.source.polygonSides;
+return HasGrowingPolygon(g)?GrowingPolygon::CurveLeg(g,layer):IsSpiralLeg(g,layer);}
+inline double GrowthCurveLength(const Geometry& g,unsigned layer) noexcept
+{
+    if(IsBallMeridian(g))return IsGrowthCurveLeg(g,layer)?g.arcSweepRad:0.0;
+    if(!HasGrowingPolygon(g))return SpiralLength(g,layer);
+    PolygonGrowthCurve curve{};
+    return BuildPolygonGrowthCurve(g,layer,curve)?curve.length:0.0;
+}
+inline double GrowthCurveCurvatureBound(const Geometry& g,unsigned layer) noexcept
+{
+    if(IsBallMeridian(g))return IsGrowthCurveLeg(g,layer)?(1.0+16.0*NCG76SphereRuntimeGeometry::OrthonormalTolerance)/g.radiusMm:0.0;
+    if(!HasGrowingPolygon(g))return SpiralCurvatureBound(g,layer);
+    PolygonGrowthCurve curve{};
+    return BuildPolygonGrowthCurve(g,layer,curve)?curve.curvatureBound:0.0;
+}
+inline bool GrowthCurveAt(const Geometry& g,unsigned layer,double fraction,Point8& point,
+    Point8& center,Point3& tangent,Point3& curvature) noexcept
+{
+    if(IsBallMeridian(g))return BallStrokeAt(g,false,layer,fraction,point,center,tangent,curvature)&&Detail::Within(g,point);
+    if(!HasGrowingPolygon(g))return SpiralAt(g,layer,fraction,point,center,tangent,curvature);
+    PolygonGrowthCurve curve{};
+    return BuildPolygonGrowthCurve(g,layer,curve)&&
+        EvaluatePolygonGrowthCurve(curve,fraction,point,center,tangent,curvature)&&
+        Detail::Within(g,point)&&Detail::Within(g,center);
 }
 // The negative of the signed cutting axis is the physical B3/B4 lift.
 // Vertical P11 uses the exact mapped program axis to avoid lateral roundoff.
@@ -1089,12 +1224,35 @@ inline bool NominalCenterAt(const Geometry& g,unsigned index,double fraction,Poi
     if(NCG76SphereRuntimeGeometry::Detail::Overlap(&g,sizeof(g),&output,sizeof(output)))return false;
     output=Point8{};
     if(!Detail::Ready(g)||index>=NominalLegCountFor(g)||!std::isfinite(fraction)||fraction<0.0||fraction>1.0)return false;
+    if(HasGrowingPolygon(g)){
+        if(GrowingPolygon::CurveLeg(g,index)){
+            Point8 point{};Point3 tangent{},curvature{};
+            return GrowthCurveAt(g,index,fraction,point,output,tangent,curvature);
+        }
+        Point8 point{},a{},b{};
+        if(!GrowingPolygon::Vertex(g,index,point,a)||!GrowingPolygon::Vertex(g,index+1U,point,b))return false;
+        output=fraction==1.0?b:a;
+        if(fraction>0.0&&fraction<1.0)for(unsigned axis=0;axis<3U;++axis)output[axis]=a[axis]+(b[axis]-a[axis])*fraction;
+        return Detail::Within(g,output);
+    }
+    if(HasPiecewiseCircle(g)){
+        if(IsSpiralLeg(g,index)){
+            Point8 point{};Point3 tangent{},curvature{};
+            return SpiralAt(g,index,fraction,point,output,tangent,curvature);
+        }
+        Point8 point{},a{},b{};
+        if(!Detail::CircularQuadrants::Vertex(g,index,point,a)||!Detail::CircularQuadrants::Vertex(g,index+1U,point,b))return false;
+        output=fraction==1.0?b:a;
+        if(fraction>0.0&&fraction<1.0)for(unsigned axis=0;axis<3U;++axis)output[axis]=a[axis]+(b[axis]-a[axis])*fraction;
+        return Detail::Within(g,output);
+    }
     if(Detail::AnalyticSpiral(g)){
         if(IsSpiralLeg(g,index)){
             Point8 point{};Point3 tangent{},curvature{};
             return SpiralAt(g,fraction,point,output,tangent,curvature);
         }
         if(index>Detail::SpiralIndex(g)){output=g.endMCS;return true;}
+        if(g.orbit.contourMode==1U){output=g.startMCS;return true;}
         Point8 apex{};
         if(!EndpointAt(g,1U,apex))return false;
         output=fraction==1.0?apex:g.startMCS;
@@ -1133,8 +1291,11 @@ inline bool NominalCenterAt(const Geometry& g,unsigned index,double fraction,Poi
     }
     if(IsFixedRadiusContour(g)){
         if(index==0U){output=g.startMCS;return true;}
-        if(index==25U){output=g.endMCS;return true;}
-        const double t=(static_cast<double>(index-1U)+fraction)/24.0;
+        const unsigned sides=Detail::FixedSideCount(g);
+        if(index==(sides?sides+1U:25U)){output=g.endMCS;return true;}
+        const unsigned from=Detail::FixedSideWitness(sides,index)-1U;
+        const unsigned to=Detail::FixedSideWitness(sides,index+1U)-1U;
+        const double t=(static_cast<double>(from)+(to-from)*fraction)/24.0;
         output=g.startMCS;
         for(unsigned a=0U;a<3U;++a)output[a]=t==0.0?g.orbit.centerStartMCS[a]:t==1.0?g.orbit.centerEndMCS[a]:
             g.orbit.centerStartMCS[a]+(g.orbit.centerEndMCS[a]-g.orbit.centerStartMCS[a])*t;
@@ -1167,10 +1328,22 @@ inline bool NominalLegAt(const Geometry& g,unsigned index,Point8& begin,Point8& 
     }
     begin=end=center=Point8{};length=prefix=0.0;
     if(!Detail::Ready(g)||index>=NominalLegCountFor(g))return false;
+    if(HasGrowingPolygon(g)){
+        if(!GrowingPolygon::Vertex(g,index,begin,center)||!GrowingPolygon::Vertex(g,index+1U,end,center))return false;
+        prefix=GrowingPolygonStation(g,index);
+        length=GrowingPolygon::SpanLength(g,index);
+        return NCG76SphereRuntimeGeometry::Detail::Positive(length)&&Detail::Within(g,begin)&&Detail::Within(g,end)&&Detail::Within(g,center);
+    }
+    if(HasPiecewiseCircle(g)){
+        if(!Detail::CircularQuadrants::Vertex(g,index,begin,center)||!Detail::CircularQuadrants::Vertex(g,index+1U,end,center))return false;
+        prefix=g.orbit.coarsePrefix[index];
+        length=g.orbit.coarsePrefix[index+1U]-prefix;
+        return NCG76SphereRuntimeGeometry::Detail::Positive(length)&&Detail::Within(g,begin)&&Detail::Within(g,end);
+    }
     if(IsRadial(g)){
         if(!Radial::Vertex(g,index,begin)||!Radial::Vertex(g,index+1U,end))return false;
         prefix=RadialNominalStation(g,index);
-        length=RadialNominalStation(g,index+1U)-prefix;
+        length=IsBallRadial(g)?(index==0U?g.arcNormal[0]:g.arcSweepRad):RadialNominalStation(g,index+1U)-prefix;
         return length>0.0&&std::isfinite(length)&&Detail::Within(g,begin)&&Detail::Within(g,end)&&
             NominalCenterAt(g,index,1.0,center);
     }
@@ -1180,16 +1353,16 @@ inline bool NominalLegAt(const Geometry& g,unsigned index,Point8& begin,Point8& 
         const unsigned growth=Detail::SpiralIndex(g);
         prefix=index<growth?0.0:index==growth?cache[1]:cache[2];
         length=index==growth?SpiralLength(g):Detail::Distance(begin,end);
-        center=index<growth?end:g.endMCS;
+        center=index<growth?(g.orbit.contourMode==1U?g.startMCS:end):g.endMCS;
         return NCG76SphereRuntimeGeometry::Detail::Positive(length)&&std::isfinite(prefix);
     }
     const unsigned stride=NominalCoarseStride(g),block=index/stride;
     prefix=g.orbit.coarsePrefix[block];
     if(!std::isfinite(prefix)||prefix<0.0)return false;
     Point8 previous{},next{};
-    if(!Detail::NativeVertex(g,block*stride,previous))return false;
+    if(!Detail::PathVertex(g,block*stride,previous))return false;
     for(unsigned i=block*stride;i<=index;++i){
-        if(!Detail::NativeVertex(g,i+1U,next))return false;
+        if(!Detail::PathVertex(g,i+1U,next))return false;
         const double span=Detail::Distance(previous,next);
         if(!std::isfinite(span)||span<=0.0)return false;
         if(i==index){begin=previous;end=next;length=span;break;}
@@ -1234,7 +1407,7 @@ inline bool FinishLegAt(const Geometry& g,unsigned side,Point8& begin,Point8& en
     const unsigned count=FinishLegCount(g);
     if(!count||side>=count)return false;
     if(IsRadial(g)){
-        prefix=RadialFinishStation(g,side);length=RadialFinishStation(g,side+1U)-prefix;
+        prefix=RadialFinishStation(g,side);length=IsBallRadial(g)?g.arcSweepRad:RadialFinishStation(g,side+1U)-prefix;
         return length>0.0&&Radial::FinishVertex(g,side,begin)&&Radial::FinishVertex(g,side+1U,end)&&
             RadialHub(g,true,side,center)&&Detail::Within(g,begin)&&Detail::Within(g,end);
     }
@@ -1258,6 +1431,7 @@ inline bool FinishLegAt(const Geometry& g,unsigned side,Point8& begin,Point8& en
 }
 inline double FinishEntryLength(const Geometry& g) noexcept
 {
+    if(IsBallRadial(g))return 0.0;
     Point8 vertex{};
     if(!FinishVertexAt(g,0U,vertex))return 0.0;
     const double length=Detail::Distance(g.endMCS,vertex);
@@ -1265,6 +1439,7 @@ inline double FinishEntryLength(const Geometry& g) noexcept
 }
 inline double FinishReturnLength(const Geometry& g) noexcept
 {
+    if(IsBallRadial(g))return 0.0;
     if(!NCG76SphereRuntimeGeometry::QuadrantRestricted(g))return FinishEntryLength(g);
     Point8 last{};const unsigned count=FinishLegCount(g);
     if(!count||!FinishVertexAt(g,count,last))return 0.0;
@@ -1485,10 +1660,9 @@ inline bool BuildTimedContourDiagnosed(unsigned modeP,const NCG76SphereCoordinat
         minimum=(std::min)(minimum,length);total+=length;previous=current;
     }
     if(g.coordinateErrorBoundMm>minimum/64.0)return reject("MINIMUM_FEATURE_PRECISION");
-    // A translated native frame with unusually large cancellation can still
-    // own its validated chords. Use the analytic arc-length metric only with
-    // a verified orthonormal basis; seal that decision in the frozen geometry.
-    if(modeP==11U&&frame.physicalZManual&&taperMode==1U&&NCG76SphereRuntimeGeometry::Detail::Basis(g)){
+    // The P11 metric requires axial growth normal to the orbit plane. P21
+    // grows at a fixed center and uses only the U/V basis verified above.
+    if(modeP==21U||((modeP==1U||modeP==11U)&&NCG76SphereRuntimeGeometry::Detail::Basis(g))){
         g.arcDirection=Detail::ContinuousSpiralDirection;
         // Reuse the descriptor's seven coarse-search slots for the three
         // analytic spans and arc integral constants; no RT bank growth.
@@ -1497,14 +1671,34 @@ inline bool BuildTimedContourDiagnosed(unsigned modeP,const NCG76SphereCoordinat
         if(!Detail::NativeVertex(g,grow,apex)||!Detail::NativeVertex(g,grow+NCG76::GrowSegments,rim))
             return reject("SPIRAL_BASIS");
         const double leadLength=Detail::Distance(g.startMCS,apex);
-        const double axialGrowth=centerTravel*(1.0-source.TaperLeadFraction());
-        const double a=std::hypot(g.radiusMm,axialGrowth);
-        const double ratio=NCG76SphereRuntimeGeometry::TwoPi*g.radiusMm/a;
-        const double length=Detail::SpiralDistance(1.0,a,ratio);
+        const double axialGrowth=centerTravel*(1.0-Detail::SpiralLeadFraction(g));
+        const double circumference=NCG76SphereRuntimeGeometry::TwoPi*g.radiusMm;
+        const double a=modeP==1U?std::hypot(circumference,axialGrowth):std::hypot(g.radiusMm,axialGrowth);
+        const double ratio=circumference/a;
+        const double length=modeP==1U?a:Detail::SpiralDistance(1.0,a,ratio);
         const double rimStation=leadLength+length;
         total=rimStation+Detail::Distance(rim,g.endMCS);
         if(!std::isfinite(total)||!(rimStation>leadLength)||!(total>rimStation))return reject("SPIRAL_LENGTH");
         g.orbit.coarsePrefix={{0.0,leadLength,rimStation,total,length,a,ratio}};
+    }
+    const unsigned fixedSides=Detail::FixedSideCount(g);
+    if(fixedSides){
+        total=0.0;previous=g.startMCS;
+        const unsigned count=fixedSides+2U;
+        for(unsigned index=0U;index<count;++index){
+            if(index%CoarseStride==0U)g.orbit.coarsePrefix[index/CoarseStride]=total;
+            if(!Detail::PathVertex(g,index+1U,current))return reject("POLYGON_CORNER");
+            const double length=Detail::Distance(previous,current);
+            if(!(length>0.0)||!std::isfinite(total+length)||total+length<=total)
+                return reject("POLYGON_SIDE_LENGTH");
+            total+=length;previous=current;
+        }
+        for(unsigned slot=(count+CoarseStride-1U)/CoarseStride;slot<g.orbit.coarsePrefix.size();++slot)
+            g.orbit.coarsePrefix[slot]=total;
+    }
+    if(HasGrowingPolygon(g)){
+        if(!GrowingPolygon::Derive(g,minimum))return reject("GROWING_POLYGON_SIDE");
+        total=g.orbit.nominalLengthMm;
     }
     g.travelMm=g.orbit.nominalLengthMm=total;g.orbit.valid=true;
     g.minimumCircleRadiusMm=circle?g.radiusMm:0.0;
@@ -1606,6 +1800,45 @@ inline bool BuildTimedP27(const NCG76SphereCoordinates::FrozenFrame& frame,const
 
 namespace NCG76SphereRuntimeGeometry
 {
+inline bool BuildBallRadial(unsigned mode,const NCG76SphereCoordinates::FrozenFrame& frame,const Point8& hub,
+    double radiusMm,double angleDeg,unsigned directions,double feedMmMin,bool finish,Geometry& result) noexcept
+{
+    Geometry g{};
+    if((mode!=52U&&mode!=54U)||!Detail::Positive(angleDeg)||angleDeg>180.0||
+       !Detail::Positive(radiusMm)||radiusMm>1000.0||directions<4U||directions>12U||
+       !Detail::PrimitiveSource(frame,hub,feedMmMin,g)||frame.fixedEccentric||
+       !Detail::BuildBallBasis(frame,hub,g)||!Detail::Basis(g))return false;
+    g.kind=Kind::OrbitContour;
+    ::new(static_cast<void*>(&g.orbit)) NCG76OrbitContour::Descriptor{};
+    g.radiusMm=radiusMm;g.orbit.contourMode=static_cast<std::uint8_t>(mode);
+    g.orbit.finishEnabled=finish;g.orbit.source.radiusMm=radiusMm;g.orbit.source.feedMmMin=feedMmMin;
+    g.orbit.source.polygonSides=directions;g.orbit.source.shapeAngleDeg=angleDeg;g.orbit.source.targetAxis=true;
+    for(unsigned i=0U;i<3U;++i){
+        g.orbit.centerStartMCS[i]=g.startMCS[i];g.orbit.centerEndMCS[i]=hub[i];
+        g.orbit.source.start[i]=g.startMCS[i];g.orbit.source.end[i]=hub[i];
+    }
+    g.orbit.unitU=g.u;g.orbit.unitV=g.v;
+    g.arcNormal={{g.travelMm,1.0,static_cast<double>(directions)}};
+    g.arcDirection=(1U<<directions)-1U;
+    g.arcCenterMCS[0]=angleDeg*(Pi/180.0);
+    g.arcSweepRad=mode==52U?radiusMm*g.arcCenterMCS[0]:radiusMm;
+    double feature=0.0;
+    if(!NCG76OrbitContour::BallRadial::Bounds(g,feature))return false;
+    double envelope=0.0;
+    for(unsigned i=0U;i<3U;++i)
+        envelope=(std::max)({envelope,std::fabs(g.boundsMinMCS[i]),std::fabs(g.boundsMaxMCS[i])});
+    if(!Detail::ArcMappingEnvelope(frame,(std::max)(radiusMm,g.travelMm),envelope)||
+       !Detail::PrimitiveBudget(g,feature,envelope))return false;
+    for(unsigned i=0U;i<3U;++i){
+        g.boundsMinMCS[i]=std::nextafter(g.boundsMinMCS[i]-g.coordinateErrorBoundMm,-std::numeric_limits<double>::infinity());
+        g.boundsMaxMCS[i]=std::nextafter(g.boundsMaxMCS[i]+g.coordinateErrorBoundMm,std::numeric_limits<double>::infinity());
+    }
+    const double total=g.travelMm+(2U*directions)*g.arcSweepRad;
+    if(!Detail::Positive(total)||!(total>g.travelMm))return false;
+    g.travelMm=g.orbit.nominalLengthMm=total;g.orbit.arithmeticErrorMm=g.arithmeticErrorBoundMm;
+    g.version=Version;g.orbit.version=NCG76OrbitContour::Version;g.valid=g.orbit.valid=true;
+    result=g;return true;
+}
 inline void Detail::SetProvenBottomJoin(Geometry& g,bool requested) noexcept
 {
     if(g.kind!=Kind::OrbitContour)return;
@@ -1637,6 +1870,7 @@ inline bool ApplyQuadrants(const Geometry& input,unsigned mask,Geometry& output,
     Geometry g=input;output=Geometry{};
     if(!NCG76QuadrantGeometry::ValidMask(mask)||g.quadrantMask!=15U||!Valid(g))return false;
     if(mask==15U){output=g;return true;}
+    if(NCG76OrbitContour::IsBallRadial(g))return false;
     if(NCG76OrbitContour::IsRadial(g)){
         const bool joined=HasJoinedBottomContour(g);
         g.arcCenterMCS[1]=0.0;
@@ -1676,24 +1910,30 @@ inline bool ApplyQuadrants(const Geometry& input,unsigned mask,Geometry& output,
     g.arcSweepRad=summary.length;g.arcCenterMCS[0]=summary.perimeter;
     double minimum=g.kind==Kind::Sphere?g.minimumCircleRadiusMm:g.radiusMm;
     if(g.kind==Kind::OrbitContour){
-        g.orbit.coarsePrefix.fill(0.0);
-        const unsigned count=NCG76OrbitContour::Detail::RestrictedNominalCount(g);
-        const unsigned stride=NCG76OrbitContour::NominalCoarseStride(g);
-        if(!count||count>7U*stride)return false;
-        Point8 previous=g.startMCS,current{};double total=0.0;
-        for(unsigned i=0U;i<count;++i){
-            if(i%stride==0U)g.orbit.coarsePrefix[i/stride]=total;
-            if(!NCG76OrbitContour::Detail::RestrictedVertex(g,i+1U,current)||
-               !NCG76OrbitContour::Detail::Within(g,current))return false;
-            const double length=NCG76OrbitContour::Detail::Distance(previous,current);
-            if(!Detail::Positive(length)||!std::isfinite(total+length)||total+length<=total)return false;
-            minimum=(std::min)(minimum,length);total+=length;previous=current;
+        if(NCG76OrbitContour::HasGrowingPolygon(g)){
+            if(!NCG76OrbitContour::GrowingPolygon::Derive(g,minimum))return false;
+        }else if(NCG76OrbitContour::Detail::CircularQuadrants::Supports(g)){
+            if(!NCG76OrbitContour::Detail::CircularQuadrants::Derive(g,minimum))return false;
+        }else{
+            g.orbit.coarsePrefix.fill(0.0);
+            const unsigned count=NCG76OrbitContour::Detail::RestrictedNominalCount(g);
+            const unsigned stride=NCG76OrbitContour::NominalCoarseStride(g);
+            if(!count||count>7U*stride)return false;
+            Point8 previous=g.startMCS,current{};double total=0.0;
+            for(unsigned i=0U;i<count;++i){
+                if(i%stride==0U)g.orbit.coarsePrefix[i/stride]=total;
+                if(!NCG76OrbitContour::Detail::RestrictedVertex(g,i+1U,current)||
+                   !NCG76OrbitContour::Detail::Within(g,current))return false;
+                const double length=NCG76OrbitContour::Detail::Distance(previous,current);
+                if(!Detail::Positive(length)||!std::isfinite(total+length)||total+length<=total)return false;
+                minimum=(std::min)(minimum,length);total+=length;previous=current;
+            }
+            g.orbit.nominalLengthMm=g.travelMm=total;
+            // Unused coarse groups are terminal sentinels, preserving monotonic
+            // prefixes for the bounded retained-path binary search.
+            for(unsigned block=(count+stride-1U)/stride;block<g.orbit.coarsePrefix.size();++block)
+                g.orbit.coarsePrefix[block]=total;
         }
-        g.orbit.nominalLengthMm=g.travelMm=total;
-        // Unused coarse groups are terminal sentinels, preserving monotonic
-        // prefixes for the bounded retained-path binary search.
-        for(unsigned block=(count+stride-1U)/stride;block<g.orbit.coarsePrefix.size();++block)
-            g.orbit.coarsePrefix[block]=total;
         if(g.orbit.finishEnabled){
             const double entry=NCG76OrbitContour::FinishEntryLength(g),last=NCG76OrbitContour::FinishReturnLength(g);
             if(!Detail::Positive(entry)||!Detail::Positive(last))return false;

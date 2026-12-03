@@ -41,6 +41,12 @@ namespace NCPLC
         constexpr int FINE_JOG_MODE = 23;                          // Fine Continuous JOG
         constexpr int INCH_JOG_MODE = 24;                          // INCH ©w¶Z²¾°Ê
 
+        // G213 physical generator feedback. C27 is an operator request.
+        constexpr int SPARK_EDGE_PERMIT = 25;     // Verified guarding and generator permissive
+        constexpr int SPARK_EDGE_POWER_ON = 26;   // Actual generator on feedback
+        constexpr int SPARK_EDGE_FINISH = 27;     // Normal finish request
+        constexpr int SPARK_EDGE_POWER_OFF = 28;  // Positive proof of generator off
+
 
         // --------------------------------------------------------
         // HOME Sensor
@@ -287,6 +293,7 @@ namespace NCPLC
 
         constexpr int G80_ACTIVE = 206; // S206: accepted G80/compound RUN or HOLD through endpoint + A + release.
         constexpr int SHORT_ACTIVE = 207; // S207 qualified PHYSICAL short level; bypass never clears it.
+        constexpr int SPARK_EDGE_REQUEST = 208; // NC-owned G213 mode while S92 is requested.
 
         // --------------------------------------------------------
         // Software Travel Limit State

@@ -9,6 +9,9 @@
 #include "NCG33Source.h"
 #include "NCPositionHelix.h"
 #include "NCMachiningTimePolicy.h"
+#include "NCG80Direct.h"
+#include "NCG80GrooveCall.h"
+#include "NCG80MeasureCall.h"
 #include "NCSpindleSource.h"
 #include "EDMProcessTuningService.h"
 #include "MacroEngine.h"
@@ -94,6 +97,53 @@ namespace GCodeHandlers
 
 namespace
 {
+    bool IsMeasurementMacroFile(const std::string& filename, unsigned expected = 0U) noexcept
+    {
+        if (filename.size() != 8U || (filename[0] != 'O' && filename[0] != 'o') ||
+            filename.compare(1U,3U,"500") != 0 || filename[4] < '0' || filename[4] > '9' ||
+            filename[5] != '.' || (filename[6] != 'n' && filename[6] != 'N') ||
+            (filename[7] != 'c' && filename[7] != 'C')) return false;
+        return !expected || expected == 5000U + static_cast<unsigned>(filename[4]-'0');
+    }
+
+    bool ReferencesGrooveMacro(const NCBlock& block) noexcept
+    {
+        if (!block.has('P') || !(block.val('P') >= 5000.0 && block.val('P') < 5010.0)) return false;
+        if (NCGCodeSemantics::Contains(block,65) || NCGCodeSemantics::Contains(block,66)) return true;
+        for (int i=0; i<block.mCount && i<NC_MAX_M_CODES_PER_BLOCK; ++i) if (block.mCode[i]==98) return true;
+        return false;
+    }
+
+    bool AuthoredMeasurementMacro(const NCParsedBlock& block) noexcept
+    {
+        if (!NCMachiningTimePolicy::Contains(block,65) || !block.has('P')) return false;
+        for (unsigned cycle=5000U; cycle<=5009U; ++cycle)
+            if (NCMachiningTimePolicy::ExactIntegerLiteral(block.expression('P'),cycle)) return true;
+        return false;
+    }
+
+    bool ValidGrooveMacro(const NCProgramCache& program) noexcept
+    {
+        unsigned actions = 0;
+        for (std::size_t i=0; i<program.Size(); ++i) {
+            const auto* row = program.TryGetLine(static_cast<int>(i));
+            if (!row) return false;
+            const auto& parsed = row->parsedBlock;
+            if (parsed.error != NCParseError::NONE) return false;
+            if (parsed.isBlankOrComment) continue;
+            if (actions >= 2 || parsed.isBlockSkip || parsed.hasPlcSyntax || parsed.dependsOnMacroState ||
+                parsed.controlType != NCParsedControlType::NONE || parsed.duplicateAddressMask) return false;
+            const bool worker = actions == 0;
+            if (parsed.gCount != (worker ? 1 : 0) || parsed.mCount != (worker ? 0 : 1) ||
+                !NCMachiningTimePolicy::ExactIntegerLiteral(worker ? parsed.gExpressions[0] : parsed.mExpressions[0],
+                    worker ? 185U : 99U)) return false;
+            for (char word='A'; word<='Z'; ++word)
+                if (word != (worker ? 'G' : 'M') && parsed.has(word)) return false;
+            ++actions;
+        }
+        return actions == 2;
+    }
+
     // EDM382 capability assertion is deliberately distinct from HOLD history.
     // It changes no source grant, Motion frame, feed, E row or generator output.
     bool ManualGapZAssertion382(const NCParsedBlock& parsed,const NCBlock& block) noexcept
@@ -2763,6 +2813,17 @@ void NCManager::Reset_Gode()       // 重置G碼相關
 // ==========================================
 bool NCManager::CallMacro(const std::string& filename)
 {
+    return EnterMacroSameThread(filename, nullptr);
+}
+
+bool NCManager::EnterMacroSameThread(const std::string& filename, const NCBlock* grooveCall)
+{
+    const unsigned cycle = grooveCall ? NCG80Measure::Number(*grooveCall) : 0U;
+    if (grooveCall ? (!cycle || !IsMeasurementMacroFile(filename,cycle)) : IsMeasurementMacroFile(filename)) {
+        AlarmManager::GetInstance().Trigger(AlarmManager::G80_GROOVE_CALL);
+        m_state = NCState::HOLD;
+        return false;
+    }
     FencePathCoreLiveRetentionSameThread(PathCoreLiveFenceReason::MACRO);
     InvalidatePathCoreFeedSameThread(); // BX-FEED
     InvalidatePathCoreArcSameThread(); // BY-ARC
@@ -2811,6 +2872,12 @@ bool NCManager::CallMacro(const std::string& filename)
             return false;
         }
 
+        if (grooveCall && !ValidGrooveMacro(cache)) {
+            MacroSys.PopCallStack();
+            AlarmManager::GetInstance().Trigger(AlarmManager::G80_GROOVE_CALL);
+            m_state = NCState::HOLD;
+            return false;
+        }
         cacheIt = m_macroProgramCaches.emplace(filename, std::move(cache)).first;
     }
 
@@ -2825,6 +2892,13 @@ bool NCManager::CallMacro(const std::string& filename)
         : (m_macroStack.back().currentPC + 1);
     newFrame.repeatCount = 1;
 
+    if (grooveCall) {
+        newFrame.grooveG65 = true;
+        newFrame.grooveCall = *grooveCall;
+        for (char word='A'; word<='Z'; ++word)
+            if (word!='G' && word!='P' && word!='L' && grooveCall->has(word))
+                MacroSys.SetVar('#', word-'A'+1, grooveCall->val(word));
+    }
     m_macroStack.push_back(std::move(newFrame));
     m_programChanged = true;
     return true;
@@ -5251,7 +5325,7 @@ void NCManager::ProcessExecutionEngine()
                 skipPositioningDryRunBlock(false);
                 return;
             }
-            if (NCPositioningDryRun::SkipAuthored(parsedBlock))
+            if (NCPositioningDryRun::SkipAuthored(parsedBlock) || AuthoredMeasurementMacro(parsedBlock))
             {
                 skipPositioningDryRunBlock(NCPositioningDryRun::HasPositioningOrCoordinateG(parsedBlock));
                 return;
@@ -6220,12 +6294,16 @@ void NCManager::ProcessExecutionEngine()
                 }
             }
 
-            if (positioningDryRun && NCPositioningDryRun::SkipResolved(block))
+            if (positioningDryRun && (NCPositioningDryRun::SkipResolved(block) || ReferencesGrooveMacro(block)))
             {
                 skipPositioningDryRunBlock(NCPositioningDryRun::HasPositioningOrCoordinateG(block));
                 return;
             }
 
+            if (!CheckGrooveRowSameThread(block, currentPC, sourceLineNumber)) {
+                markDispatchFailed(static_cast<std::uint32_t>(AlarmManager::G80_GROOVE_CALL));
+                return;
+            }
             // Reject resolved helix aliases before a mixed row can publish a
             // coordinate transition or another motion side effect.
             if (NCGCodeSemantics::Contains(block, 34) || NCGCodeSemantics::Contains(block, 35))
@@ -6464,6 +6542,8 @@ void NCManager::ProcessExecutionEngine()
                     static_cast<std::uint64_t>(m_motion.GetQueueSize());
                 const bool coordinateTransition =
                     RequiresFixedTranslationSelectionTransitionSameThread(block)||
+                    NCG80Direct::Contains(block)||
+                    NCGCodeSemantics::Contains(block,185)||
                     (NCGCodeSemantics::Contains(block,80)&&!IsG80CompoundContinuationSameThread(block,currentPC,sourceLineNumber));
                 // EDM295: an admitted spindle/XYZ row drains the positional
                 // lane without waiting for its independently owned C/U/V
@@ -7766,6 +7846,65 @@ bool NCManager::CommitHoldPolicySameThread(const NCBlock& block,int pc,int line)
     return true;
 }
 
+bool NCManager::IsG80GrooveFrameCurrentSameThread(NCProgramFrameId frameId,
+    NCProgramCacheGeneration cache, int pc) const noexcept
+{
+    if (m_isG66Active || m_macroStack.empty() || !frameId || !cache) return false;
+    const auto& frame = m_macroStack.back();
+    const unsigned cycle = NCG80Measure::Number(frame.grooveCall);
+    return frame.grooveG65 && frame.grooveIssued && frame.frameId == frameId &&
+        cycle && IsMeasurementMacroFile(frame.programName,cycle) && frame.program &&
+        frame.program->GetGeneration() == cache && frame.currentPC == pc;
+}
+
+bool NCManager::CheckGrooveRowSameThread(const NCBlock& block, int pc, int line)
+{
+    const bool direct = NCG80Direct::Contains(block);
+    const bool worker = NCGCodeSemantics::Contains(block,185);
+    if (!direct && !worker && !ReferencesGrooveMacro(block)) return true;
+    const auto* program = m_macroStack.empty() ? &GetBaseProgramCache() : m_macroStack.back().program;
+    const auto* row = program ? program->TryGetLine(pc) : nullptr;
+    const auto* parsed = row ? &row->parsedBlock : nullptr;
+    bool valid = parsed && row->sourceLineNumber == line && !m_isG66Active &&
+        !parsed->isEmpty && !parsed->isBlockSkip && !parsed->hasPlcSyntax &&
+        parsed->error == NCParseError::NONE && parsed->controlType == NCParsedControlType::NONE &&
+        !parsed->duplicateAddressMask && parsed->gCount == 1 && parsed->mCount == 0 &&
+        !block.isBlockSkip && !block.isGoto && block.gCount == 1 && block.mCount == 0;
+    if (valid && direct) {
+        NCG80::Program edge{};
+        G80Groove::Options groove{};
+        G80Measure::Options options{};
+        G213::Options spark{};
+        valid = m_macroStack.empty() && pc == GetActiveDispatchPC() && NCG80Direct::IsCode(block.gCode) &&
+            NCMachiningTimePolicy::ExactIntegerLiteral(parsed->gExpressions[0],static_cast<unsigned>(block.gCode)) &&
+            (block.gCode==213 ? NCG80Direct::DecodeSpark(block,edge,spark) :
+                NCG80Direct::Decode(block,edge,groove,options));
+    } else if (valid && worker) {
+        const auto* frame = m_macroStack.empty() ? nullptr : &m_macroStack.back();
+        const unsigned cycle = frame ? NCG80Measure::Number(frame->grooveCall) : 0U;
+        valid = frame && frame->grooveG65 && !frame->grooveIssued && cycle && IsMeasurementMacroFile(frame->programName,cycle) &&
+            !parsed->dependsOnMacroState && NCMachiningTimePolicy::ExactIntegerLiteral(parsed->gExpressions[0],185U);
+        for (char word='A'; valid && word<='Z'; ++word)
+            if (word!='G' && word!='N' && (parsed->has(word) || block.has(word))) valid=false;
+    } else if (valid) {
+        const unsigned cycle = NCG80Measure::Number(block);
+        NCG80::Program edge{};
+        valid = cycle && NCMachiningTimePolicy::ExactIntegerLiteral(parsed->gExpressions[0],65U) &&
+            parsed->has('P') && NCMachiningTimePolicy::ExactIntegerLiteral(parsed->expression('P'),cycle);
+        if (valid && cycle == 5000U) {
+            G80Groove::Options options{};
+            valid = NCG80Groove::DecodeCall(block,edge,options);
+        } else if (valid) {
+            G80Measure::Options options{};
+            valid = NCG80Measure::DecodeCall(block,edge,options);
+        }
+    }
+    if (valid) return true;
+    AlarmManager::GetInstance().Trigger(AlarmManager::G80_GROOVE_CALL,line);
+    ChangeState(NCState::HOLD);
+    return false;
+}
+
 WaitConditionFunc NCManager::DispatchSingleGCode(
     const NCBlock& sourceBlock,
     int gCode)
@@ -7815,6 +7954,19 @@ WaitConditionFunc NCManager::DispatchSingleGCode(
         return StartHelixPositionSameThread(block);
     case 80:
         return StartG80SameThread(block);
+    case 200: case 201: case 202: case 203: case 204:
+    case 205: case 206: case 207: case 208: case 209:
+    case 210: case 211: case 212:
+    case 213:
+        return StartG80GrooveSameThread(block);
+    case 185:
+        if (m_macroStack.empty() || !m_macroStack.back().grooveG65 || m_macroStack.back().grooveIssued) {
+            AlarmManager::GetInstance().Trigger(AlarmManager::G80_GROOVE_CALL);
+            ChangeState(NCState::HOLD);
+            return nullptr;
+        }
+        m_macroStack.back().grooveIssued = true;
+        return StartG80GrooveSameThread(block);
     case 76: // Physical implemented contours and the existing native SIM sources.
         if (IsG76SphereBlock(block)) return StartG76SphereSameThread(block);
         ClearMachiningTimeTelemetrySameThread(); // Passive UI boundary; legacy motion remains unchanged.
@@ -8247,8 +8399,31 @@ void NCManager::ExecuteBlock(
     NCBlockDispatchId dispatchId)
 {
     m_waitCallback = nullptr;
-    if (IsPositioningDryRunActive() && NCPositioningDryRun::SkipResolved(inputBlock))
+    if (IsPositioningDryRunActive() && (NCPositioningDryRun::SkipResolved(inputBlock) || ReferencesGrooveMacro(inputBlock)))
         return;
+    const bool directMeasurement = NCG80Direct::Contains(inputBlock);
+    if (directMeasurement || ReferencesGrooveMacro(inputBlock) || NCGCodeSemantics::Contains(inputBlock,185)) {
+        if (dispatchId == NC_BLOCK_DISPATCH_ID_INVALID || m_currentExecutingBlockDispatchId != dispatchId ||
+            sourcePC != GetActiveDispatchPC() || !CheckGrooveRowSameThread(inputBlock,sourcePC,sourceLineNumber)) {
+            if (!AlarmManager::GetInstance().HasAlarm()) {
+                AlarmManager::GetInstance().Trigger(AlarmManager::G80_GROOVE_CALL,sourceLineNumber);
+                ChangeState(NCState::HOLD);
+            }
+            return;
+        }
+        // The measuring cycle owns all addresses, including T diameter and E allowance.
+        if (directMeasurement) {
+            m_waitCallback = DispatchSingleGCode(inputBlock,inputBlock.gCode);
+        } else if (ReferencesGrooveMacro(inputBlock)) {
+            std::string filename = "O5000.nc";
+            filename[4] = static_cast<char>('0' + NCG80Measure::Number(inputBlock)-5000U);
+            if (!EnterMacroSameThread(filename, &inputBlock)) return;
+        } else {
+            m_waitCallback = DispatchSingleGCode(inputBlock,185);
+        }
+        UpdateSystemVariables();
+        return;
+    }
     if ((NCGCodeSemantics::Contains(inputBlock,34) || NCGCodeSemantics::Contains(inputBlock,35)) &&
         !ValidateHelixPositionRowSameThread(inputBlock,sourcePC,sourceLineNumber)) return;
     // EDM355: retain the exact inspection declaration before any side effect.

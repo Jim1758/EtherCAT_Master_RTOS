@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <new>
 
 namespace G80
 {
@@ -21,7 +22,13 @@ bool Finite(const Point6& p) noexcept
 }
 }
 
-void Cycle::Reset() noexcept { *this = Cycle{}; }
+void Cycle::Reset() noexcept
+{
+    // Each groove stage reuses this RT object, including its two touch arrays.
+    // Reinitialize its own storage without materializing another Cycle on the stack.
+    this->~Cycle();
+    ::new (static_cast<void*>(this)) Cycle{};
+}
 
 bool Cycle::Validate(const Request& r, const Input& in) const noexcept
 {
@@ -49,8 +56,10 @@ bool Cycle::Validate(const Request& r, const Input& in) const noexcept
         !Positive(c.settleWindowMm) ||
         !Positive(c.settleWindowDeg) || !Positive(c.settleHoldSeconds)) return false;
     const double ln = Norm(r.direction, 0), rn = Norm(r.direction, 3);
-    if (!std::isfinite(ln) || !std::isfinite(rn) || (ln == 0.0 && rn == 0.0)) return false;
+    if (!std::isfinite(ln) || !std::isfinite(rn) ||
+        (!r.positioningOnly && ln == 0.0 && rn == 0.0)) return false;
     if (r.hasApproach && !Finite(r.approachEndMCS)) return false;
+    if (r.positioningOnly && (!r.hasApproach || r.approachEndMCS == r.startMCS)) return false;
     for (unsigned i = 0; i < AxisCount; ++i)
     {
         if (!Positive(r.velocityCapsNative[i]) || !Positive(r.accelerationCapsNative[i]) ||
@@ -100,7 +109,7 @@ bool Cycle::Begin(const Request& r, const Input& in) noexcept
     request_ = r;
     feedback_.session = r.session;
     feedback_.tick = in.tick;
-    feedback_.targetCount = r.config.slowTouches;
+    feedback_.targetCount = r.positioningOnly ? 0U : r.config.slowTouches;
     if (Finite(r.startMCS)) output_.commandMCS = r.startMCS;
     if (!r.config.enabled) { SetFault(Fault::Disabled); return false; }
     if (!Validate(r, in)) { SetFault(Fault::InvalidRequest); return false; }
@@ -111,22 +120,25 @@ bool Cycle::Begin(const Request& r, const Input& in) noexcept
     { SetFault(Fault::TravelLimit); return false; }
     if (in.voltageV < r.config.contactVoltageV)
     { SetFault(Fault::InitialContact); return false; }
-    // A common scalar rescaling preserves the native ratios and avoids numerical
-    // dependence on how the author spells an otherwise identical direction.
-    double largest = 0.0;
-    for (double d : request_.direction) largest = std::max(largest, std::abs(d));
-    for (double& d : request_.direction) d /= largest;
-    linearNorm_ = Norm(request_.direction, 0);
-    rotaryNorm_ = Norm(request_.direction, 3);
-    searchLimit_ = std::numeric_limits<double>::max();
-    if (linearNorm_ > 0.0) searchLimit_ = r.config.maxSearchMm / linearNorm_;
-    if (rotaryNorm_ > 0.0) searchLimit_ = std::min(searchLimit_, r.config.maxSearchDeg / rotaryNorm_);
-    searchOrigin_ = r.hasApproach ? r.approachEndMCS : r.startMCS;
-    fastSeek_ = r.fastFirst;
-    const double slow = SeekSpeed(false), fast = SeekSpeed(true);
-    if (!Positive(slow) || slow <= Tiny || !Positive(fast) || fast <= Tiny ||
-        !std::isfinite(ForwardRoom(searchOrigin_)))
-    { SetFault(Fault::InvalidRequest); return false; }
+    if (!r.positioningOnly)
+    {
+        // A common scalar rescaling preserves the native ratios and avoids numerical
+        // dependence on how the author spells an otherwise identical direction.
+        double largest = 0.0;
+        for (double d : request_.direction) largest = std::max(largest, std::abs(d));
+        for (double& d : request_.direction) d /= largest;
+        linearNorm_ = Norm(request_.direction, 0);
+        rotaryNorm_ = Norm(request_.direction, 3);
+        searchLimit_ = std::numeric_limits<double>::max();
+        if (linearNorm_ > 0.0) searchLimit_ = r.config.maxSearchMm / linearNorm_;
+        if (rotaryNorm_ > 0.0) searchLimit_ = std::min(searchLimit_, r.config.maxSearchDeg / rotaryNorm_);
+        searchOrigin_ = r.hasApproach ? r.approachEndMCS : r.startMCS;
+        fastSeek_ = r.fastFirst;
+        const double slow = SeekSpeed(false), fast = SeekSpeed(true);
+        if (!Positive(slow) || slow <= Tiny || !Positive(fast) || fast <= Tiny ||
+            !std::isfinite(ForwardRoom(searchOrigin_)))
+        { SetFault(Fault::InvalidRequest); return false; }
+    }
     // Validate the complete first leg before admitting an RT session. The same
     // bounded checks run again for every later leg without allocating memory.
     if (r.hasApproach) StartApproach(); else StartSeek();
@@ -257,11 +269,11 @@ void Cycle::StartApproach() noexcept
     if (approachLength_ == 0.0) { StartSeek(); return; }
     for (double& d : delta) d /= approachLength_;
     double rapid = std::numeric_limits<double>::max();
-    bool moving = false, collinear = true;
+    bool collinear = true;
     approachScale_ = 0.0;
     for (unsigned i = 0; i < AxisCount; ++i)
     {
-        if (delta[i] != 0.0) { moving = true; rapid = std::min(rapid, request_.rapidVelocityNative[i] / std::abs(delta[i])); }
+        if (delta[i] != 0.0) rapid = std::min(rapid, request_.rapidVelocityNative[i] / std::abs(delta[i]));
         if (std::abs(request_.direction[i]) == 1.0)
             approachScale_ = delta[i] / request_.direction[i];
     }
@@ -269,8 +281,7 @@ void Cycle::StartApproach() noexcept
         if (std::abs(delta[i] - approachScale_ * request_.direction[i]) >
             32.0 * std::numeric_limits<double>::epsilon() *
             std::max(std::abs(delta[i]), std::abs(approachScale_ * request_.direction[i]))) collinear = false;
-    if (!moving) { StartSeek(); return; }
-    if (!collinear || approachScale_ <= 0.0) approachScale_ = 0.0;
+    if (request_.positioningOnly || !collinear || approachScale_ <= 0.0) approachScale_ = 0.0;
     double exit = 0.0;
     if (approachScale_ > 0.0)
     {
@@ -335,6 +346,7 @@ void Cycle::StartRetreat() noexcept
     if (rn > 0.0) limit = std::min(limit, (request_.slowPercent / 100.0) * request_.config.slowSpeedDegMin / (60.0 * rn));
     if (ln == 0.0 && rn == 0.0) { SetFault(Fault::ReleaseTimeout); return; }
     if (!StartLeg(delta, length, limit, 0.0, 0.0)) return;
+    retreatReleased_ = releaseCount_ != 0;
     releaseCount_ = 0; lowCount_ = 0;
     ResetSettle();
     feedback_.phase = Phase::Retreat;
@@ -459,7 +471,17 @@ void Cycle::UpdateSignal(const Input& in, bool fresh) noexcept
     if (released)
     { if (releaseCount_ < request_.config.releaseStableSamples) ++releaseCount_; }
     else releaseCount_ = 0;
-    if (feedback_.phase == Phase::Approach && low)
+    if (request_.guardRetreatRecontact &&
+        (feedback_.phase == Phase::Retreat || feedback_.phase == Phase::ReleaseSettle))
+    {
+        // The touched wall may remain low as the probe backs away. Once an
+        // open sample is seen, contact with either wall must brake the return.
+        if (released) retreatReleased_ = true;
+        else if (low && retreatReleased_)
+        { SetFault(Fault::ApproachContact); return; }
+    }
+    if (low && (feedback_.phase == Phase::Approach ||
+        (request_.positioningOnly && feedback_.phase == Phase::ReleaseSettle)))
     { SetFault(Fault::ApproachContact); return; }
     if (feedback_.phase == Phase::InitialRelease && low)
     { SetFault(Fault::InitialContact); return; }
@@ -593,6 +615,8 @@ Output Cycle::Step(const Input& in) noexcept
         SetFault(Fault::NonMonotonicTick, true);
     }
     else if (in.sourceSequence < lastSource_) SetFault(Fault::SourceSequenceRegression, true);
+    else if ((request_.positioningOnly || request_.guardRetreatRecontact) && in.sourceSequence == lastSource_)
+        SetFault(Fault::SourceLost, true);
     if (!output_.active) return output_;
     const bool fresh = in.sourceSequence > lastSource_;
     lastTick_ = in.tick; lastSource_ = in.sourceSequence; lastNowUs_ = in.nowUs;
@@ -617,6 +641,19 @@ Output Cycle::Step(const Input& in) noexcept
         break;
     case Phase::Approach:
     {
+        if (request_.positioningOnly)
+        {
+            AdvanceLeg(SampleSeconds, held, reached);
+            if (reached && !held && feedback_.fault == Fault::None)
+            {
+                output_.commandMCS = request_.approachEndMCS;
+                feedback_.phase = Phase::ReleaseSettle;
+                phaseElapsed_ = 0.0;
+                releaseCount_ = 0;
+                ResetSettle();
+            }
+            break;
+        }
         if (held) PrepareApproachBrake();
         else
         {
@@ -689,7 +726,7 @@ Output Cycle::Step(const Input& in) noexcept
             SetFault(Fault::ReleaseTimeout);
         else if (!stable && phaseElapsed_ > request_.config.settleTimeoutSeconds) SetFault(Fault::SettleTimeout);
         else if (stable && releaseCount_ >= request_.config.releaseStableSamples && !held)
-        { if (finalRetreat_) Finish(); else StartSeek(); }
+        { if (request_.positioningOnly || finalRetreat_) Finish(); else StartSeek(); }
         break;
     }
     case Phase::FaultBrake:

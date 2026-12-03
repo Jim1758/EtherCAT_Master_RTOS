@@ -20,6 +20,8 @@
 #include "SHM_Types.h"
 #include "MotionExecutionContract.h"
 #include "MotionCore_G80.h"
+#include "G80MeasureCycle.h"
+#include "G213Cycle.h"
 #include "MotionCore_RotarySpindle.h"
 #include "MotionRotarySpindleProof.h"
 #include "MotionCore_G76Sphere.h"
@@ -2742,6 +2744,9 @@ public:
         MotionExecutionEpoch epoch, const MotionOwnerLease& owner, int sourcePC,
         MotionExecutionIdentity& identity) noexcept;
     bool ReadG80Feedback(MotionG80Feedback& out) const noexcept;
+    bool SubmitG213Intent(const G213::Intent& intent) noexcept;
+    bool IsG213PowerPermitted(std::uint64_t session) const noexcept;
+    bool ReadG213StableFeedback(std::uint64_t session,MotionG80Feedback& out) const noexcept;
     bool BeginRotarySpindleSession(const NCSpindleDispatch::Authority& authority,
         const NCSpindleDispatch::Config& config,bool allowXYZFeed=false) noexcept;
     bool SubmitRotarySpindlePacket(const NCSpindleDispatch::Packet& packet) noexcept;
@@ -2840,7 +2845,8 @@ public:
         const MotionOwnerLease& owner, G80::Point6& endpointMCS) noexcept;
     MotionNCTranslationTransitionResult TryCommitG80OriginTranslation(
         const NCTranslationSnapshot& previous, const NCTranslationSnapshot& next,
-        MotionExecutionEpoch epoch, const MotionOwnerLease& owner, std::uint64_t session) noexcept;
+        MotionExecutionEpoch epoch, const MotionOwnerLease& owner, std::uint64_t session,
+        const G80MeasurementTableEdit* measureEdit=nullptr) noexcept;
 
     // BASE79F: initialize once before any cyclic work; no cyclic allocation.
     bool InitializeEccentricCConsumer() noexcept;
@@ -5748,7 +5754,10 @@ private:
     EDM53::Channel<G80ResetScope,128U> m_g80ResetScope{}; // NC Reset-only intent, never motion authority.
     std::uint64_t m_g80ProducerHighWater=0ULL;
     G80Frozen m_g80Frozen{}; // RT-owned after exact ring dequeue
-    G80::Cycle m_g80Cycle{};
+    G80Measure::Cycle m_g80Cycle{};
+    G213::Cycle m_g213Cycle{};
+    EDM53::Channel<G213::Intent,256U> m_g213Intent{}; // NC-only publisher.
+    std::atomic<std::uint64_t> m_g213PowerPermit{0ULL}; // RT grants and revokes before publishing feedback.
     G80::Input m_g80Input{};
     std::uint64_t m_g80InputSession=0ULL;
     MotionExecutionIdentity m_g80InputIdentity{};
@@ -5783,6 +5792,8 @@ private:
         std::uint64_t expectedSafetyOwnerState=0ULL) noexcept;
     bool RetireG80ForResetSafetyBatch(MotionExecutionEpoch resetEpoch,const MotionOwnerLease& resetOwner,
         std::uint32_t resetTicket,std::uint64_t resetProvenance) noexcept;
+    const G80::Feedback& G80RuntimeCycleFeedback() const noexcept;
+    const G80::Output& G80RuntimeCycleCommand() const noexcept;
     void PublishG80Runtime() noexcept;
     struct G76SphereAxisBinding
     {

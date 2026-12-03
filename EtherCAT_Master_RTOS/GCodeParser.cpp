@@ -448,6 +448,7 @@ NCParsedBlock GCodeParser::ParseLine(
 
     if (clean.empty())
     {
+        block.isBlankOrComment = true;
         return block;
     }
 

@@ -3024,7 +3024,7 @@ namespace HMI_Bridge
 
         // --- 即時座標廣播 ---
         double currentWCS[8] = { 0.0 };
-        nc->CoordSys.GetActualWCS(currentWCS);
+        nc->CoordSys.GetActualDisplayWCS(currentWCS);
 
         // 🌟 [神級修復] 2. 將 DTG 的計算提拔到迴圈外部！避免重複運算與變數遮蔽(Shadowing) Bug
         double currentDTG[8] = { 0.0 };
@@ -3681,11 +3681,9 @@ namespace HMI_Bridge
             const int axis = pShm->Coord_Command.axisIndex;
             const int type = pShm->Coord_Command.offsetType;
             const double requestedValue = pShm->Coord_Command.writeValue;
-            if (axis < 0 || axis >= 8)
-            {
-                offsetWriteAccepted = nc->CoordSys.ApplyCoordinateTableValues(type, row, nullptr, nullptr, nc, false);
-            }
-            else
+            const bool validAxis = axis >= 0 && axis < 8;
+            double internalValue = requestedValue;
+            if (validAxis)
             {
                 const double unitScale = nc->CoordSys.isInchMode ? (1.0 / 25.4) : 1.0;
                 const AxisType axisType = nc->m_motion.GetAxisContext(axis).axisType;
@@ -3693,11 +3691,26 @@ namespace HMI_Bridge
                     axisType == AxisType::ROTARY_CONTINUOUS) ? 1.0 : unitScale;
                 // WORK columns describe XYZ / angles / reserved, not axes.
                 const double fieldScale = type == 3 ? (axis < 3 ? unitScale : 1.0) : axisScale;
-                const double internalValue = requestedValue / fieldScale;
-                if (type == 10)
+                internalValue /= fieldScale;
+            }
+            bool originHandled = false;
+            if (type == 10)
+            {
+                offsetWriteAccepted = nc->StageG213OriginSameThread(axis, internalValue,
+                    pShm->Coord_Command.reqSave, originHandled);
+                if (originHandled)
                 {
-                    offsetWriteAccepted = nc->CoordSys.ApplyCoordinateOrigin(axis, internalValue, nc, false);
+                    if (!offsetWriteAccepted)
+                        RtPrintf("[G213] event=ORIGIN_REJECT axis=%d reason=STABLE_SNAPSHOT_OR_SCOPE\n", axis);
+                    pShm->Coord_Command.reqSave = false;
                 }
+            }
+            if (!originHandled)
+            {
+                if (!validAxis)
+                    offsetWriteAccepted = nc->CoordSys.ApplyCoordinateTableValues(type, row, nullptr, nullptr, nc, false);
+                else if (type == 10)
+                    offsetWriteAccepted = nc->CoordSys.ApplyCoordinateOrigin(axis, internalValue, nc, false);
                 else
                 {
                     bool fields[8] = {};
@@ -3721,28 +3734,40 @@ namespace HMI_Bridge
         if (pShm->Coord_Command.reqSave)
         {
             const int saveType = pShm->Coord_Command.saveType;
-            bool saved = false;
-            switch (saveType)
+            bool saveHandled = false;
+            const bool deferred = saveType == 3 && nc->StageG213OriginSaveSameThread(saveHandled);
+            if (saveHandled)
             {
-            case 0: saved = nc->CoordSys.SaveAllParameters(); break;
-            case 1: saved = nc->CoordSys.SaveWCSStatus(); break;
-            case 2: saved = nc->CoordSys.SaveExtOffset(); break;
-            case 3: saved = nc->CoordSys.SaveWCSTable(); break;
-            case 4: saved = nc->CoordSys.SaveToolOffset(); break;
-            case 5: saved = nc->CoordSys.SaveWorkOffset(); break;
-            default:
-                RtPrintf("[COORD-SAVE][BASE51] source=HMI result=REJECTED reason=SAVE_TYPE saveType=%d\n", saveType);
-                break;
+                // A preview has not changed the authoritative table on disk.
+                pShm->Coord_Command.reqSave = false;
+                RtPrintf("[COORD-SAVE][G213] source=HMI saveType=%d result=%s durable=0\n",
+                    saveType, deferred ? "DEFERRED_UNTIL_FINISH" : "REJECTED_NO_PENDING_ORIGIN");
             }
-            // Consume exactly once, regardless of success. This legacy ABI flag
-            // is NOT a success acknowledgment; failures latch the core alarm.
-            pShm->Coord_Command.reqSave = false;
-            RtPrintf("[COORD-SAVE][BASE51] source=HMI saveType=%d result=%s durable=0\n",
-                saveType, saved ? "WRITTEN" : "FAILED");
-            if (!saved)
+            else
             {
-                AlarmManager::GetInstance().Trigger(AlarmManager::COORDINATE_SAVE_FAILED);
-                nc->ChangeState(NCState::HOLD);
+                bool saved = false;
+                switch (saveType)
+                {
+                case 0: saved = nc->CoordSys.SaveAllParameters(); break;
+                case 1: saved = nc->CoordSys.SaveWCSStatus(); break;
+                case 2: saved = nc->CoordSys.SaveExtOffset(); break;
+                case 3: saved = nc->CoordSys.SaveWCSTable(); break;
+                case 4: saved = nc->CoordSys.SaveToolOffset(); break;
+                case 5: saved = nc->CoordSys.SaveWorkOffset(); break;
+                default:
+                    RtPrintf("[COORD-SAVE][BASE51] source=HMI result=REJECTED reason=SAVE_TYPE saveType=%d\n", saveType);
+                    break;
+                }
+                // Consume exactly once, regardless of success. This legacy ABI flag
+                // is NOT a success acknowledgment; failures latch the core alarm.
+                pShm->Coord_Command.reqSave = false;
+                RtPrintf("[COORD-SAVE][BASE51] source=HMI saveType=%d result=%s durable=0\n",
+                    saveType, saved ? "WRITTEN" : "FAILED");
+                if (!saved)
+                {
+                    AlarmManager::GetInstance().Trigger(AlarmManager::COORDINATE_SAVE_FAILED);
+                    nc->ChangeState(NCState::HOLD);
+                }
             }
         }
 

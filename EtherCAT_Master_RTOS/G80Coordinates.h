@@ -1,5 +1,6 @@
 #pragma once
 
+#include "G80OriginAction.h"
 #include "NCTranslationSnapshot.h"
 #include <array>
 #include <cstdint>
@@ -71,13 +72,19 @@ struct CoordinateViews
 bool BuildCoordinateViews(const NCTranslationSnapshot& frame, const Point6& machine,
     CoordinateViews& output, CoordinateError& error) noexcept;
 
-// action: 0 -> zero, 1 -> L, 2 -> prior mean WCS / 2. L always means native
+// A0 -> zero, A2 -> L, A3 -> prior mean WCS / 2. A1 only measures. L uses native
 // mm/degrees, including G20; no inch conversion belongs in this G80 contract.
 // authoredMask contains only explicitly authored NONZERO direction axes.
-// Each selected axis receives the same scalar L for A1. Generated compensation
+// Each selected axis receives the same scalar L for A2. Generated compensation
 // axes retain their prior work value. No output changes on failure.
 bool BuildOriginSnapshot(const NCTranslationSnapshot& previous,
     const Point6& meanMCS, std::uint32_t authoredMask, int action, double lValue,
+    NCTranslationSnapshot& candidate, Point6& meanWCS, Point6& desiredWCS,
+    CoordinateError& error) noexcept;
+
+// Multiaxis measuring cycles specify independent native work values for A2.
+bool BuildOriginSnapshot(const NCTranslationSnapshot& previous,
+    const Point6& meanMCS, std::uint32_t authoredMask, int action, const Point6& requestedWCS,
     NCTranslationSnapshot& candidate, Point6& meanWCS, Point6& desiredWCS,
     CoordinateError& error) noexcept;
 

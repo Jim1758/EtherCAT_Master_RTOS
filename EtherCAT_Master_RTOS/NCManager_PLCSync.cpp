@@ -136,7 +136,7 @@ void NCManager::SyncG80ActiveToPLCSameThread() noexcept
 {
     if(g_PLC==nullptr)return;
     auto& s=m_g80;
-    const bool active=IsG80ActiveSameThread();
+    const bool active=!s.request.spark.enabled&&IsG80ActiveSameThread();
     const bool previous=g_PLC->Get_S(NCPLC::S::G80_ACTIVE);
     g_PLC->Set_S(NCPLC::S::G80_ACTIVE,active);
     const auto state=m_state.load(std::memory_order_acquire);
@@ -474,6 +474,29 @@ void NCManager::SyncEDMPLCOutputsSameThread() noexcept
     if (IsPositioningDryRunActive())
     {
         ForceEDMPLCOutputsOffSameThread("POSITIONING_DRY_RUN");
+        return;
+    }
+    const auto& spark = m_g80;
+    if (spark.request.spark.enabled && (spark.active || spark.staged))
+    {
+        m_edm137PLC.Clear(); // A G213 session cannot inherit machining power.
+        if (g_PLC == nullptr) return;
+        bool permit = false, powerOn = false, powerOff = false;
+        if (spark.request.inputSource == 0U && m_mode == NCOperationMode::MDI &&
+            m_state.load(std::memory_order_acquire) == NCState::RUN &&
+            !IsFeedHoldActive() && !spark.feedback.held && !Homing.IsActive() &&
+            !m_g76PowerInhibited && !EDM173::IsArm(m_edm94.gapHistoryArm) &&
+            !m_motion.HasPendingSafetyOrRecoveryRequests() && IsG80ActiveSameThread() &&
+            g_PLC->ReadG213HardwareFeedback(permit, powerOn, powerOff) && permit)
+        {
+            // The publisher checks the exact RT grant. Each ladder scan
+            // checks it again, so an old NC publication cannot sustain it.
+            g_PLC->PublishG213PowerRequest(spark.session, &m_motion,
+                [](const void* context, std::uint64_t session) noexcept {
+                    return static_cast<const MotionCore*>(context)->IsG213PowerPermitted(session);
+                });
+        }
+        else g_PLC->PublishEDMOutputs(0U);
         return;
     }
     // EDM173 is motion-only from arm through release, independently of the

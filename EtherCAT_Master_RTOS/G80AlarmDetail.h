@@ -34,7 +34,7 @@ inline int Syntax(NCG80::Error error) noexcept
     case NCG80::Error::Retreat: return AlarmManager::G80_INVALID_K;
     case NCG80::Error::Origin: return AlarmManager::G80_INVALID_A;
     case NCG80::Error::MissingOriginValue: return AlarmManager::G80_L_MISSING;
-    case NCG80::Error::OrphanValue: return AlarmManager::G80_L_WITHOUT_A1;
+    case NCG80::Error::OrphanValue: return AlarmManager::G80_L_WITHOUT_A2;
     case NCG80::Error::Feed: return AlarmManager::G80_INVALID_F;
     case NCG80::Error::Source: return AlarmManager::G80_INVALID_Q;
     default: return AlarmManager::G_Code_Invalid_parameter;

@@ -83,11 +83,17 @@ bool NCProgramCache::Build(
     }
 
     int nextPC = static_cast<int>(parsedLines.size());
+    int singleG76CandidatePC = nextPC;
     for (int i = nextPC; i > 0; --i)
     {
         auto& row = parsedLines[static_cast<std::size_t>(i - 1)];
         if (!row.rangeMarker.IsValid()) nextPC = i - 1;
         row.firstNonMarkerPC = nextPC;
+
+        const auto& parsed = row.parsedBlock;
+        const bool passiveMarker = row.rangeMarker.IsValid() && !parsed.isBlockSkip && !parsed.has('N');
+        if (!parsed.isBlankOrComment && !passiveMarker) singleG76CandidatePC = i - 1;
+        row.firstSingleG76CandidatePC = singleG76CandidatePC;
     }
     m_lines.swap(parsedLines);
     m_jumpTable.swap(jumpTable);

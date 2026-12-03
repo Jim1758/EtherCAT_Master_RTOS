@@ -3,6 +3,7 @@
 #include "NCPreparedBlockQueueShadow.h"
 #include "NCG76SphereCoordinates.h"
 #include "MotionExecutionContract.h"
+#include "NCG76BallScanPolicy.h"
 #include "NCMachiningTimePolicy.h"
 #include "NCOrbitCompletionPolicy.h"
 
@@ -32,6 +33,8 @@ constexpr unsigned ModeP = 50U;
 constexpr unsigned SphericalSpiralMode = 51U;
 inline bool IsSphericalSpiral(const NCBlock& block) noexcept
 {return block.has('P')&&block.val('P')==static_cast<double>(SphericalSpiralMode);}
+inline bool IsBallScan(const NCBlock& block) noexcept
+{return block.has('P')&&NCG76Mode::IsBallScanLiteral(block.val('P'));}
 
 enum class Status : unsigned char
 {
@@ -85,6 +88,8 @@ struct Words
     double radiusMm = 0.0;
     double layerStepMm = 0.0;
     double feedMmMin = 0.0;
+    double angleDeg = 90.0;
+    unsigned directions = 0U;
     unsigned requestedB = 0U;
     unsigned quadrantMask = NCG76QuadrantPolicy::FullMask;
     bool explicitB = false;
@@ -132,8 +137,8 @@ inline bool ExactG76(const std::string& expression) noexcept
 inline bool AllowedAddress(char word) noexcept
 {
     return word == 'N' || word == 'P' || word == 'R' || word == 'K' ||
-        word == 'F' || word == 'B' || word == 'X' || word == 'Y' || word == 'Z' || word == 'J' ||
-        word == 'L' || word == 'A' || word == NCMachiningTimePolicy::TotalAddress || word == NCMachiningTimePolicy::AdditionalAddress;
+        word == 'F' || word == 'B' || word == 'X' || word == 'Y' || word == 'Z' || word == 'J' || word == 'Q' ||
+        word == 'L' || word == 'A' || word == 'I' || word == NCMachiningTimePolicy::TotalAddress || word == NCMachiningTimePolicy::AdditionalAddress;
 }
 }
 
@@ -167,21 +172,19 @@ inline Status Decode(const NCParsedBlock& parsed, const ModalB& inherited, Words
     NCBlock literal{};
     if (!NCPreparedBlockQueueShadow::TryBuildLiteralBlock(parsed, literal) ||
         !Detail::ExactG76(parsed.gExpressions[0])) return Status::NonLiteral;
+    const bool ball=IsBallScan(literal);
+    const bool radial=NCG76Mode::IsBallRadialLiteral(literal.val('P'));
     if (!literal.hasG || literal.gCode != 76 || literal.gCodes[0] != 76 ||
-        !literal.has('P') || (literal.val('P') != static_cast<double>(ModeP) && !IsSphericalSpiral(literal)) ||
-        !literal.has('R') || !literal.has('K') ||
+        !literal.has('P') || (literal.val('P') != static_cast<double>(ModeP) && !ball) ||
+        !literal.has('R') || (literal.has('K')==radial) || (!radial&&literal.has('Q')) ||
         !(literal.has('X') || literal.has('Y') || literal.has('Z')))
         return Status::UnsupportedBlock;
-    const bool spiral=IsSphericalSpiral(literal);
-    const double capAngle=literal.has('A')?literal.val('A'):90.0;
-    if((!spiral&&literal.has('A'))||(spiral&&(!(capAngle>0.0&&capAngle<=90.0)||
-       literal.has('J'))))return Status::InvalidProcessOption;
-    if(spiral&&literal.has('B')&&literal.val('B')!=2.0)return Status::InvalidProcessOption;
+    if(ball?!NCG76BallScanPolicy::ShapeWords(literal):(literal.has('A')||literal.has('I')))return Status::InvalidProcessOption;
     std::uint32_t inspectionRounds=0U;
     if(!NCOrbitCompletionPolicy::Decode(parsed,literal,inspectionRounds,physicalGap))return Status::InvalidProcessOption;
     NCMachiningTime::Config timing{};
     if(!NCMachiningTimePolicy::Decode(parsed,literal,timing,physicalGap))return Status::InvalidProcessOption;
-    if (!(literal.val('R') > 0.0) || !(literal.val('K') > 0.0) ||
+    if (!(literal.val('R') > 0.0) || (!radial&&!(literal.val('K') > 0.0)) ||
         (literal.has('F') && (!std::isfinite(literal.val('F')) || literal.val('F') <= 0.0 ||
           (physicalGap && literal.val('F') > NCG76Sphere::MaximumNativeFeedMmMin))))
         return Status::InvalidScalar;
@@ -190,7 +193,7 @@ inline Status Decode(const NCParsedBlock& parsed, const ModalB& inherited, Words
         return Status::InvalidProcessOption;
     if (!literal.has('B') && !ValidModalB(frozenModal)) return Status::UnresolvedModalB;
     Words candidate{};
-    if(!NCG76QuadrantPolicy::Resolve(literal.val('P'),physicalGap,literal.has('J'),literal.val('J'),
+    if(!ball&&!NCG76QuadrantPolicy::Resolve(literal.val('P'),physicalGap,literal.has('J'),literal.val('J'),
         candidate.quadrantMask))return Status::InvalidProcessOption;
     candidate.authored = literal;
     for (unsigned axis = 0U; axis < 3U; ++axis)
@@ -202,11 +205,13 @@ inline Status Decode(const NCParsedBlock& parsed, const ModalB& inherited, Words
     }
     candidate.radiusMm = literal.val('R');
     candidate.layerStepMm = literal.val('K');
+    candidate.angleDeg = NCG76BallScanPolicy::AngleDeg(literal);
+    candidate.directions = radial?static_cast<unsigned>(NCG76BallScanPolicy::DirectionWord(literal)):0U;
     candidate.feedMmMin = literal.val('F');
     candidate.explicitB = literal.has('B');
     candidate.inheritedB = !candidate.explicitB;
     candidate.requestedB = candidate.explicitB ? static_cast<unsigned>(literal.val('B')) : frozenModal.value;
-    if(spiral&&candidate.requestedB!=2U)return Status::InvalidProcessOption;
+    if(ball&&!NCG76Mode::BallRetreatAllowed(candidate.requestedB))return Status::InvalidProcessOption;
     if (candidate.inheritedB) candidate.inheritedBSource = frozenModal;
     candidate.valid = true;
     output = candidate;
@@ -236,7 +241,7 @@ inline Status Build(const NCParsedBlock& parsed, const NCTranslationSnapshot& sn
     if (sourceStatus != Status::Ok) return sourceStatus;
     // This preparation builds the P50 layer descriptor. P51 uses Decode and
     // its own native spherical trajectory.
-    if(IsSphericalSpiral(words.authored))return Status::UnsupportedBlock;
+    if(IsBallScan(words.authored))return Status::UnsupportedBlock;
     if (words.inheritedB && frozenModal.current.run != frozenSnapshot.runToken)
         return Status::UnresolvedModalB;
     if (frozenSnapshot.unitsMode != 21) return Status::UnsupportedUnits;

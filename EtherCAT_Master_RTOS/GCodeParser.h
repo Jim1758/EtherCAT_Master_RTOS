@@ -72,6 +72,7 @@ struct NCParsedBlock
     bool dependsOnMacroState = false;
 
     NCParseError error = NCParseError::NONE;
+    bool isBlankOrComment = false;
 
     int gCount = 0;
     std::array<std::string, NC_MAX_G_CODES_PER_BLOCK> gExpressions{};

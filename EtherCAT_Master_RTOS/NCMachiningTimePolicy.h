@@ -3,6 +3,7 @@
 #include "NC_Types.h"
 #include "GCodeParser.h"
 #include "NCG76ExpansionPolicy.h"
+#include "NCG76BallScanPolicy.h"
 #include "NCG76TaperPolicy.h"
 #include "NCG76QuadrantPolicy.h"
 #include <cerrno>
@@ -35,9 +36,10 @@ inline bool AllowedAddress(int code,char a,double mode=0.0) noexcept
     // Auxiliary native position words belong only to a coordinated G01.
     if(code==33) return a=='K'||a=='Q'||a=='L';
     if(code==1&&(a=='C'||a=='U'||a=='V'))return true;
-    return code==76?(a=='L'||a=='P'||a=='R'||a=='K'||(a=='J'&&NCG76QuadrantPolicy::Applies(mode))||(a=='Q'&&PolygonMode(mode))||
+    return code==76?(a=='L'||a=='P'||a=='R'||(a=='K'&&!NCG76Mode::IsBallRadialLiteral(mode))||(a=='J'&&NCG76QuadrantPolicy::Applies(mode))||(a=='Q'&&(PolygonMode(mode)||NCG76Mode::IsBallRadialLiteral(mode)))||
         (a=='I'&&NCG76ExpansionPolicy::Applies(mode))||
-        (NCG76TaperPolicy::Applies(mode)&&(a=='I'||a=='A'))||(mode==51.0&&a=='A')):
+        (NCG76TaperPolicy::Applies(mode)&&(a=='I'||a=='A'))||(NCG76Mode::IsBallScanLiteral(mode)&&a=='A')||
+        (NCG76BallScanPolicy::SupportsTopDown(mode)&&a=='I')):
         (a=='L'||((code==2||code==3)&&(a=='I'||a=='J'||a=='K'||a=='R')));
 }
 inline bool LiteralNumber(const std::string& expression,double& output) noexcept
@@ -95,7 +97,7 @@ template<class Block> inline bool LegacyOwner(const Block& block,char address) n
 // The full Decode below still rejects every mixed-G source.
 inline bool TimedP11Intent(const NCBlock& block) noexcept
 {
-    return Contains(block,76)&&block.has('P')&&TimedContourMode(block.val('P'))&&
+    return Contains(block,76)&&block.has('P')&&(TimedContourMode(block.val('P'))||NCG76Mode::IsBallScanLiteral(block.val('P')))&&
         (block.has(TotalAddress)||block.has(AdditionalAddress)||block.has('L')||
          (block.has('I')&&NCG76ExpansionPolicy::Applies(block.val('P'))));
 }
@@ -103,7 +105,7 @@ inline bool TimedP11Intent(const NCParsedBlock& block) noexcept
 {
     const bool hasTiming=block.has(TotalAddress)||block.has(AdditionalAddress)||block.has('L');
     if(!Contains(block,76)||!block.has('P')||(!hasTiming&&!block.has('I')))return false;
-    for(unsigned mode:{1U,2U,3U,4U,5U,6U,7U,11U,12U,13U,14U,15U,16U,17U,21U,22U,23U,24U,25U,26U,27U})
+    for(unsigned mode:{1U,2U,3U,4U,5U,6U,7U,11U,12U,13U,14U,15U,16U,17U,21U,22U,23U,24U,25U,26U,27U,51U,52U,53U,54U})
         if((hasTiming||NCG76ExpansionPolicy::Applies(mode))&&ExactIntegerLiteral(block.expression('P'),mode))return true;
     return false;
 }
@@ -167,9 +169,9 @@ inline bool ResolvedOwner(const NCBlock& block,bool physicalInput=false) noexcep
 {
     if(block.isEmpty||block.isBlockSkip||block.isGoto||!block.hasG||block.gCount!=1||
        block.gCodes[0]!=block.gCode||!IsProcessCode(block.gCode)||block.mCount!=0||block.gotoTarget!=-1||
-       (block.gCode==76&&(!block.has('P')||(block.val('P')!=50.0&&block.val('P')!=51.0&&!TimedContourMode(block.val('P'))))))return false;
-    if(block.gCode==76&&block.val('P')==51.0){
-        if(block.has('A')&&!(block.val('A')>0.0&&block.val('A')<=90.0))return false;
+       (block.gCode==76&&(!block.has('P')||(block.val('P')!=50.0&&!NCG76Mode::IsBallScanLiteral(block.val('P'))&&!TimedContourMode(block.val('P'))))))return false;
+    if(block.gCode==76&&NCG76Mode::IsBallScanLiteral(block.val('P'))){
+        if(!NCG76BallScanPolicy::ShapeWords(block))return false;
     } else if(block.gCode==76){
         NCG76ExpansionPolicy::Options expansion{};
         if(!NCG76ExpansionPolicy::Resolve(block,expansion))return false;
@@ -203,14 +205,14 @@ inline bool Decode(const NCParsedBlock& parsed,const NCBlock& block,Config& outp
     for(std::size_t i=1U;i<NC_MAX_G_CODES_PER_BLOCK;++i)if(block.gCodes[i]!=0)return false;
     for(int value:block.mCode)if(value!=-1)return false;
     double code=0.;if(!LiteralNumber(parsed.gExpressions[0],code)||code!=block.gCode)return false;
-    if(block.gCode==76&&TimedContourMode(block.val('P'))&&
+    if(block.gCode==76&&(TimedContourMode(block.val('P'))||NCG76Mode::IsBallScanLiteral(block.val('P')))&&
         (!ExactIntegerLiteral(parsed.gExpressions[0],76U)||
          !ExactIntegerLiteral(parsed.expression('P'),static_cast<unsigned>(block.val('P')))))return false;
     if(block.gCode==76&&block.has('I')&&
        !ExactIntegerLiteral(parsed.expression('I'),static_cast<unsigned>(block.val('I'))))return false;
     if(block.gCode==76&&block.has('J')&&
        !ExactIntegerLiteral(parsed.expression('J'),static_cast<unsigned>(block.val('J'))))return false;
-    if(block.gCode==76&&PolygonMode(block.val('P'))&&
+    if(block.gCode==76&&(PolygonMode(block.val('P'))||(NCG76Mode::IsBallRadialLiteral(block.val('P'))&&block.has('Q')))&&
        !ExactIntegerLiteral(parsed.expression('Q'),static_cast<unsigned>(block.val('Q'))))return false;
     if(block.gCode==76&&block.has('L')&&!ExactIntegerLiteral(parsed.expression('L'),static_cast<unsigned>(block.val('L'))))return false;
     for(std::size_t i=1U;i<parsed.gExpressions.size();++i)if(!parsed.gExpressions[i].empty())return false;

@@ -30,6 +30,8 @@ inline void Cycle::ObserveOrbitCompletion(const Input& input,bool holdEdge) noex
         (phase==Phase::GapHistory||(phase==Phase::GapHistorySettle&&settleAction_==SettleAction::RestoreGapHistory));
     const Phase nominal=history?previousPhase_:feedback_.nominalPhase;
     const unsigned layer=history?previousLayer_:feedback_.layerIndex;
+    const bool descendingSpiral=request_.ballTopDown&&request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral;
+    if(descendingSpiral&&nominal!=Phase::ReturnCenter){o.lastStationValid=false;return;}
     if(radialWork_.mode&&(history||nominal!=Phase::ContourFinish||
        !radialWork_.Cutting(nominal,layer))){
         o.lastStationValid=false;return;
@@ -49,7 +51,7 @@ inline void Cycle::ObserveOrbitCompletion(const Input& input,bool holdEdge) noex
         RefreshOrbitCompletionFeedback();return;
     }
     if(!o.circleOpen)return;
-    const bool work=nominal==Phase::Orbit||nominal==Phase::ContourFinish;
+    const bool work=descendingSpiral||nominal==Phase::Orbit||nominal==Phase::ContourFinish;
     const bool retained=phase==nominal||phase==Phase::Settle||history;
     if(!work||!retained||holdEdge||input.hold||feedback_.holdActive||feedback_.flushActive||recovery_.active){
         o.lastStationValid=false;return;
@@ -180,7 +182,7 @@ inline void Cycle::FinishOrbitInspectionCircle() noexcept
         o.diagnostic.sphericalZones=true;
         for(unsigned zone=0U;zone<4U;++zone)
             o.diagnostic.regionHundredthPercent[zone]=static_cast<std::uint16_t>(
-                sphericalZones_.Percent(zone)/(NCG76OrbitCompletion::PercentScale/100U));
+                sphericalZones_.Percent(request_.ballTopDown?3U-zone:zone)/(NCG76OrbitCompletion::PercentScale/100U));
     }
     o.qualifiedLength+=o.CurrentQualifiedLength();++o.closedCircles;
     o.circleOpen=false;o.lastStationValid=false;
@@ -219,8 +221,8 @@ inline bool Cycle::BeginOrbitInspectionSweep(const Input& input,bool atPerimeter
     if(sphericalSpiral){
         if(atPerimeter||output_.commandMCS!=request_.geometry.endMCS||leg_.speed!=0.0||
            !AtCommand(input.actualMCS)){Fail(Fault::Numeric);return false;}
-        if(!sphericalZones_.Begin(request_.geometry.sphericalSpiral)){Fail(Fault::Numeric);return false;}
-        o.expectedLength=ContinuousCurveLength(request_.geometry);o.expectedCircles=1U;
+        if(!sphericalZones_.Begin(request_.geometry.sphericalSpiral,request_.ballTopDown)){Fail(Fault::Numeric);return false;}
+        o.expectedLength=ContinuousCurveLength(request_.geometry,0U);o.expectedCircles=1U;
     }else if(contour){
         if(NCG76OrbitContour::IsStraightSideContour(request_.geometry))o.expectedLength=NCG76OrbitContour::FinishLength(request_.geometry);
         else{
@@ -256,9 +258,23 @@ inline bool Cycle::BeginOrbitInspectionSweep(const Input& input,bool atPerimeter
     o.diagnostic.voltageThresholdV=o.voltageThresholdV;
     if(o.state!=NCG76OrbitCompletion::State::Retry)o.state=NCG76OrbitCompletion::State::Inspecting;
     if(sphericalSpiral){
-        if(!o.BeginCoverage(o.expectedLength)){Fail(Fault::Numeric);return false;}
-        o.circleOpen=true;feedback_.layerIndex=0U;feedback_.gapHistoryActive=false;
+        // For top-down finishing the outbound stroke opens the path. The return stroke
+        // starts a fresh inspection ledger only after proven arrival at the rim.
+        if(!request_.ballTopDown){
+            if(!o.BeginCoverage(o.expectedLength)){Fail(Fault::Numeric);return false;}
+            o.circleOpen=true;
+        }
+        feedback_.layerIndex=0U;feedback_.gapHistoryActive=false;
         return StartNominal(Phase::Orbit);
+    }
+    if(NCG76OrbitContour::IsBallRadial(request_.geometry)){
+        // Every pair closes at the same programmed hub. An inward stroke is
+        // never a machining predecessor of a fresh outward ray.
+        if(atPerimeter||leg_.speed!=0.0||leg_.position!=leg_.length||
+           output_.commandMCS!=request_.geometry.endMCS||!AtCommand(input.actualMCS)){Fail(Fault::Numeric);return false;}
+        previousLegValid_=previousInspectionLap_=false;
+        feedback_.layerIndex=0U;feedback_.gapHistoryActive=false;
+        return StartNominal(Phase::ContourFinish);
     }
     if(contour&&!radialWork_.mode&&NCG76OrbitContour::IsStraightSideContour(request_.geometry)){
         if(!o.BeginCoverage(o.expectedLength)){Fail(Fault::Numeric);return false;}o.circleOpen=true;
@@ -502,6 +518,20 @@ inline void Cycle::ContinueTimedStop(const Input& input) noexcept
         (void)StartSphericalStroke(Phase::TimedReturnCenter,stopped,0.0,
             NominalLegFeed(request_,request_.returnFeedMmMin));return;
     }
+    if(NCG76OrbitContour::IsBallMeridian(request_.geometry)&&leg_.growth){
+        const auto nominal=feedback_.nominalPhase;
+        const unsigned layer=feedback_.layerIndex;
+        const bool finish=nominal==Phase::ContourFinish;
+        unsigned ray=0U;bool outward=false;
+        if((!finish&&nominal!=Phase::ContourNominal)||leg_.growthLayer!=(finish?layer+1U:layer)||
+           !(finish?NCG76OrbitContour::RadialFinishStroke(request_.geometry,layer,ray,outward):
+                    NCG76OrbitContour::RadialNominalStroke(request_.geometry,layer,ray,outward))){Fail(Fault::Numeric);return;}
+        const double stopped=GrowthFractionAt(leg_,leg_.position),hub=outward?0.0:1.0;
+        machiningTime_.endpoint=request_.geometry.endMCS;machiningTime_.endpointReady=true;
+        if(stopped==hub){CompleteTimed(input);return;}
+        (void)StartSphericalStroke(Phase::TimedReturnCenter,stopped,hub,
+            NominalLegFeed(request_,request_.returnFeedMmMin),leg_.growthLayer);return;
+    }
     Point8 endpoint=output_.commandMCS;
     const bool contour=request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour;
     const bool g76=contour||request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere;
@@ -589,8 +619,10 @@ inline bool Cycle::UpdateMachiningTime(const Input& input,std::uint64_t deltaUs,
         const bool endpoint=leg_.position==leg_.length&&leg_.length>0.0&&leg_.speed==0.0;
         const bool endpointProof=endpoint&&input.physicalSettled&&input.zeroFinalSend&&
             input.zeroSendTick<input.tick&&input.tick-input.zeroSendTick==1ULL&&AtCommand(input.actualMCS);
-        const bool work=MachiningWorkPhase(feedback_.phase)||
-            (feedback_.phase==Phase::Settle&&MachiningWorkPhase(feedback_.nominalPhase));
+        const bool finishing=!request_.ballTopDown||request_.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||
+            feedback_.nominalPhase==Phase::ReturnCenter;
+        const bool work=finishing&&(MachiningWorkPhase(feedback_.phase)||
+            (feedback_.phase==Phase::Settle&&MachiningWorkPhase(feedback_.nominalPhase)));
         const bool moving=MachiningWorkPhase(feedback_.phase)&&leg_.speed>=0.0&&
             leg_.position<leg_.length&&AtCommand(input.actualMCS);
         if(held)reason=returning?PauseReason::Returning:PauseReason::Hold;
@@ -664,11 +696,14 @@ inline void Cycle::CompleteSphereWithAdditional(const Input& input) noexcept
 // traverses only the admitted final-center entry, full closed contour and return.
 inline void Cycle::CompleteContourWithAdditional(const Input& input) noexcept
 {
+    const bool ball=NCG76OrbitContour::IsBallRadial(request_.geometry);
+    const bool ballFinish=ball&&feedback_.nominalPhase==Phase::ContourFinish&&
+        feedback_.layerIndex+1U==NCG76OrbitContour::FinishLegCount(request_.geometry);
     if((!request_.additionalUs&&!request_.orbitInspectionRounds)||request_.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour||
        !NCG76OrbitContour::FinishEnabled(request_.geometry)||leg_.speed!=0.0||
        leg_.position!=leg_.length||output_.commandMCS!=request_.geometry.endMCS||!AtCommand(input.actualMCS)||
        (feedback_.nominalPhase==Phase::ContourNominal?feedback_.layerIndex!=Detail::NominalWorkEndIndex(request_.geometry):
-            feedback_.nominalPhase!=Phase::ReturnCenter||feedback_.layerIndex!=0U))
+            !ballFinish&&(feedback_.nominalPhase!=Phase::ReturnCenter||feedback_.layerIndex!=0U)))
     {Fail(Fault::Numeric);return;}
     if(!gap_.enabled||!input.gapValid||!std::isfinite(input.signedGapSpeedMmMin))
     {Fail(Fault::SourceLost);return;}
@@ -683,6 +718,10 @@ inline void Cycle::CompleteContourWithAdditional(const Input& input) noexcept
     }
     machiningTime_.additionalStarted=true;machiningTime_.additionalSweeping=true;
     machiningTime_.additionalPause=NCMachiningTime::PauseReason::Qualification;
+    if(ball){
+        previousLegValid_=false;feedback_.gapHistoryActive=false;feedback_.layerIndex=0U;
+        (void)StartNominal(Phase::ContourFinish);return;
+    }
     // Each completed H center-return is the same physical line as the
     // final native leg. Give it that earlier canonical identity only after bit-exact
     // endpoint, length and tangent proof. A history HOLD then has no wrapped

@@ -2,6 +2,8 @@
 #include "G80AlarmDetail.h"
 #include "G80Coordinates.h"
 #include "AlarmManager.h"
+#include <windows.h>
+#include <rtapi.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -26,6 +28,37 @@ bool G80AxisLayoutMatches(const std::vector<AxisContext>* contexts,const NCAxisI
 }
 bool G80SameIdentity(const MotionExecutionIdentity& a,const MotionExecutionIdentity& b) noexcept
 { return a.epoch==b.epoch && a.segmentId==b.segmentId && a.sourceBlockId==b.sourceBlockId && a.source==b.source; }
+
+bool IsG213NativeScope(const G80::Request& request,const NCTranslationSnapshot& frame,
+    const MotionOwnerLease& owner) noexcept
+{
+    const auto& spark=request.spark;
+    if(!G213::ValidOptions(spark)||owner.owner!=MotionOwner::MDI || request.groove.enabled ||
+        G80Measure::Enabled(request.measure.kind) || request.positioningOnly || request.hasApproach ||
+        request.fastFirst || request.finalRetreat || frame.rotationMode!=69 || frame.workMode!=169 ||
+        frame.toolLengthMode!=49 || frame.scalingMode!=50 || frame.mirrorMask!=0U || frame.polarMode!=15 ||
+        frame.axisIdentity.eccentricEnabled!=0U || !frame.axisIdentity.exists[spark.axis]) return false;
+    for(unsigned i=0U;i<6U;++i)
+        if(request.direction[i]!=(i==spark.axis?static_cast<double>(spark.sign):0.0)) return false;
+    return true;
+}
+
+bool IsG213ObservationFresh(const MotionG80Feedback& current) noexcept
+{
+    constexpr std::uint64_t maximumAgeUs=2000ULL;
+    constexpr auto maximum=(std::numeric_limits<std::uint64_t>::max)();
+    LARGE_INTEGER counter{};
+    const auto frequency=current.sparkClockFrequency;
+    if(!frequency || !current.sparkSampleUs || !RtQueryPerformanceCounter(&counter) || counter.QuadPart<0) return false;
+    const auto clocks=static_cast<std::uint64_t>(counter.QuadPart);
+    const auto whole=clocks/frequency, fraction=clocks%frequency;
+    if(whole>maximum/1000000ULL || fraction>maximum/1000000ULL) return false;
+    const auto base=whole*1000000ULL, part=fraction*1000000ULL/frequency;
+    if(part>maximum-base) return false;
+    const auto nowUs=base+part;
+    return nowUs>=current.sparkSampleUs && nowUs-current.sparkSampleUs<=maximumAgeUs;
+}
+
 G80::SimulationSettings G80SimulationSettings(const G80::Config& config) noexcept
 {
     G80::SimulationSettings settings{};
@@ -34,6 +67,34 @@ G80::SimulationSettings G80SimulationSettings(const G80::Config& config) noexcep
     settings.spreadMm=config.simulationSpreadMm;settings.spreadDeg=config.simulationSpreadDeg;
     settings.sourceLossDistanceMm=config.simulationLossDistanceMm;settings.sourceLossDistanceDeg=config.simulationLossDistanceDeg;
     return settings;
+}
+
+bool SampleG80GrooveSimulation(const G80::Request& request,const G80::Point6& actual,
+    double& voltage,double& projectedDistance,double& planeDistance) noexcept
+{
+    const auto& options=request.groove;
+    const auto& direction=request.direction;
+    const double length=std::hypot(std::hypot(direction[0],direction[1]),direction[2]);
+    if(!std::isfinite(length)||length<=0.0||!std::isfinite(options.nominalWidth)||options.nominalWidth<=0.0)
+        return false;
+    G80::Point6 unit{ -direction[0]/length,-direction[1]/length,-direction[2]/length };
+    auto seed=request.startMCS;
+    seed[2]-=options.depth;
+    double reach=0.0;
+    if(!G80Groove::Reach(options,unit,actual[3],reach))return false;
+    projectedDistance=0.0;
+    for(unsigned i=0U;i<3U;++i)projectedDistance+=(actual[i]-seed[i])*unit[i];
+    planeDistance=options.nominalWidth*.5-reach;
+    const double release=request.config.contactVoltageV+request.config.releaseHysteresisV;
+    const double high=release+(std::max)(1.0,request.config.contactVoltageV*.1);
+    if(!std::isfinite(projectedDistance)||!std::isfinite(planeDistance)||!std::isfinite(high)||!(high>release))return false;
+    // A lateral virtual groove is open above the simulated measurement level.
+    // A vertical measurement continues to use both fixed planes.
+    const double lift=options.sameSide&&options.indexClearance>0.0?options.indexClearance:options.depth;
+    const double openingZ=seed[2]+lift*.5;
+    const bool aboveOpening=G80Groove::IsLateralDirection(unit)&&lift>0.0&&actual[2]>openingZ;
+    voltage=(!aboveOpening&&std::fabs(projectedDistance)>=planeDistance)?request.config.contactVoltageV*.5:high;
+    return true;
 }
 }
 
@@ -44,15 +105,59 @@ bool MotionCore::ReadG80Feedback(MotionG80Feedback& out) const noexcept
     return true;
 }
 
+bool MotionCore::SubmitG213Intent(const G213::Intent& intent) noexcept
+{
+    MotionG80Feedback current{};
+    if(!intent.session || !intent.tick || !intent.sequence || !ReadG80Feedback(current) ||
+        !current.started || !current.sparkEnabled || current.terminal || current.session!=intent.session ||
+        current.owner.owner!=MotionOwner::MDI || !IsMotionOwnerLeaseCurrent(current.owner) ||
+        current.identity.epoch!=GetCurrentExecutionEpoch() || HasPendingExecutionEpochChange() ||
+        m_g80Claim.load(std::memory_order_acquire)!=intent.session ||
+        m_g80Barrier.load(std::memory_order_acquire)!=intent.session) return false;
+    return m_g213Intent.Publish(intent);
+}
+
+bool MotionCore::IsG213PowerPermitted(std::uint64_t session) const noexcept
+{
+    MotionG80Feedback current{};
+    return session && m_g213PowerPermit.load(std::memory_order_acquire)==session &&
+        ReadG80Feedback(current) && current.sparkEnabled && current.started && !current.terminal &&
+        current.source==1U && current.session==session && current.spark.requestPower &&
+        IsG213ObservationFresh(current) &&
+        !AlarmManager::GetInstance().HasAlarm() && !HasPendingSafetyOrRecoveryRequests() &&
+        !HasPendingExecutionEpochChange() && !IsResetSafetyOutputHoldEstablished() &&
+        current.identity.epoch==GetCurrentExecutionEpoch() && IsMotionOwnerLeaseCurrent(current.owner) &&
+        m_g80Claim.load(std::memory_order_acquire)==session && m_g80Barrier.load(std::memory_order_acquire)==session &&
+        m_g213PowerPermit.load(std::memory_order_acquire)==session;
+}
+
+bool MotionCore::ReadG213StableFeedback(std::uint64_t session,MotionG80Feedback& out) const noexcept
+{
+    if(!session || !ReadG80Feedback(out) || !out.started || out.terminal ||
+        !out.sparkEnabled || !out.spark.canSetOrigin || out.session!=session || !IsG213ObservationFresh(out) ||
+        out.identity.epoch!=GetCurrentExecutionEpoch() || !IsMotionOwnerLeaseCurrent(out.owner) ||
+        AlarmManager::GetInstance().HasAlarm() || HasPendingSafetyOrRecoveryRequests() ||
+        HasPendingExecutionEpochChange() || IsResetSafetyOutputHoldEstablished() ||
+        m_g80Claim.load(std::memory_order_acquire)!=session || m_g80Barrier.load(std::memory_order_acquire)!=session)
+        return false;
+    return out.source==2U || (out.source==1U && m_g213PowerPermit.load(std::memory_order_acquire)==session);
+}
+
 bool MotionCore::TryG80Move(const G80::Request& requested,const NCTranslationSnapshot& frame,
     MotionExecutionEpoch epoch,const MotionOwnerLease& owner,int sourcePC,
     MotionExecutionIdentity& identity) noexcept
 {
     identity=MotionExecutionIdentity{};
     std::string error;
+    const bool measure=G80Measure::Enabled(requested.measure.kind);
+    const bool spark=requested.spark.enabled;
     if(!requested.session || requested.session<=m_g80ProducerHighWater || requested.inputSource>1U ||
         !G80::ValidateConfig(requested.config,error) || !requested.config.enabled ||
         !IsNCTranslationSnapshotValid(frame) || frame.cutterMode!=40 || !MatchesNCTranslation(frame) ||
+        ((requested.groove.enabled||measure||spark)&&IsRotarySpindleSessionClaimed()) ||
+        (spark&&!IsG213NativeScope(requested,frame,owner)) ||
+        (measure && (requested.groove.enabled||requested.positioningOnly||requested.hasApproach||
+            !requested.measure.axisMask||(requested.measure.axisMask&~0x0fU))) ||
         (owner.owner!=MotionOwner::AUTO && owner.owner!=MotionOwner::MDI) ||
         (requested.hasApproach && owner.owner!=MotionOwner::AUTO) ||
         !HasExactExecutionDrainAcknowledgement(epoch,owner) || m_pContexts==nullptr ||
@@ -77,7 +182,12 @@ bool MotionCore::TryG80Move(const G80::Request& requested,const NCTranslationSna
     command.sourcePlaneMode=frame.rotationPlane;
     for(unsigned i=0U;i<6U;++i) {
         const bool participates=requested.direction[i]!=0.0 ||
-            (requested.hasApproach && requested.approachEndMCS[i]!=requested.startMCS[i]);
+            (requested.hasApproach && requested.approachEndMCS[i]!=requested.startMCS[i]) ||
+            (measure && (requested.measure.axisMask&(1U<<i))) ||
+            (spark && i<3U && frame.axisIdentity.exists[i]) ||
+            (requested.groove.enabled && ((i==2U && (requested.groove.depth>0.0 ||
+                (requested.groove.sameSide && requested.groove.indexClearance>0.0))) ||
+                (i==3U && requested.groove.sameSide)));
         if(!std::isfinite(requested.startMCS[i]) || !std::isfinite(requested.direction[i])) return false;
         if(!frame.axisIdentity.exists[i]) {
             if(participates) return false;
@@ -105,7 +215,7 @@ bool MotionCore::TryG80Move(const G80::Request& requested,const NCTranslationSna
         // EDM279: G80 uses its frozen native ramp profile, independent of G00.
         if(!G80::BuildNativeRampCaps(requested.config,vmax,frozen.request.accelerationCapsNative[i],
             frozen.request.decelerationCapsNative[i])) return false;
-        if(requested.hasApproach && participates &&
+        if((requested.hasApproach||requested.groove.enabled||measure) && participates &&
             (!std::isfinite(requested.rapidVelocityNative[i]) || requested.rapidVelocityNative[i]<=0.0 ||
              requested.rapidVelocityNative[i]>vmax)) return false;
         // Always carry the installed travel envelope in the frozen request.
@@ -121,6 +231,7 @@ bool MotionCore::TryG80Move(const G80::Request& requested,const NCTranslationSna
         }
         if(bounded) { frozen.request.travelMask|=1U<<i; frozen.request.travelMin[i]=lo;frozen.request.travelMax[i]=hi; }
         if(!participates) continue;
+        if(spark && (!axis.isHomed || frame.axisIdentity.address[i]!="XYZ"[i])) return false;
         // The probe endpoint zero clamp has no calibration-slew phase.
         if((i==0U&&m_CompEngine.IsXStagedProfileAdmitted())||
            !m_CompEngine.AllowsGroupAxis(static_cast<int>(i),axis))return false;
@@ -142,7 +253,15 @@ bool MotionCore::TryG80Move(const G80::Request& requested,const NCTranslationSna
     }
     if(command.axisCount==0 || !std::isfinite(requested.slowPercent) || requested.slowPercent<=0.0)
         return false;
-    if(requested.inputSource==1U) {
+    if(spark) {
+        frozen.request.spark.axisMask=frozen.axisMask;
+    }else if(requested.inputSource==1U && measure) {
+        const double release=requested.config.contactVoltageV+requested.config.releaseHysteresisV;
+        if(!std::isfinite(release) || !std::isfinite(release+(std::max)(1.0,requested.config.contactVoltageV*.1)))return false;
+    }else if(requested.inputSource==1U && requested.groove.enabled) {
+        double voltage=0.0,projection=0.0,plane=0.0;
+        if(!SampleG80GrooveSimulation(frozen.request,frozen.request.startMCS,voltage,projection,plane)||plane<=0.0)return false;
+    }else if(requested.inputSource==1U) {
         // Pure, request-specific simulation validation precedes any ownership,
         // queue or endpoint mutation. No physical ADC route is installed here.
         G80::VoltageSimulator validateSimulation{};
@@ -156,6 +275,7 @@ bool MotionCore::TryG80Move(const G80::Request& requested,const NCTranslationSna
     if(!reservation.IsAcquired() || !MatchesNCTranslation(frame) ||
         !HasExactExecutionDrainAcknowledgementImpl(epoch,owner,true)) return false;
     const auto previous=m_g80Claim.load(std::memory_order_acquire);
+    m_g213PowerPermit.store(0ULL,std::memory_order_release);
     m_g80EndpointCommitted.store(0ULL,std::memory_order_release);
     if(!m_g80Requests.Publish(frozen)) return false;
     m_g80Claim.store(requested.session,std::memory_order_release);
@@ -179,11 +299,15 @@ bool MotionCore::IsG80CommandAuthorized(const MotionCommand& command) const noex
     G80Frozen frozen{};
     if(!m_g80Requests.Read(frozen).Ready() || !frozen.request.session ||
         m_g80Claim.load(std::memory_order_acquire)!=frozen.request.session ||
+        ((frozen.request.groove.enabled||G80Measure::Enabled(frozen.request.measure.kind)||frozen.request.spark.enabled)&&
+            IsRotarySpindleSessionClaimed()) ||
+        (frozen.request.spark.enabled&&!IsG213NativeScope(frozen.request,command.sourceTranslation,command.ownerLease)) ||
         std::memcmp(&command,&frozen.command,sizeof(command))!=0 ||
         !G80AxisLayoutMatches(m_pContexts,command.sourceTranslation.axisIdentity,frozen.axisMask)) return false;
     for(unsigned i=0U;i<6U;++i) if(frozen.axisMask&(1U<<i)) {
         const auto& axis=(*m_pContexts)[i];const auto& b=frozen.axis[i];
         if(axis.resolution_PPR!=b.resolution || axis.finalLead!=b.lead || axis.maxVel_PPS!=b.maxVelocity ||
+            (frozen.request.spark.enabled&&!axis.isHomed) ||
             frozen.request.config.accelerationSeconds!=b.accSeconds || frozen.request.config.decelerationSeconds!=b.decSeconds ||
             axis.machineCoordinateOffsetPulse!=b.machineOffset || axis.scaleToMotorRatio!=b.scaleRatio ||
             axis.maxDeviation!=b.maxDeviation || reinterpret_cast<std::uintptr_t>(axis.pScaleActualPos)!=b.scalePointer ||
@@ -234,7 +358,23 @@ void MotionCore::ObserveG80RuntimeInput() noexcept
         m_g80Input.actualMCS[i]=nominal*axis.finalLead/axis.resolution_PPR;
         source=std::isfinite(m_g80Input.actualMCS[i]);
     }
-    if(pendingRead && request.inputSource==1U) {
+    if(pendingRead && request.inputSource==1U && request.spark.enabled) {
+        m_g80Input.voltageV=m_g80Running?m_g213Cycle.SimulationVoltage(m_g80Input.actualMCS):
+            G213::OpenVoltage(request.spark);
+        m_g80Input.sourceSequence=m_g80Input.tick;
+        source=source && m_g80Input.tick!=0ULL && std::isfinite(m_g80Input.voltageV);
+    }else if(pendingRead && request.inputSource==1U && G80Measure::Enabled(request.measure.kind)) {
+        const double release=request.config.contactVoltageV+request.config.releaseHysteresisV;
+        m_g80Input.voltageV=release+(std::max)(1.0,request.config.contactVoltageV*.1);
+        source=source && m_g80Input.tick!=0ULL && std::isfinite(m_g80Input.voltageV) &&
+            (!m_g80Running||m_g80Cycle.SimulationVoltage(m_g80Input.actualMCS,m_g80Input.voltageV));
+        m_g80Input.sourceSequence=m_g80Input.tick;
+    }else if(pendingRead && request.inputSource==1U && request.groove.enabled) {
+        double projection=0.0,plane=0.0;
+        source=source && m_g80Input.tick!=0ULL && SampleG80GrooveSimulation(request,m_g80Input.actualMCS,
+            m_g80Input.voltageV,projection,plane);
+        m_g80Input.sourceSequence=m_g80Input.tick;
+    }else if(pendingRead && request.inputSource==1U) {
         if(!MotionG80RuntimeProof::SameInputScope(m_g80SimulationSession,m_g80SimulationIdentity,
             request.session,frozen.command.execution)) {
             m_g80VoltageSimulator.Reset();m_g80SimulationSession=request.session;
@@ -287,6 +427,8 @@ bool MotionCore::LoadG80Command(const MotionCommand& front) noexcept
         m_g80Current.identity=popped.execution;m_g80Current.owner=popped.ownerLease;
         m_g80Current.accepted=true;m_g80Current.terminal=true;m_g80Current.runtimeFault=alarm;m_g80Current.alarmCode=static_cast<int>(alarm);m_g80Current.alarmAxis=axisIndex;
         m_g80Cycle.Reset();
+        m_g213Cycle.Reset();
+        m_g213PowerPermit.store(0ULL,std::memory_order_release);
         RejectMotionCommand(popped,MotionRejectReason::NOT_READY,alarm);
         AlarmManager::GetInstance().Trigger(alarm,m_g80Frozen.request.sourceLine,axisIndex);
         m_g80Current.alarmReported=true;
@@ -324,9 +466,13 @@ bool MotionCore::LoadG80Command(const MotionCommand& front) noexcept
     m_g80Current.owner=command.ownerLease;m_g80Current.accepted=true;
     TrackMotionCommandAccepted(command);
     m_g80Cycle.Reset();
-    if(!m_g80Cycle.Begin(m_g80Frozen.request,m_g80Input)) {
+    m_g213Cycle.Reset();
+    const auto& request=m_g80Frozen.request;
+    const bool began=request.spark.enabled?m_g213Cycle.Begin(request,request.spark,m_g80Input):
+        m_g80Cycle.Begin(request,m_g80Frozen.command.sourceTranslation,m_g80Input);
+    if(!began) {
         m_g80Current.runtimeFault=3U;m_g80Current.terminal=true;
-        m_g80Current.alarmCode=G80AlarmDetail::Cycle(m_g80Cycle.Current());
+        m_g80Current.alarmCode=G80AlarmDetail::Cycle(G80RuntimeCycleFeedback());
         FaultTrackedMotionCommand(m_g80Current.alarmCode,MotionRejectReason::NOT_READY);
         AlarmManager::GetInstance().Trigger(m_g80Current.alarmCode,m_g80Frozen.request.sourceLine);
         m_g80Current.alarmReported=true;
@@ -380,25 +526,56 @@ bool MotionCore::LoadG80Command(const MotionCommand& front) noexcept
     return true;
 }
 
+const G80::Feedback& MotionCore::G80RuntimeCycleFeedback() const noexcept
+{ return m_g80Frozen.request.spark.enabled?m_g213Cycle.Current():m_g80Cycle.Current(); }
+
+const G80::Output& MotionCore::G80RuntimeCycleCommand() const noexcept
+{ return m_g80Frozen.request.spark.enabled?m_g213Cycle.Command():m_g80Cycle.Command(); }
+
 void MotionCore::PublishG80Runtime() noexcept
 {
-    m_g80Current.cycle=m_g80Cycle.Current();m_g80Current.voltageV=m_g80Input.voltageV;
-    m_g80Current.endpointMCS=m_g80Cycle.Command().commandMCS;
-    m_g80Current.commandMCS=m_g80Cycle.Command().commandMCS;
-    m_g80Current.velocityNative=m_g80Cycle.Command().velocityNative;
+    const auto& request=m_g80Frozen.request;
+    m_g80Current.cycle=G80RuntimeCycleFeedback();m_g80Current.voltageV=m_g80Input.voltageV;
+    m_g80Current.sparkEnabled=request.spark.enabled;
+    m_g80Current.spark=request.spark.enabled?m_g213Cycle.Spark():G213::Status{};
+    m_g80Current.sparkSampleUs=request.spark.enabled&&m_g80Input.sourceValid?m_g80Input.nowUs:0ULL;
+    m_g80Current.sparkClockFrequency=request.spark.enabled?m_edmZClockFrequency:0ULL;
+    if(!request.spark.enabled && m_g80Current.terminal && m_g80Current.completed)
+        m_g80Current.measurement=m_g80Cycle.Measurement();
+    else if(G80Measure::Enabled(m_g80Frozen.request.measure.kind)){
+        m_g80Current.cycle.statisticsValid=false;
+        m_g80Current.cycle.meanMCS={};
+        m_g80Current.cycle.meanCommandedMCS={};
+    }
+    const auto& command=G80RuntimeCycleCommand();
+    m_g80Current.endpointMCS=m_g80Current.commandMCS=command.commandMCS;
+    m_g80Current.velocityNative=command.velocityNative;
     m_g80Current.actualMCS=m_g80Input.actualMCS;
     m_g80Current.inputSequence=m_g80Input.sourceSequence;
-    const auto& request=m_g80Frozen.request;
     m_g80Current.source=request.session==m_g80Current.session && request.inputSource<=1U?request.inputSource+1U:0U;
     m_g80Current.simScenario=m_g80Current.source==2U?request.config.simulationScenario:0U;
     m_g80Current.simContact=false;m_g80Current.simProjectedDistance=m_g80Current.simPlaneDistance=0.0;
     const auto& simulated=m_g80VoltageSimulator.Current();
-    if(m_g80Current.source==2U && simulated.session==m_g80Current.session) {
+    if(m_g80Current.source==2U && request.spark.enabled && m_g80Input.sourceValid){
+        m_g80Current.simContact=m_g80Current.cycle.contact;
+    }else if(m_g80Current.source==2U && G80Measure::Enabled(request.measure.kind) && m_g80Input.sourceValid){
+        m_g80Current.simContact=m_g80Input.voltageV<request.config.contactVoltageV;
+    }else if(m_g80Current.source==2U && request.groove.enabled && m_g80Input.sourceValid){
+        double voltage=0.0;
+        if(SampleG80GrooveSimulation(request,m_g80Input.actualMCS,voltage,m_g80Current.simProjectedDistance,
+            m_g80Current.simPlaneDistance)) m_g80Current.simContact=voltage<request.config.contactVoltageV;
+    }else if(m_g80Current.source==2U && !request.groove.enabled && simulated.session==m_g80Current.session) {
         m_g80Current.simContact=simulated.contact;
         m_g80Current.simProjectedDistance=simulated.projectedDistance;
         m_g80Current.simPlaneDistance=simulated.planeDistance;
     }
-    (void)m_g80Feedback.Publish(m_g80Current);
+    const bool published=m_g80Feedback.Publish(m_g80Current);
+    if(request.spark.enabled) {
+        const bool grant=published && m_g80Running && !m_g80Current.terminal &&
+            m_g80Current.source==1U && m_g80Input.sourceValid && !m_g80Input.hold && !m_g80Input.cancel &&
+            m_g80Current.spark.requestPower;
+        m_g213PowerPermit.store(grant?m_g80Current.session:0ULL,std::memory_order_release);
+    }
 }
 
 bool MotionCore::RequestG80ResetCancellation(std::uint64_t session,const MotionExecutionIdentity& identity,
@@ -542,7 +719,7 @@ bool MotionCore::RetireG80ForResetSafetyBatch(MotionExecutionEpoch resetEpoch,
        m_executionDrainRevocationPublishersInProgress.load(std::memory_order_acquire)!=0U||
        !m_feedbackTrackedTerminal||!G80SameIdentity(m_feedbackTrackedIdentity,m_g80Frozen.command.execution)||
        !m_feedbackTrackedOwnerLease.Matches(m_g80Frozen.command.ownerLease)||
-       m_g80Current.runtimeFault||m_g80Cycle.Current().fault!=G80::Fault::None||
+       m_g80Current.runtimeFault||G80RuntimeCycleFeedback().fault!=G80::Fault::None||
        m_pContexts==nullptr) return false;
     for(unsigned i=0U;i<6U;++i)if(m_g80Frozen.axisMask&(1U<<i)){
         if(i>=m_pContexts->size()) return false;
@@ -551,11 +728,17 @@ bool MotionCore::RetireG80ForResetSafetyBatch(MotionExecutionEpoch resetEpoch,
             return false;
     }
     RestoreG80PidLimits();
+    m_g213PowerPermit.store(0ULL,std::memory_order_release);
     m_g80ZeroDemand=true;m_g80Running=false;
-    m_g80Current.cycle=m_g80Cycle.Current();
+    if(m_g80Frozen.request.spark.enabled) {
+        m_g213Cycle.Abort(m_g80Input,G80::Fault::Cancelled);
+        m_g80Current.spark=m_g213Cycle.Spark();
+        m_g80Current.sparkSampleUs=0ULL;
+    }
+    m_g80Current.cycle=G80RuntimeCycleFeedback();
     m_g80Current.cycle.phase=G80::Phase::Fault;m_g80Current.cycle.fault=G80::Fault::Cancelled;
     m_g80Current.cycle.tick=m_ncSettleRuntimeCycleTick;m_g80Current.cycle.held=false;
-    m_g80Current.commandMCS=m_g80Cycle.Command().commandMCS;
+    m_g80Current.commandMCS=G80RuntimeCycleCommand().commandMCS;
     m_g80Current.endpointMCS=m_g80Current.commandMCS;m_g80Current.velocityNative.fill(0.0);
     m_g80Current.actualMCS=m_g80Input.actualMCS;
     m_g80Current.terminal=true;m_g80Current.completed=false;m_g80Current.runtimeFault=0U;
@@ -567,6 +750,7 @@ bool MotionCore::RetireG80ForResetSafetyBatch(MotionExecutionEpoch resetEpoch,
 void MotionCore::FailG80Runtime(std::uint32_t fault,bool emergency,int detailAlarm,int axisIndex) noexcept
 {
     if(!m_g80Running) return;
+    m_g213PowerPermit.store(0ULL,std::memory_order_release);
     // A matched Reset with output held may span several NC authority scans.
     // Suspend its driver until the exact batch retires it; source/PDO and
     // all other runtime faults retain the original emergency containment.
@@ -576,7 +760,11 @@ void MotionCore::FailG80Runtime(std::uint32_t fault,bool emergency,int detailAla
     m_g80Current.runtimeFault=fault;m_g80Current.terminal=true;m_g80Current.completed=false;
     m_g80Input.cancel=cancelled;
     if(fault==1U) m_g80Input.sourceValid=false;
-    (void)m_g80Cycle.Step(m_g80Input);
+    if(m_g80Frozen.request.spark.enabled) {
+        if(m_g213Cycle.Current().fault==G80::Fault::None)
+            m_g213Cycle.Abort(m_g80Input,cancelled?G80::Fault::Cancelled:fault==1U?
+                (m_g80Input.pdoValid?G80::Fault::SourceLost:G80::Fault::PdoLost):G80::Fault::InvalidRequest);
+    }else (void)m_g80Cycle.Step(m_g80Input);
     if(cancelled) AbortTrackedMotionCommand();
     else {
         const int inputAlarm = !m_g80Input.pdoValid ? (m_ncSettleRuntimeCycleValid ? AlarmManager::G80_PDO_NONCONTIGUOUS : AlarmManager::G80_PDO_LOST) :
@@ -587,7 +775,7 @@ void MotionCore::FailG80Runtime(std::uint32_t fault,bool emergency,int detailAla
             case 1U: alarm=inputAlarm; break;
             case 2U: alarm=AlarmManager::G80_FRAME_CHANGED; break;
             case 4U: alarm=AlarmManager::G80_SETTLE_TIMEOUT; break;
-            default: alarm=G80AlarmDetail::Cycle(m_g80Cycle.Current()); break;
+            default: alarm=G80AlarmDetail::Cycle(G80RuntimeCycleFeedback()); break;
             }
         }
         m_g80Current.alarmAxis=axisIndex;
@@ -609,7 +797,10 @@ bool MotionCore::StepG80Runtime() noexcept
         !MotionG80RuntimeProof::SameInputScope(m_g80InputSession,m_g80InputIdentity,
             m_g80Frozen.request.session,m_g80Frozen.command.execution) ||
         m_g80Input.tick!=m_ncSettleRuntimeCycleTick) {FailG80Runtime(1U,true);return true;}
-    if(IsG80ResetOutputHeld()) return true; // No command advance behind Reset's PDO hold.
+    if(IsG80ResetOutputHeld()) {
+        m_g213PowerPermit.store(0ULL,std::memory_order_release);
+        return true; // No command advance behind Reset's PDO hold.
+    }
     if(GetCommandAuthorizationFailure(m_Group.currentCmd)!=MotionRejectReason::NONE ||
         m_Group.axisCount!=m_g80Frozen.command.axisCount ||
         !std::equal(m_Group.axisIndices,m_Group.axisIndices+m_Group.axisCount,m_g80Frozen.command.axisIndices) ||
@@ -617,7 +808,21 @@ bool MotionCore::StepG80Runtime() noexcept
         m_pathHold.sourceSeen || !std::isfinite(m_Group.feedrateOverride) ||
         m_Group.feedrateOverride<0.0 || m_Group.feedrateOverride>1.0) {FailG80Runtime(2U,true);return true;}
     m_g80Input.hold=m_Group.feedrateOverride==0.0;
-    const auto output=m_g80Cycle.Step(m_g80Input);
+    G80::Output output{};
+    if(m_g80Frozen.request.spark.enabled) {
+        const bool physical=m_g80Frozen.request.inputSource==0U;
+        const auto stage=m_g213Cycle.Spark().stage;
+        if(physical && m_collisionCurrent.shortActive && (stage==G213::Stage::Approach || stage==G213::Stage::Gap)) {
+            m_g213Cycle.Abort(m_g80Input,G80::Fault::ApproachContact);
+            FailG80Runtime(3U,true);
+            return true;
+        }
+        G213::Intent intent{};
+        (void)m_g213Intent.Read(intent);
+        output=m_g213Cycle.Step(m_g80Input,intent);
+        if(!m_g213Cycle.Spark().requestPower || output.faulted || m_g80Input.hold)
+            m_g213PowerPermit.store(0ULL,std::memory_order_release);
+    }else output=m_g80Cycle.Step(m_g80Input);
     if(output.emergencyStopRequired) {FailG80Runtime(3U,true);return true;}
     for(int slot=0;slot<m_Group.axisCount;++slot) {
         const unsigned i=static_cast<unsigned>(m_Group.axisIndices[slot]);auto& axis=(*m_pContexts)[i];
@@ -634,6 +839,9 @@ bool MotionCore::StepG80Runtime() noexcept
     }
     if(output.faulted && output.stopped) {FailG80Runtime(3U,true);return true;}
     if(output.complete && output.stopped && !m_g80Input.hold) {
+        if(G80Measure::Enabled(m_g80Frozen.request.measure.kind)&&!m_g80Cycle.Measurement().valid){
+            FailG80Runtime(3U,true,AlarmManager::G80_STATISTICS);return true;
+        }
         m_g80ZeroDemand=true;
         if(++m_g80TerminalWaitTicks>static_cast<std::uint32_t>(std::ceil(
             m_g80Frozen.request.config.settleTimeoutSeconds/G80::SampleSeconds))) {
@@ -758,7 +966,8 @@ bool MotionCore::CommitG80CompletedEndpoint(std::uint64_t session,const MotionEx
 
 MotionNCTranslationTransitionResult MotionCore::TryCommitG80OriginTranslation(
     const NCTranslationSnapshot& previous,const NCTranslationSnapshot& next,
-    MotionExecutionEpoch epoch,const MotionOwnerLease& owner,std::uint64_t session) noexcept
+    MotionExecutionEpoch epoch,const MotionOwnerLease& owner,std::uint64_t session,
+    const G80MeasurementTableEdit* measureEdit) noexcept
 {
     MotionG80Feedback report{}; G80Frozen frozen{};
     if(!G80::IsOriginSnapshotTransition(previous,next) || m_pCoordMgr==nullptr)
@@ -777,7 +986,18 @@ MotionNCTranslationTransitionResult MotionCore::TryCommitG80OriginTranslation(
     LifecycleCommitReservationGuard reservation(*this,report.identity);
     if(!reservation.IsAcquired() || !HasExactExecutionDrainAcknowledgementImpl(epoch,owner,true))
         return MotionNCTranslationTransitionResult::DEFERRED;
-    if(!MatchesNCTranslation(previous) || !m_pCoordMgr->CommitG80OriginTransition(previous,next))
+    if(!MatchesNCTranslation(previous))return MotionNCTranslationTransitionResult::UNSUPPORTED_PREDECESSOR;
+    if(measureEdit){
+        G80MeasurementTableEdit fromReceipt{};NCTranslationSnapshot verified{};
+        if(frozen.request.inputSource!=0U||!report.measurement.valid||
+           !m_pCoordMgr->PrepareG80MeasurementTableEdit(previous,frozen.request.measure,report.measurement,fromReceipt,verified)||
+           fromReceipt.target!=measureEdit->target||fromReceipt.rowCode!=measureEdit->rowCode||
+           fromReceipt.fields!=measureEdit->fields||fromReceipt.values!=measureEdit->values||
+           fromReceipt.referenceDiameterMm!=measureEdit->referenceDiameterMm||
+           !SameNCTranslationSnapshot(verified,next)||
+           !m_pCoordMgr->CommitG80MeasurementTableEdit(previous,fromReceipt,next))
+            return MotionNCTranslationTransitionResult::UNSUPPORTED_PREDECESSOR;
+    }else if(!m_pCoordMgr->CommitG80OriginTransition(previous,next))
         return MotionNCTranslationTransitionResult::UNSUPPORTED_PREDECESSOR;
     // Both stores remain inside the same lifecycle reservation. NC owns the
     // coordinate table writer, and no active/queued geometry can observe half.

@@ -127,6 +127,8 @@ inline bool BuildTimedP26(const NCG76SphereCoordinates::FrozenFrame&,const Point
     double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,unsigned polygonSides,Geometry&) noexcept;
 inline bool BuildTimedP27(const NCG76SphereCoordinates::FrozenFrame&,const Point3&,
     double radiusMm,double shapeAngleDeg,double feedMmMin,bool finish,unsigned polygonSides,Geometry&) noexcept;
+inline bool IsBallRadial(const Geometry&) noexcept;
+inline bool IsBallMeridian(const Geometry&) noexcept;
 inline bool IsRadial(const Geometry&) noexcept;
 inline bool DeriveRadial(Geometry&,double axialLength,unsigned mask,const char** reason) noexcept;
 inline unsigned RadialDirectionCount(const Geometry&) noexcept;

@@ -124,12 +124,15 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
         case P::FlushSettle:
             if(feedback.holdActive||feedback.held)return false;
             if(!feedback.flushActive){
-                // After the actual send receipt the B2 return walker can
+                // After the actual send receipt a retained-path return can
                 // stop at a retained segment boundary before rejoining work.
-                const bool contourReturn=auxiliaryWork&&path.geometry.frame.physicalZManual&&
-                    (path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||
-                     path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)&&
-                    feedback.retreatMode==2U&&!feedback.gapHistoryActive&&feedback.gapMotionEnabled&&
+                const bool layeredWash=NCG76SphereRetreat::LayeredSphereWash(path.geometry,feedback.retreatMode);
+                const bool retainedFamily=path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||
+                    path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||layeredWash||
+                    (feedback.flushCenterRoute&&path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere);
+                const bool contourReturn=auxiliaryWork&&path.geometry.frame.physicalZManual&&retainedFamily&&
+                    (feedback.retreatMode==2U||layeredWash||NCG76SphereRetreat::BallHubWash(path.geometry,feedback.retreatMode))&&
+                    !feedback.gapHistoryActive&&feedback.gapMotionEnabled&&
                     !feedback.flushCheckpointSaved&&!feedback.gapApplied&&feedback.flushCount!=0U&&
                     feedback.flushRequestSequence!=0ULL&&feedback.flushRequestSequence==feedback.flushCompletedSequence&&
                     feedback.flushOrigin==static_cast<std::uint8_t>(NCG76SphereCycle::FlushOrigin::None)&&

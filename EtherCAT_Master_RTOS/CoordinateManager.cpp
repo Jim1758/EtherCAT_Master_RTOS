@@ -323,7 +323,7 @@ const char* ValidateCoordinateBackupSource(const std::string& filename,
         if (!ReadCoordinateStatusCandidate(input, index, found, line, reason)) return reason;
         return found ? nullptr : "NO_KEY";
     }
-    if (filename == "EXT_OFFSET.txt")
+    if (filename == "EXT_OFFSET.txt" || filename == "G954_REFERENCE.txt")
     {
         double values[8]{};
         if (!ReadCoordinateExtCandidate(input, values, count, line, reason)) return reason;
@@ -382,6 +382,7 @@ CoordinateManager::CoordinateManager()
     // 初始化表格大小 (8軸)
     m_WCSTable.resize(60, std::vector<double>(8, 0.0));
     m_ToolOffset.resize(100, std::vector<double>(8, 0.0));
+    m_electrodeOrientation.resize(100, std::vector<double>(8, 0.0));
     m_ToolRadius.resize(100, std::vector<double>(8, 0.0));
     m_WorkOffset.resize(100, std::vector<double>(8, 0.0));
     m_RefPoints.resize(100, std::vector<double>(8, 0.0));
@@ -536,6 +537,7 @@ bool CoordinateManager::BeginTranslationRun(std::uint64_t runToken, NCManager* n
         (m_translationAxisSource != nullptr && m_translationAxisSource != nc)) return false;
     NCAxisIdentitySnapshot identity{};
     if (!TryBuildAxisIdentity(nc, identity)) return false;
+    ClearG213OriginPreview();
     m_workCenterConfirmation = WorkCenterConfirmation{};
     m_translationAxisSource = nc;
     m_runAxisIdentity = identity;
@@ -1310,6 +1312,17 @@ bool CoordinateManager::PrepareG80OriginTransition(const G80::Point6& meanMCS,
     NCTranslationSnapshot& candidate, G80::Point6& meanWCS,
     G80::Point6& desiredWCS) const noexcept
 {
+    G80::Point6 requestedWCS{};
+    requestedWCS.fill(lValue);
+    return PrepareG80OriginTransition(meanMCS,authoredMask,action,requestedWCS,
+        candidate,meanWCS,desiredWCS);
+}
+
+bool CoordinateManager::PrepareG80OriginTransition(const G80::Point6& meanMCS,
+    std::uint32_t authoredMask, int action, const G80::Point6& requestedWCS,
+    NCTranslationSnapshot& candidate, G80::Point6& meanWCS,
+    G80::Point6& desiredWCS) const noexcept
+{
     int selectedRow = -1;
     if (!m_translationFrozen || m_translationResetBypass || toolRadiusMode != 40 ||
         !IsTranslationRunCurrent() ||
@@ -1320,7 +1333,7 @@ bool CoordinateManager::PrepareG80OriginTransition(const G80::Point6& meanMCS,
         m_WCSTable[static_cast<std::size_t>(selectedRow)].size() != 8U) return false;
     G80::CoordinateError error = G80::CoordinateError::None;
     return G80::BuildOriginSnapshot(m_frozenTranslation, meanMCS, authoredMask,
-        action, lValue, candidate, meanWCS, desiredWCS, error);
+        action, requestedWCS, candidate, meanWCS, desiredWCS, error);
 }
 
 bool CoordinateManager::CommitG80OriginTransition(const NCTranslationSnapshot& previous,
@@ -1346,6 +1359,252 @@ bool CoordinateManager::CommitG80OriginTransition(const NCTranslationSnapshot& p
     m_translationGeneration = candidate.generation;
     m_translationRevision = candidate.revision;
     m_frozenTranslation = candidate;
+    ClearG213OriginPreview();
+    return true;
+}
+
+bool CoordinateManager::SetG213OriginPreview(const NCTranslationSnapshot& previous,
+    const NCTranslationSnapshot& candidate) noexcept
+{
+    if (!m_translationFrozen || m_translationResetBypass ||
+        !SameNCTranslationSnapshot(previous, m_frozenTranslation) ||
+        !IsTranslationRunCurrent() || !G80::IsOriginSnapshotTransition(previous, candidate))
+    {
+        ClearG213OriginPreview();
+        return false;
+    }
+    for (unsigned axis = 0U; axis < 8U; ++axis)
+    {
+        if ((axis >= 3U || previous.axisIdentity.exists[axis] == 0U) &&
+            previous.wcsOffsetMM[axis] != candidate.wcsOffsetMM[axis])
+        {
+            ClearG213OriginPreview();
+            return false;
+        }
+    }
+
+    // HMI may show the proposed work datum while the GAP controller keeps
+    // its original native translation until the stopped origin commit.
+    m_g213OriginPreview = candidate;
+    return true;
+}
+
+void CoordinateManager::ClearG213OriginPreview() noexcept
+{
+    m_g213OriginPreview.generation = 0ULL;
+}
+
+bool CoordinateManager::PrepareG80MeasurementTableEdit(const NCTranslationSnapshot& previous,
+    const G80Measure::Options& options, const G80Measure::Result& result,
+    G80MeasurementTableEdit& edit, NCTranslationSnapshot& candidate) const noexcept
+{
+    using Kind=G80Measure::Kind;
+    using Target=G80MeasurementTableEdit::Target;
+    if (!result.valid || result.kind!=options.kind || options.action!=G80::SetOriginValue) return false;
+    G80MeasurementTableEdit pending{};
+    const bool angleMeasurement = options.kind == Kind::Angle ||
+        (options.kind == Kind::TwoHole && options.plane == 17U && result.orientationValid);
+    if (angleMeasurement && options.plane>=17U && options.plane<=19U &&
+        options.destination>=1U && options.destination<=100U) {
+        const unsigned angle=options.plane-17U;
+        pending.target=Target::WorkAngle;
+        pending.rowCode=static_cast<int>(options.destination);
+        pending.fields=1U<<angle;
+        pending.values[angle]=options.kind==Kind::TwoHole ?
+            G80Measure::TwoHoleCorrection(options,result) : result.angleDeg;
+    } else if (options.kind==Kind::Reference) {
+        pending.target=Target::ReferenceWCS;
+        pending.rowCode=954;
+        pending.fields=7U;
+        pending.referenceDiameterMm=options.nominalU;
+        for (unsigned i=0U;i<3U;++i) pending.values[i]=result.centerMCS[i];
+    } else if (options.kind==Kind::Electrode && options.destination>=1U && options.destination<=100U) {
+        pending.rowCode=static_cast<int>(options.destination);
+        if (options.electrodeMode==G80Measure::ElectrodeMode::Orientation) {
+            if (!result.orientationValid) return false;
+            pending.target=Target::ToolOrientation;
+            pending.fields=1U;
+            pending.values[0]=result.angleDeg;
+        } else {
+            pending.target=Target::ToolXYZ;
+            pending.fields=result.toolMask;
+            for (unsigned i=0U;i<3U;++i) pending.values[i]=result.offset[i];
+        }
+    } else return false;
+    std::array<double,8U> row{};
+    if (!PrepareG80MeasurementTableRow(previous,pending,row,candidate)) return false;
+    edit=pending;
+    return true;
+}
+
+bool CoordinateManager::PrepareG80MeasurementTableRow(const NCTranslationSnapshot& previous,
+    const G80MeasurementTableEdit& edit,std::array<double,8U>& output,
+    NCTranslationSnapshot& candidate) const noexcept
+{
+    using Target=G80MeasurementTableEdit::Target;
+    if (!m_translationFrozen || m_translationResetBypass || !IsTranslationRunCurrent() ||
+        !SameNCTranslationSnapshot(previous,m_frozenTranslation) || previous.cutterMode!=40 ||
+        m_translationGeneration!=m_translationGenerationCounter ||
+        previous.generation==(std::numeric_limits<std::uint64_t>::max)() ||
+        previous.revision==(std::numeric_limits<std::uint64_t>::max)() ||
+        !edit.fields || (edit.fields&~7U)!=0U) return false;
+    for (unsigned i=0U;i<3U;++i)
+        if ((edit.fields&(1U<<i))!=0U && !std::isfinite(edit.values[i])) return false;
+    NCTranslationSnapshot next=previous;
+    const std::vector<double>* current=nullptr;
+    int index=-1;
+    if (edit.target==Target::ReferenceWCS) {
+        if (edit.rowCode!=954 || edit.fields!=7U || !TryDecodeNCWorkCoordinateCode(edit.rowCode,index) ||
+            !std::isfinite(edit.referenceDiameterMm) || !(edit.referenceDiameterMm>0.0) ||
+            static_cast<std::size_t>(index)>=m_WCSTable.size()) return false;
+        current=&m_WCSTable[static_cast<std::size_t>(index)];
+    } else {
+        if (edit.rowCode<1 || edit.rowCode>100 || edit.referenceDiameterMm!=0.0) return false;
+        index=edit.rowCode-1;
+        const std::size_t row=static_cast<std::size_t>(index);
+        if (edit.target==Target::WorkAngle && row<m_WorkOffset.size()) current=&m_WorkOffset[row];
+        if (edit.target==Target::ToolXYZ && row<m_ToolOffset.size()) current=&m_ToolOffset[row];
+        if (edit.target==Target::ToolOrientation && row<m_electrodeOrientation.size()) current=&m_electrodeOrientation[row];
+    }
+    if (!current || current->size()!=output.size()) return false;
+    std::array<double,8U> row{};
+    for (unsigned i=0U;i<row.size();++i) row[i]=(*current)[i];
+    switch (edit.target) {
+    case Target::WorkAngle: {
+        const unsigned angle=previous.rotationPlane>=17 && previous.rotationPlane<=19 ?
+            static_cast<unsigned>(previous.rotationPlane-17) : 3U;
+        if (angle>=3U || edit.fields!=(1U<<angle) || std::fabs(edit.values[angle])>180.0) return false;
+        // The current source may follow a W row, but writing its angle here
+        // must not silently apply a new rotation about the old pivot.
+        if (previous.workMode==168 && previous.workWCode==edit.rowCode) {
+            if (row[3U+angle]!=edit.values[angle]) return false;
+            break;
+        }
+        row[3U+angle]=edit.values[angle];
+        if (row[3U+angle]!=0.0)
+            for (unsigned i=0U;i<3U;++i) if (i!=angle && row[3U+i]!=0.0) return false;
+        break;
+    }
+    case Target::ReferenceWCS:
+        for (unsigned i=0U;i<3U;++i) {
+            if (!previous.axisIdentity.exists[i]) return false;
+            row[i]=edit.values[i]-previous.extOffsetMM[i];
+            if (std::fabs((row[i]+previous.extOffsetMM[i])-edit.values[i])>
+                NCEccentricCDetail::NativeRoundoffBudget) return false;
+            if (previous.wcsCode==954) next.wcsOffsetMM[i]=row[i];
+        }
+        break;
+    case Target::ToolXYZ:
+        if (previous.toolLengthMode!=49) return false;
+        for (unsigned i=0U;i<3U;++i) if ((edit.fields&(1U<<i))!=0U) {
+            if (!previous.axisIdentity.exists[i]) return false;
+            row[i]=edit.values[i];
+        }
+        for (unsigned i=3U;i<row.size();++i) if (row[i]!=0.0) return false;
+        break;
+    case Target::ToolOrientation:
+        if (edit.fields!=1U || previous.toolLengthMode!=49 || !previous.axisIdentity.exists[3] ||
+            previous.axisIdentity.address[3]!='C' || previous.axisIdentity.nativeUnit[3]!=2U ||
+            std::fabs(edit.values[0])>180.0) return false;
+        row={};
+        row[0]=1.0; // independent validity bit, so a measured zero is retained.
+        row[1]=edit.values[0];
+        break;
+    default: return false;
+    }
+    for (const double value:row) if (!std::isfinite(value)) return false;
+    ++next.generation;
+    ++next.revision;
+    if (!G80::IsOriginSnapshotTransition(previous,next) || !IsCoordinateEccentricSnapshotAllowed(next)) return false;
+    output=row;
+    candidate=next;
+    return true;
+}
+
+bool CoordinateManager::CommitG80MeasurementTableEdit(const NCTranslationSnapshot& previous,
+    const G80MeasurementTableEdit& edit, const NCTranslationSnapshot& candidate) noexcept
+{
+    using Target=G80MeasurementTableEdit::Target;
+    NCTranslationSnapshot expected{};
+    std::array<double,8U> row{};
+    if (!PrepareG80MeasurementTableRow(previous,edit,row,expected) ||
+        !SameNCTranslationSnapshot(expected,candidate)) return false;
+    std::vector<double>* live=nullptr;
+    const auto index=static_cast<std::size_t>(edit.rowCode-1);
+    switch (edit.target) {
+    case Target::WorkAngle: live=&m_WorkOffset[index]; break;
+    case Target::ToolXYZ: live=&m_ToolOffset[index]; break;
+    case Target::ToolOrientation: live=&m_electrodeOrientation[index]; break;
+    case Target::ReferenceWCS: {
+        int referenceRow=-1;
+        if (!TryDecodeNCWorkCoordinateCode(edit.rowCode,referenceRow)) return false;
+        live=&m_WCSTable[static_cast<std::size_t>(referenceRow)];
+        for (unsigned i=0U;i<3U;++i) {
+            m_g80ReferenceWitness.rowOffset[i]=row[i];
+            m_g80ReferenceWitness.datumMCS[i]=edit.values[i];
+        }
+        m_g80ReferenceWitness.diameterMm=edit.referenceDiameterMm;
+        m_g80ReferenceWitness.valid=false;
+        m_g80ReferenceWitness.prepared=true;
+        break;
+    }
+    default: return false;
+    }
+    std::memcpy(live->data(),row.data(),sizeof(double)*row.size());
+    m_workCenterConfirmation=WorkCenterConfirmation{};
+    m_translationGenerationCounter=candidate.generation;
+    m_translationGeneration=candidate.generation;
+    m_translationRevision=candidate.revision;
+    m_frozenTranslation=candidate;
+    return true;
+}
+
+bool CoordinateManager::ReadG80ReferenceDatum(const NCTranslationSnapshot& frame,
+    G80::Point6& datumMCS,double expectedDiameterMm) const noexcept
+{
+    int index=-1;
+    if (!TryDecodeNCWorkCoordinateCode(954,index) || static_cast<std::size_t>(index)>=m_WCSTable.size() ||
+        !IsNCTranslationSnapshotValid(frame) || !SameNCTranslationSnapshot(frame,GetTranslationSnapshot())) return false;
+    const auto& row=m_WCSTable[static_cast<std::size_t>(index)];
+    if (row.size()!=8U) return false;
+    if (!m_g80ReferenceWitness.valid || !std::isfinite(expectedDiameterMm) || !(expectedDiameterMm>0.0)) return false;
+    const double measuredDiameter=m_g80ReferenceWitness.diameterMm;
+    if (!std::isfinite(measuredDiameter) || !(measuredDiameter>0.0)) return false;
+    const double tolerance=(std::min)(measuredDiameter,expectedDiameterMm)*
+        (8.0*std::numeric_limits<double>::epsilon());
+    if (std::fabs(expectedDiameterMm-measuredDiameter)>tolerance) return false;
+    G80::Point6 datum{};
+    for (unsigned i=0U;i<3U;++i) {
+        // Both files serialize the matching row fields with four decimal
+        // places. The physical datum independently keeps full precision.
+        if (!frame.axisIdentity.exists[i] || row[i]!=m_g80ReferenceWitness.rowOffset[i] ||
+            !std::isfinite(m_g80ReferenceWitness.datumMCS[i])) return false;
+        datum[i]=m_g80ReferenceWitness.datumMCS[i];
+    }
+    datumMCS=datum;
+    return true;
+}
+
+bool CoordinateManager::ReadG80ElectrodeOrientation(int hCode,double& degrees) const noexcept
+{
+    if (hCode<1 || static_cast<std::size_t>(hCode)>m_electrodeOrientation.size()) return false;
+    const auto& row=m_electrodeOrientation[static_cast<std::size_t>(hCode-1)];
+    if (row.size()!=8U || row[0]!=1.0 || !std::isfinite(row[1]) || std::fabs(row[1])>180.0) return false;
+    for (unsigned i=2U;i<row.size();++i) if (row[i]!=0.0) return false;
+    degrees=row[1];
+    return true;
+}
+
+bool CoordinateManager::ReadG80ElectrodeZBaseline(unsigned hCode, double& rawMm) const noexcept
+{
+    if (hCode == 0U || hCode > m_persistedToolZRows || hCode > m_persistedToolZ.size() ||
+        m_toolOffsetSaveRetryRequired || !IsToolOffsetRowValid(static_cast<int>(hCode), false)) return false;
+    const std::size_t row = hCode - 1U;
+    // H stores native millimetres and does not carry the active G43/G44 sign.
+    // The saved value must still match live Z after a possible unsaved HMI edit.
+    const double saved = m_persistedToolZ[row];
+    if (!std::isfinite(saved) || m_ToolOffset[row][2] != saved) return false;
+    rawMm = saved;
     return true;
 }
 
@@ -1568,6 +1827,7 @@ bool CoordinateManager::IsTranslationRunBound() const noexcept
 
 void CoordinateManager::RetireTranslationRun() noexcept
 {
+    ClearG213OriginPreview();
     m_workCenterConfirmation = WorkCenterConfirmation{};
     m_translationFrozen = false;
     m_translationRunToken = 0ULL;
@@ -1580,6 +1840,7 @@ void CoordinateManager::RetireTranslationRun() noexcept
 
 void CoordinateManager::BeginTranslationReset() noexcept
 {
+    ClearG213OriginPreview();
     m_workCenterConfirmation = WorkCenterConfirmation{};
     // Only NC lifecycle cleanup may enter this scope. It never releases the
     // frozen source, which remains the display basis until full retirement.
@@ -2196,7 +2457,12 @@ void CoordinateManager::LoadAllParameters() {
     }
 
     LoadTableFromFile("WCS_TABLE.txt", m_WCSTable, 60);
-    LoadTableFromFile("TOOL_OFFSET.txt", m_ToolOffset, 100);
+    LoadG80ReferenceWitness();
+    m_persistedToolZRows = 0U;
+    m_persistedToolZRows = LoadTableFromFile("TOOL_OFFSET.txt", m_ToolOffset, 100);
+    for (std::size_t row = 0U; row < m_persistedToolZRows; ++row)
+        m_persistedToolZ[row] = m_ToolOffset[row][2];
+    LoadTableFromFile("TOOL_C_ANGLE.txt", m_electrodeOrientation, 100,true);
     LoadTableFromFile("TOOL_RADIUS.txt", m_ToolRadius, 100);
     LoadTableFromFile("WORK_OFFSET.txt", m_WorkOffset, 100);
     LoadTableFromFile("REFPOINTS.txt", m_RefPoints, 100);
@@ -2246,15 +2512,91 @@ bool CoordinateManager::SaveExtOffset() {
 
 bool CoordinateManager::SaveWCSTable() { return SaveTableToFile("WCS_TABLE.txt", m_WCSTable, 60U); }
 bool CoordinateManager::SaveToolOffset() {
-    const bool saved = SaveTableToFile("TOOL_OFFSET.txt", m_ToolOffset, 100U);
+    m_persistedToolZRows = 0U;
     // A failed G10 leaves its accepted RAM edit intact. Even an unchanged G10
     // must retry that failed save after RESET, rather than silently skipping it.
+    m_toolOffsetSaveRetryRequired = true;
+    const bool saved = SaveTableToFile("TOOL_OFFSET.txt", m_ToolOffset, 100U);
     m_toolOffsetSaveRetryRequired = !saved;
+    if (saved) {
+        m_persistedToolZRows = m_ToolOffset.size();
+        for (std::size_t row = 0U; row < m_persistedToolZRows; ++row)
+            m_persistedToolZ[row] = m_ToolOffset[row][2];
+    }
     return saved;
 }
 bool CoordinateManager::SaveWorkOffset() { return SaveTableToFile("WORK_OFFSET.txt", m_WorkOffset, 100U); }
 bool CoordinateManager::SaveToolRadius() { return SaveTableToFile("TOOL_RADIUS.txt", m_ToolRadius, 100U); }
 bool CoordinateManager::SaveRefPoints() { return SaveTableToFile("REFPOINTS.txt", m_RefPoints, 100U); }
+
+bool CoordinateManager::SaveG80MeasurementTableEdit(const G80MeasurementTableEdit& edit)
+{
+    using Target=G80MeasurementTableEdit::Target;
+    switch (edit.target) {
+    case Target::WorkAngle: return SaveWorkOffset();
+    case Target::ReferenceWCS: {
+        if (!m_g80ReferenceWitness.prepared) return false;
+        m_g80ReferenceWitness.prepared=false;
+        m_g80ReferenceWitness.valid=false;
+        // Invalidate the previous on-disk witness before changing the WCS
+        // table, so an interrupted save cannot arm O5009 with a mixed pair.
+        if (!SaveG80ReferenceWitness(false) || !SaveWCSTable()) return false;
+        if (!SaveG80ReferenceWitness(true)) {
+            // A platform close or readback can fail after writing all bytes.
+            // Revoke that possible publication as well before reporting failure.
+            (void)SaveG80ReferenceWitness(false);
+            return false;
+        }
+        m_g80ReferenceWitness.valid=true;
+        return true;
+    }
+    case Target::ToolXYZ: return SaveToolOffset();
+    case Target::ToolOrientation: return SaveTableToFile("TOOL_C_ANGLE.txt",m_electrodeOrientation,100U);
+    default: return false;
+    }
+}
+
+void CoordinateManager::LoadG80ReferenceWitness()
+{
+    const std::string filename="G954_REFERENCE.txt";
+    m_g80ReferenceWitness=G80ReferenceWitness{};
+    std::ifstream input(GlobalConfig::GetInstance().NCDataDir+filename);
+    if (!input.is_open()) return;
+    double fields[8]{};
+    std::size_t count=0U,line=0U;
+    const char* reason="OK";
+    if (!ReadCoordinateExtCandidate(input,fields,count,line,reason)) {
+        ReportCoordinateFileLoad(filename,"REJECTED",line,count,reason);
+        return;
+    }
+    if (count!=8U || (fields[6]!=0.0 && fields[6]!=1.0) || !(fields[7]>0.0)) {
+        ReportCoordinateFileLoad(filename,"REJECTED",line,count,"INVALID_WITNESS");
+        return;
+    }
+    G80ReferenceWitness witness{};
+    for (unsigned i=0U;i<3U;++i) {
+        witness.rowOffset[i]=fields[i];
+        witness.datumMCS[i]=fields[3U+i];
+    }
+    witness.valid=fields[6]==1.0;
+    witness.diameterMm=fields[7];
+    m_g80ReferenceWitness=witness;
+}
+
+bool CoordinateManager::SaveG80ReferenceWitness(bool valid)
+{
+    const std::string filename="G954_REFERENCE.txt";
+    if (!std::isfinite(m_g80ReferenceWitness.diameterMm) || !(m_g80ReferenceWitness.diameterMm>0.0))
+        return ReportCoordinateFileSave(filename,"REJECTED","INVALID_REFERENCE_DIAMETER",0U,false);
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    text << std::fixed << std::setprecision(4);
+    for (const double value:m_g80ReferenceWitness.rowOffset) text << value << '\t';
+    text << std::defaultfloat << std::setprecision(std::numeric_limits<double>::max_digits10);
+    for (const double value:m_g80ReferenceWitness.datumMCS) text << value << '\t';
+    text << (valid ? '1' : '0') << '\t' << m_g80ReferenceWitness.diameterMm << '\n';
+    return WriteCoordinateFileText(filename,text,1U);
+}
 
 bool CoordinateManager::SaveTableToFile(const std::string& filename,
     const std::vector<std::vector<double>>& table, std::size_t expectedRows) {
@@ -2278,17 +2620,18 @@ bool CoordinateManager::SaveTableToFile(const std::string& filename,
     return WriteCoordinateFileText(filename, text, expectedRows);
 }
 
-void CoordinateManager::LoadTableFromFile(const std::string& filename, std::vector<std::vector<double>>& table, int maxRows) {
+std::size_t CoordinateManager::LoadTableFromFile(const std::string& filename, std::vector<std::vector<double>>& table,
+    int maxRows,bool optional) {
     std::ifstream input(GlobalConfig::GetInstance().NCDataDir + filename);
     if (!input.is_open())
     {
-        ReportCoordinateFileLoad(filename, "UNCHANGED", 0U, 0U, "NOT_OPEN");
-        return;
+        if (!optional) ReportCoordinateFileLoad(filename, "UNCHANGED", 0U, 0U, "NOT_OPEN");
+        return 0U;
     }
     if (maxRows <= 0 || table.size() < static_cast<std::size_t>(maxRows))
     {
         ReportCoordinateFileLoad(filename, "REJECTED", 0U, 0U, "TABLE_SHAPE");
-        return;
+        return 0U;
     }
     // Legacy files may contain fewer complete rows than the table capacity.
     // Preserve all unprovided rows. A partial row or invalid later row rejects
@@ -2300,18 +2643,19 @@ void CoordinateManager::LoadTableFromFile(const std::string& filename, std::vect
         static_cast<std::size_t>(maxRows), rows, lineNumber, reason))
     {
         ReportCoordinateFileLoad(filename, "REJECTED", lineNumber, rows, reason);
-        return;
+        return 0U;
     }
     if (rows == 0U)
     {
         ReportCoordinateFileLoad(filename, "UNCHANGED", lineNumber, 0U, "EMPTY");
-        return;
+        return 0U;
     }
     // Keep the public table/row storage stable for existing readers. Validation
     // and allocation have finished; this commit cannot fail during file I/O.
     for (std::size_t row = 0U; row < rows; ++row)
         std::memcpy(table[row].data(), candidate[row].data(), 8U * sizeof(double));
     ReportCoordinateFileLoad(filename, "APPLIED", lineNumber, rows, "OK");
+    return rows;
 }
 int CoordinateManager::GetCurrentWCSGCode() const
 {
@@ -2335,12 +2679,29 @@ void CoordinateManager::GetActualWCS(double* outWCS) const {
     GetWCSFromActualSample(actualMCS, actualUnwrappedMCS, outWCS);
 }
 
+void CoordinateManager::GetActualDisplayWCS(double* outWCS) const
+{
+    GetWCSFromActualSample(actualMCS, actualUnwrappedMCS, outWCS, true);
+}
+
 void CoordinateManager::GetWCSFromActualSample(const double* sampleMCS, const double* sampleUnwrapped, double* outWCS) const
+{
+    GetWCSFromActualSample(sampleMCS, sampleUnwrapped, outWCS, false);
+}
+
+void CoordinateManager::GetWCSFromActualSample(const double* sampleMCS, const double* sampleUnwrapped,
+    double* outWCS, bool displayPreview) const
 {
     if (m_translationFrozen || ((IsFixedPlanarRotationActive() || IsScaleMirrorActive() || isPolarCoordinateActive) && IsTranslationModeSupported()))
     {
         NCTranslationSnapshot source{};
-        if (m_translationFrozen) source = m_frozenTranslation;
+        if (m_translationFrozen)
+        {
+            const bool usePreview = displayPreview && !m_translationResetBypass &&
+                m_g213OriginPreview.generation != 0ULL &&
+                G80::IsOriginSnapshotTransition(m_frozenTranslation, m_g213OriginPreview);
+            source = usePreview ? m_g213OriginPreview : m_frozenTranslation;
+        }
         else BuildCurrentCoordinateSnapshotInto(source);
         if (!IsNCAxisIdentitySnapshotValid(source.axisIdentity))
         {

@@ -9,6 +9,7 @@
 #include "NCSpindleDispatch.h"
 #include "RotarySpindleTelemetry.h"
 #include "NCG80Block.h"
+#include "G80GrooveOptions.h"
 #include "G80Cycle.h"
 #include "G80Coordinates.h"
 #include "EDM127ModalB.h"
@@ -437,6 +438,11 @@ public:
     bool InstallEDMVoltageProfileBeforeStart(const EDMVoltage::Profile& profile) noexcept;
     // Existing HMI @990 write event only. Never reads a persistent variable as a new command.
     bool SetEDM169ManualVoltageSameThread(double voltageV) noexcept;
+    bool GetG213ManualScope(std::uint64_t& session,unsigned& lockedAxis,bool& manualReady,bool& simulation) const noexcept;
+    bool SubmitG213ManualIntent(std::uint64_t session,const G80::Point6& jog,const G80::Point6& mpg,
+        bool manualValid,bool neutral) noexcept;
+    bool StageG213OriginSameThread(int axis,double desiredWCS,bool save,bool& handled) noexcept;
+    bool StageG213OriginSaveSameThread(bool& handled) noexcept;
     // Called exactly once during boot, including an empty invalid catalog when
     // the optional file is unavailable. No runtime reload or shared ABI.
     bool InstallEDMToolHeadCatalogBeforeStart(const EDM87::Catalog& catalog) noexcept;
@@ -633,6 +639,9 @@ public:
     // G80 owns direction and F-percent words before general modal handling.
     bool ValidateG80BlockSameThread(const NCBlock& block,int pc,int line,bool report=true);
     bool PrepareG80TranslationSameThread(const NCBlock& block);
+    WaitConditionFunc StartG80GrooveSameThread(const NCBlock& block);
+    bool IsG80GrooveFrameCurrentSameThread(NCProgramFrameId frameId, NCProgramCacheGeneration cache, int pc) const noexcept;
+    bool IsG80SessionSourceCurrentSameThread() const noexcept;
     WaitConditionFunc StartG80SameThread(const NCBlock& block);
     bool IsG80ApproachCandidateSameThread(const NCParsedBlock& rapid,int pc) const noexcept;
     bool IsG80ApproachMotionSameThread(const NCBlock& rapid) const noexcept;
@@ -648,7 +657,9 @@ public:
     void LogG80FeedbackSameThread(const MotionG80Feedback& observed) noexcept;
     void LogG80CompletedCoordinatesSameThread() const noexcept;
     bool StageG80SameThread(const NCBlock& block,int pc,int line,const G80::Point6* approachEnd=nullptr,
-        double rapidOverride=1.0);
+        double rapidOverride=1.0,const NCG80::Program* grooveProgram=nullptr,
+        const G80Groove::Options* grooveOptions=nullptr,const G80Measure::Options* measureOptions=nullptr,
+        const G213::Options* sparkOptions=nullptr);
     static bool WaitG80Callback(NCManager* nc) {return nc->PollG80SameThread();}
     void ProcessTask();
 
@@ -1961,6 +1972,8 @@ private:
     void ResetActiveProgramCommitBoundary() noexcept;
     void ResetAllProgramCommitBoundaries() noexcept;
     NCProgramFrameId AllocateMacroFrameId() noexcept;
+    bool EnterMacroSameThread(const std::string& filename, const NCBlock* grooveCall);
+    bool CheckGrooveRowSameThread(const NCBlock& block, int pc, int line);
 public:
     uint32_t NC_RunCount;//NC執行迴圈數
     uint32_t API_RunCount;//API執行迴圈數
@@ -2012,6 +2025,9 @@ public:
         int committedPC = -1;               // 最近完成 Program Commit 的 PC
         int returnPC = 0;                   // M99 返回上一層的 PC
         int repeatCount = 1;
+        NCBlock grooveCall{};
+        bool grooveG65 = false;
+        bool grooveIssued = false;
     };
 
     // 🌟 這是解決錯誤的關鍵：用來儲存最多 8 層的副程式堆疊
@@ -2048,10 +2064,19 @@ public:
     WaitConditionFunc m_waitCallback = nullptr;
 
     struct G80NCSession {
+        NCProgramFrameId grooveFrameId=NC_PROGRAM_FRAME_ID_INVALID;
+        int directGCode=0;
         NCG80::Program program{};
         G80::Request request{};
         G80::Feedback feedback{};
+        G80Measure::Result measureResult{};
+        G80MeasurementTableEdit measureEdit{};
         G80::Point6 meanWCS{},endpoint{};
+        G80::Point6 sparkOriginPose{},sparkOriginValue{};
+        G213::Status sparkStatus{};
+        std::uint64_t sparkIntentSequence=0ULL;
+        unsigned sparkOriginMask=0U;
+        bool sparkFinishReleased=false,sparkFinishRequested=false,sparkSaveRequested=false,sparkManualNeutral=false;
         NCTranslationSnapshot frame{},measurementFrame{},originCandidate{};
         MotionExecutionIdentity identity{};
         MotionOwnerLease owner{};

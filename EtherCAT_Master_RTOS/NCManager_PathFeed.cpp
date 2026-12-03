@@ -3737,11 +3737,13 @@ void NCManager::CaptureG76OrbitConfirmationSameThread(int pc,NCBlockDispatchId d
         m_g76Confirmation.cache==GetBaseProgramCache().GetGeneration()) return;
     m_g76Confirmation=G76Confirmation{};
     const auto& transaction=m_gmBlockTransaction.snapshot;
-    const auto* authored=GetBaseProgramCache().TryGetLine(pc);
-    const int immediatePC=GetBaseProgramCache().FirstNonMarkerPC(pc+1);
-    const int nextPC=EDM382::Current().enabled ?
-        NCPhysicalProgramControl::FirstExecutableShape(GetBaseProgramCache(),pc+1) : immediatePC;
-    const auto* next=GetBaseProgramCache().TryGetLine(nextPC);
+    const auto& program=GetBaseProgramCache();
+    const auto* authored=program.TryGetLine(pc);
+    const bool physicalInput=EDM382::Current().enabled;
+    int nextPC=physicalInput ?
+        NCPhysicalProgramControl::FirstExecutableShape(program,pc+1) : program.FirstNonMarkerPC(pc+1);
+    if (physicalInput && nextPC<0) nextPC=program.FirstSingleG76CandidatePC(pc+1);
+    const auto* next=program.TryGetLine(nextPC);
     NCBlock stop{},orbit{};
     if (!transaction.active || !transaction.fromMainProgram || transaction.sourcePC!=pc || transaction.dispatchId!=dispatch ||
         transaction.phase!=NCGMBlockTransactionPhase::READY_TO_FINALIZE || transaction.postAction!=NCGMBlockPostAction::PROGRAM_STOP_M00 ||
@@ -3766,7 +3768,8 @@ void NCManager::CaptureG76OrbitConfirmationSameThread(int pc,NCBlockDispatchId d
     }
     int terminalPC=-1;
     const bool wholeProgram=IsEDM171AirProgramSameThread(pc+1,&terminalPC);
-    if(!wholeProgram && (nextPC!=immediatePC || !IsSinglePhysicalG76GrantSourceSameThread(nextPC)))
+    if(!wholeProgram && (!NCPhysicalProgramControl::SingleG76FollowsStop(program,pc+1,nextPC) ||
+        !IsSinglePhysicalG76GrantSourceSameThread(nextPC)))
     {
         if(orbit.hasG&&orbit.gCode==76)
             RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=REJECT reason=PROGRAM_PREFLIGHT_AND_PHYSICAL_G76_SOURCE line=%d discharge=0\n",
@@ -3799,13 +3802,14 @@ void NCManager::CommitG76OrbitConfirmationResumeSameThread() noexcept
         AlarmManager::GetInstance().HasAlarm() || m_motion.HasPendingSafetyOrRecoveryRequests() ||
         !m_motion.IsMotionOwnerLeaseCurrent(m_programMotionLease))
     { c=G76Confirmation{}; return; }
-    const int nextPC=EDM382::Current().enabled && c.physicalG76PC<0 ?
-        NCPhysicalProgramControl::FirstExecutableShape(GetBaseProgramCache(),c.firstPC) :
-        GetBaseProgramCache().FirstNonMarkerPC(c.firstPC);
-    const auto* next=GetBaseProgramCache().TryGetLine(nextPC);
+    const auto& program=GetBaseProgramCache();
+    const int nextPC=c.physicalG76PC>=0 ? c.physicalG76PC : EDM382::Current().enabled ?
+        NCPhysicalProgramControl::FirstExecutableShape(program,c.firstPC) : program.FirstNonMarkerPC(c.firstPC);
+    const auto* next=program.TryGetLine(nextPC);
     int terminalPC=-1;
     const bool scopeCurrent=c.physicalG76PC>=0?
-        c.physicalG76PC==nextPC&&c.physicalG76Lease.Matches(m_programMotionLease)&&
+        NCPhysicalProgramControl::SingleG76FollowsStop(program,c.firstPC,nextPC)&&
+            c.physicalG76Lease.Matches(m_programMotionLease)&&
             IsSinglePhysicalG76GrantSourceSameThread(nextPC):
         IsEDM171AirProgramSameThread(c.firstPC,&terminalPC) && terminalPC==c.terminalPC;
     NCBlock orbit{};

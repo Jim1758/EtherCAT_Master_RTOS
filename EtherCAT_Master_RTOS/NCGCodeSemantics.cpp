@@ -1,5 +1,6 @@
 #include "NCGCodeSemantics.h"
 #include "NCWorkCoordinateCode.h"
+#include "NCG80Direct.h"
 #include <algorithm>
 
 namespace
@@ -77,6 +78,13 @@ namespace NCGCodeSemantics
             return true;
         }
 
+        if (NCG80Direct::IsCode(code))
+        {
+            descriptor = MakeDescriptor(code, NCGCodeModalGroup::NONE,
+                NCGCodeRole::PRIMARY_ACTION, 200, true, true, true);
+            return true;
+        }
+
         switch (code)
         {
             // ---------------------------------------------------------
@@ -85,6 +93,7 @@ namespace NCGCodeSemantics
         case 33: // Nonmodal coordinated lead EDM.
         case 34: // Nonmodal XYZC screw positioning with short protection.
         case 35: // Nonmodal XYZC screw positioning.
+        case 185: // O5000 owns the complete measurement and final coordinate change.
         case 80: // Native-direction edge finding owns P/J/K/A/L/F.
         case 76: // P11 bounded growing-orbit cycle; no modal-motion inheritance.
             descriptor = MakeDescriptor(code, NCGCodeModalGroup::NONE,

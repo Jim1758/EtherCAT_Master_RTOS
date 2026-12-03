@@ -24,6 +24,8 @@ struct Piece
 };
 struct Summary { unsigned count=0U,samples=0U;double length=0.0,perimeter=0.0; };
 inline bool ValidMask(unsigned mask) noexcept {return mask>0U&&mask<=FullMask;}
+inline bool IsGrowingPolygon(unsigned mode) noexcept
+{return mode==12U||mode==13U||mode==16U||mode==22U||mode==23U||mode==26U;}
 inline bool SamePoint(const Point& a,const Point& b) noexcept {return a.x==b.x&&a.y==b.y;}
 inline double Distance(const Point& a,const Point& b) noexcept {return std::hypot(b.x-a.x,b.y-a.y);}
 inline unsigned Quadrant(const Point& p) noexcept
@@ -39,6 +41,7 @@ inline bool Allowed(unsigned mask,const Point& p) noexcept
 }
 inline Point CirclePoint(double angle) noexcept
 {
+    if(angle>2.0*Pi)angle-=2.0*Pi;
     if(angle==0.0||angle==2.0*Pi)return {1.0,0.0};
     if(angle==Pi*.5)return {0.0,1.0};
     if(angle==Pi)return {-1.0,0.0};
@@ -134,13 +137,13 @@ template<class Visitor> inline bool Visit(unsigned mode,unsigned sides,double k,
     const TourStart tour=StartOfTour(mode,sides,k,mask);
     if(NCG76Mode::CanonicalContourMode(mode)==11U){
         for(unsigned offset=0U;offset<4U;++offset){
-            unsigned q=(tour.edge+offset)%4U;
-            if(!(mask&(1U<<q)))continue;
-            const unsigned begin=q;
-            // Keep each arc in [0, 2*pi]. The two arcs meeting at the seam share
-            // the exact +U point, which all forward and reverse evaluators accept.
-            while(offset+1U<4U&&q+1U<4U&&(mask&(1U<<(q+1U)))){++offset;++q;}
-            Piece p{};p.startAngle=static_cast<double>(begin)*(Pi*.5);p.endAngle=static_cast<double>(q+1U)*(Pi*.5);
+            const unsigned begin=(tour.edge+offset)%4U;
+            if(!(mask&(1U<<begin)))continue;
+            unsigned end=begin+1U;
+            // An uninterrupted circular run can cross +U. Keep its angle
+            // increasing across that seam for braking, reverse and replay.
+            while(offset+1U<4U&&(mask&(1U<<(end%4U)))){++offset;++end;}
+            Piece p{};p.startAngle=static_cast<double>(begin)*(Pi*.5);p.endAngle=static_cast<double>(end)*(Pi*.5);
             p.begin=CirclePoint(p.startAngle);p.end=CirclePoint(p.endAngle);
             p.length=p.endAngle-p.startAngle;p.circle=p.perimeter=true;
             if(!boundary(p))return false;
@@ -159,6 +162,7 @@ template<class Visitor> inline bool Visit(unsigned mode,unsigned sides,double k,
             if(tx>0.0&&tx<1.0)cuts[n++]=tx;
             if(ty>0.0&&ty<1.0)cuts[n++]=ty;
             for(unsigned i=1U;i<n;++i)for(unsigned j=i;j>0U&&cuts[j]<cuts[j-1U];--j)std::swap(cuts[j],cuts[j-1U]);
+            Piece edgePiece{};
             for(unsigned i=1U;i<n;++i){
                 const double lo=cuts[i-1U],hi=cuts[i];if(!(hi>lo))continue;
                 const Point mid=Interpolate(a,b,lo+(hi-lo)*.5);
@@ -176,16 +180,29 @@ template<class Visitor> inline bool Visit(unsigned mode,unsigned sides,double k,
                 // A rotated cardinal endpoint can have a trig-sized residue;
                 // true zero-length clips are coalesced, never normalized.
                 if(p.length<=128.0*std::numeric_limits<double>::epsilon())continue;
-                if(!boundary(p))return false;
+                if(!NCG76Mode::HasFixedStraightSides(mode)&&!IsGrowingPolygon(mode)){
+                    if(!boundary(p))return false;
+                    continue;
+                }
+                // A quadrant line inside one selected side changes neither
+                // its fixed perimeter nor the quadratic traced while growing.
+                // The next authored corner starts a new edgePiece.
+                if(edgePiece.length>0.0&&SamePoint(edgePiece.end,p.begin)){
+                    edgePiece.end=p.end;edgePiece.length=Distance(edgePiece.begin,p.end);
+                }else{
+                    if(edgePiece.length>0.0&&!boundary(edgePiece))return false;
+                    edgePiece=p;
+                }
             }
+            if(edgePiece.length>0.0&&!boundary(edgePiece))return false;
         }
     }
     summary.perimeter=progress;
     return have&&summary.count>0U&&std::isfinite(progress)&&progress>0.0;
 }
-inline unsigned Subdivisions(const Piece& p,double perimeter) noexcept
+inline unsigned Subdivisions(unsigned mode,const Piece& p,double perimeter) noexcept
 {
-    if(!p.perimeter)return 1U;
+    if(!p.perimeter||NCG76Mode::HasFixedStraightSides(mode))return 1U;
     const double ratio=24.0*(p.length/perimeter);
     const double rounded=std::ceil(ratio-32.0*std::numeric_limits<double>::epsilon()*(std::max)(1.0,ratio));
     return rounded>0.0?static_cast<unsigned>(rounded):1U;
@@ -195,7 +212,7 @@ inline bool Describe(unsigned mode,unsigned sides,double k,unsigned mask,Summary
     Summary s{};if(!Visit(mode,sides,k,mask,[](const Piece&,unsigned) noexcept {return true;},s))return false;
     unsigned samples=0U;Summary check{};
     if(!Visit(mode,sides,k,mask,[&](const Piece& p,unsigned) noexcept {
-        samples+=Subdivisions(p,s.perimeter);return samples<=MaximumSamples;
+        samples+=Subdivisions(mode,p,s.perimeter);return samples<=MaximumSamples;
     },check))return false;
     s.samples=samples;summary=s;return true;
 }
@@ -220,7 +237,7 @@ inline bool SampleAtKnown(unsigned mode,unsigned sides,double k,unsigned mask,un
     point=Point{};progress=0.0;if(!std::isfinite(perimeter)||perimeter<=0.0||index>sampleCount)return false;
     bool found=false;unsigned current=0U;Summary check{};
     (void)Visit(mode,sides,k,mask,[&](const Piece& p,unsigned pieceIndex) noexcept {
-        const unsigned n=Subdivisions(p,perimeter);
+        const unsigned n=Subdivisions(mode,p,perimeter);
         if(index==0U&&pieceIndex==0U){point=p.begin;progress=0.0;found=true;return false;}
         if(index>current&&index<=current+n){
             const unsigned step=index-current;const double f=static_cast<double>(step)/static_cast<double>(n);
@@ -246,7 +263,7 @@ inline bool SampleAt(unsigned mode,unsigned sides,double k,unsigned mask,unsigne
     if(!Visit(mode,sides,k,mask,[](const Piece&,unsigned) noexcept {return true;},s))return false;
     bool found=false;unsigned current=0U;Summary check{};
     if(!Visit(mode,sides,k,mask,[&](const Piece& p,unsigned pieceIndex) noexcept {
-        const unsigned n=Subdivisions(p,s.perimeter);
+        const unsigned n=Subdivisions(mode,p,s.perimeter);
         if(index==0U&&pieceIndex==0U){point=p.begin;progress=0.0;found=true;}
         if(index>current&&index<=current+n){
             const unsigned step=index-current;const double f=static_cast<double>(step)/static_cast<double>(n);

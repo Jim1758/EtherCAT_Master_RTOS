@@ -2,12 +2,24 @@
 #include "NC_Types.h"
 #include "NCTranslationSnapshot.h"
 #include "G80Coordinates.h"
+#include "G80MeasureTypes.h"
+#include <array>
 #include <atomic>
 #include <vector>
 #include <string>
 
 class NCManager;
 struct AxisContext;
+struct G80MeasurementTableEdit {
+    enum class Target { None, WorkAngle, ReferenceWCS, ToolXYZ, ToolOrientation };
+    Target target = Target::None;
+    int rowCode = 0;
+    std::uint32_t fields = 0;
+    // Bits 0..2 select XYZ or IJK. ReferenceWCS takes the virtual native
+    // physical datum. ToolOrientation uses only element zero (degrees).
+    std::array<double,3U> values{};
+    double referenceDiameterMm = 0.0;
+};
 class CoordinateManager {
 public:
     CoordinateManager();
@@ -62,8 +74,25 @@ public:
         std::uint32_t authoredMask, int action, double lValue,
         NCTranslationSnapshot& candidate, G80::Point6& meanWCS,
         G80::Point6& desiredWCS) const noexcept;
+    bool PrepareG80OriginTransition(const G80::Point6& meanMCS,
+        std::uint32_t authoredMask, int action, const G80::Point6& requestedWCS,
+        NCTranslationSnapshot& candidate, G80::Point6& meanWCS,
+        G80::Point6& desiredWCS) const noexcept;
     bool CommitG80OriginTransition(const NCTranslationSnapshot& previous,
         const NCTranslationSnapshot& candidate) noexcept;
+    bool SetG213OriginPreview(const NCTranslationSnapshot& previous,
+        const NCTranslationSnapshot& candidate) noexcept;
+    void ClearG213OriginPreview() noexcept;
+    bool PrepareG80MeasurementTableEdit(const NCTranslationSnapshot& previous,
+        const G80Measure::Options& options, const G80Measure::Result& result,
+        G80MeasurementTableEdit& edit, NCTranslationSnapshot& candidate) const noexcept;
+    bool CommitG80MeasurementTableEdit(const NCTranslationSnapshot& previous,
+        const G80MeasurementTableEdit& edit, const NCTranslationSnapshot& candidate) noexcept;
+    bool SaveG80MeasurementTableEdit(const G80MeasurementTableEdit& edit);
+    bool ReadG80ReferenceDatum(const NCTranslationSnapshot& frame,
+        G80::Point6& datumMCS,double expectedDiameterMm) const noexcept;
+    bool ReadG80ElectrodeOrientation(int hCode,double& degrees) const noexcept;
+    bool ReadG80ElectrodeZBaseline(unsigned hCode, double& rawMm) const noexcept;
     // NC-only drained H selection; native geometry and fixed centres remain exact.
     bool PrepareToolLengthTransition(int normalizedMode, int normalizedH,
         NCTranslationSnapshot& candidate) const noexcept;
@@ -248,6 +277,7 @@ public:
 
     // 2. 獲取當前真實的工件座標 (WCS)
     void GetActualWCS(double* outWCS) const;
+    void GetActualDisplayWCS(double* outWCS) const;
     void GetWCSFromActualSample(const double* sampleMCS, const double* sampleUnwrapped, double* outWCS) const;
 
 
@@ -666,6 +696,9 @@ private:
     bool m_translationFrozen = false;
     bool m_translationResetBypass = false;
     NCTranslationSnapshot m_frozenTranslation{};
+    NCTranslationSnapshot m_g213OriginPreview{};
+    void GetWCSFromActualSample(const double* sampleMCS, const double* sampleUnwrapped,
+        double* outWCS, bool displayPreview) const;
     const NCManager* m_translationAxisSource = nullptr; // NC-thread startup/run source only.
     NCAxisIdentitySnapshot m_runAxisIdentity{}; // START identity; G162 remains modal until freeze.
 
@@ -678,9 +711,25 @@ private:
     // BASE52: validate all RAM rows before any file I/O, then verified backup
     // before touching the target. No rollback or automatic backup loading.
     bool m_toolOffsetSaveRetryRequired = false; // deliberately survives NC RESET
+    std::array<double,100U> m_persistedToolZ{};
+    std::size_t m_persistedToolZRows = 0U;
+    // Indexed by the same H number, but never interpreted as a rotary axis
+    // component of a G43/G44 tool offset.
+    std::vector<std::vector<double>> m_electrodeOrientation;
+    struct G80ReferenceWitness {
+        std::array<double,3U> rowOffset{}, datumMCS{};
+        double diameterMm = 0.0;
+        bool valid = false,prepared = false;
+    } m_g80ReferenceWitness;
+    void LoadG80ReferenceWitness();
+    bool SaveG80ReferenceWitness(bool valid);
+    bool PrepareG80MeasurementTableRow(const NCTranslationSnapshot& previous,
+        const G80MeasurementTableEdit& edit, std::array<double,8U>& row,
+        NCTranslationSnapshot& candidate) const noexcept;
     bool SaveTableToFile(const std::string& filename,
         const std::vector<std::vector<double>>& table, std::size_t expectedRows);
-    void LoadTableFromFile(const std::string& filename, std::vector<std::vector<double>>& table, int maxRows);
+    std::size_t LoadTableFromFile(const std::string& filename, std::vector<std::vector<double>>& table,
+        int maxRows,bool optional=false);
 
     // ==========================================================
 // Manual Frame State

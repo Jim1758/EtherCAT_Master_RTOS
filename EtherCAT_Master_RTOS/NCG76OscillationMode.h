@@ -14,6 +14,10 @@ inline bool ContourRetreatAllowed(double mode,bool physical) noexcept
 {
     return mode==0.0||mode==2.0||(physical&&(mode==3.0||mode==4.0));
 }
+inline bool BallRetreatAllowed(double mode) noexcept
+{
+    return mode==2.0||mode==3.0||mode==4.0;
+}
 enum class Family : std::uint8_t { Invalid, Taper, HoleExpansion, FixedRadius };
 enum class Shape : std::uint8_t { Invalid, Circle, Square, Diamond, Polygon };
 struct Definition
@@ -43,12 +47,20 @@ inline bool IsVectorLiteral(double literal) noexcept
     std::uint32_t mode = 0U;
     return TryModeFromLiteral(literal, mode) && IsVector(mode);
 }
+inline bool IsBallRadialLiteral(double mode) noexcept
+{return mode==52.0||mode==54.0;}
+inline bool IsBallSpiralLiteral(double mode) noexcept
+{return mode==51.0||mode==53.0;}
+inline bool IsBallScanLiteral(double mode) noexcept
+{return IsBallSpiralLiteral(mode)||IsBallRadialLiteral(mode);}
 inline bool IsHoleExpansion(std::uint32_t modeP) noexcept
 { return modeP>=21U&&modeP<=27U; }
 inline bool IsImplementedFixedRadius(std::uint32_t modeP) noexcept
 { return modeP>=1U&&modeP<=7U; }
 inline bool IsFixedRadius(std::uint32_t modeP) noexcept
 { return IsImplementedFixedRadius(modeP); }
+inline bool HasFixedStraightSides(std::uint32_t modeP) noexcept
+{ return modeP==2U||modeP==3U||modeP==6U; }
 inline bool IsTaper(std::uint32_t modeP) noexcept
 { return modeP>=11U&&modeP<=17U; }
 inline bool IsPolygon(std::uint32_t modeP) noexcept

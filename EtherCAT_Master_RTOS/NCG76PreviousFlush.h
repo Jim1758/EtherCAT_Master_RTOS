@@ -6,7 +6,7 @@ namespace NCG76SphereCycle
 {
 inline bool Cycle::PreviousFlushTotal(const NCG76SphereRuntimeGeometry::Geometry& g,double& total) const noexcept
 {
-    if(NCG76OrbitContour::IsRadial(g))
+    if(NCG76SphereRetreat::UsesRadialClearance(g))
         return EDM384Axes::LinearDistance(g.frame.translation.axisIdentity,g.startMCS,g.endMCS,total);
     return RecoveryTotal(g,total);
 }
@@ -17,7 +17,7 @@ inline bool Cycle::PreviousFlushPoint(const NCG76SphereRuntimeGeometry::Geometry
     if(!PreviousFlushTotal(g,total)||!std::isfinite(station)||station<0.0||station>total)return false;
     if(station==0.0){point=g.startMCS;return true;}
     if(station==total){point=g.endMCS;return true;}
-    if(NCG76OrbitContour::IsRadial(g)){
+    if(NCG76SphereRetreat::UsesRadialClearance(g)){
         point=NCG76OrbitContour::Radial::Center(g,station/total);
         return Detail::Finite(point);
     }
@@ -25,12 +25,12 @@ inline bool Cycle::PreviousFlushPoint(const NCG76SphereRuntimeGeometry::Geometry
     return NCG76SphereRetreat::Locate(g,station,true,span)&&
         NCG76SphereRetreat::Evaluate(g,span,NCG76SphereRetreat::Fraction(span,station),point,center);
 }
-inline double Cycle::PlanPreviousFlush(double requested,double local,PreviousFlushState& plan) const noexcept
+inline double Cycle::PlanPreviousFlush(double requested,double local,PreviousFlushState& plan,bool allowLocalPartial) const noexcept
 {
     plan=PreviousFlushState{};
     if(!Detail::Positive(requested)||!std::isfinite(local)||local<0.0)return 0.0;
     const bool physical=request_.physicalZManual&&request_.retreatMode==2U;
-    const bool partial=physical||request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||
+    const bool partial=allowLocalPartial||physical||LayeredSphereWash()||NCG76OrbitContour::IsBallRadial(request_.geometry)||request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||
         (!feedback_.gapHistoryActive&&NCG76OrbitContour::IsZeroDepthExpansion(request_.geometry));
     plan.localDistance=RetainedFlushHeight(request_.geometry,local,requested,partial);
     if(plan.localDistance==requested||!physical||finish_.forcedFlush)return plan.localDistance;
@@ -111,7 +111,7 @@ inline bool Cycle::DrivePreviousFlush(bool returning) noexcept
         if(p.station!=limit){
             const Phase role=returning?Phase::FlushPathReturn:Phase::FlushPathRetreat;
             p.start=p.station;
-            if(NCG76OrbitContour::IsRadial(g)){
+            if(NCG76SphereRetreat::UsesRadialClearance(g)){
                 p.end=limit;Point8 endpoint{};
                 if(!PreviousFlushPoint(g,limit,endpoint)){Fail(Fault::FlushPathEndpoint);return false;}
                 return StartFlushLine(endpoint,role);

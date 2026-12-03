@@ -4,7 +4,7 @@
 // They are validated by reconstructing geometry from the frozen source.
 inline bool IsRadial(const Geometry& g) noexcept
 {
-    return g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour && NCG76Mode::IsVector(g.orbit.contourMode);
+    return g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour && (NCG76Mode::IsVector(g.orbit.contourMode)||IsBallRadial(g));
 }
 inline unsigned RadialDirectionCount(const Geometry& g) noexcept
 {
@@ -14,7 +14,7 @@ inline unsigned RadialDirectionCount(const Geometry& g) noexcept
 namespace Radial
 {
 inline unsigned DirectionSlots(const Geometry& g) noexcept
-{ return NCG76Mode::IsPolygon(g.orbit.contourMode)?g.orbit.source.polygonSides:4U; }
+{ return (IsBallRadial(g)||NCG76Mode::IsPolygon(g.orbit.contourMode))?g.orbit.source.polygonSides:4U; }
 inline bool Taper(const Geometry& g) noexcept { return NCG76Mode::IsTaper(g.orbit.contourMode); }
 inline double Lead(const Geometry& g) noexcept
 { return Taper(g)&&g.orbit.taperMode==1U?g.orbit.source.TaperLeadFraction():0.0; }
@@ -80,6 +80,7 @@ inline bool UnitOffset(const Geometry& g,unsigned spoke,double& x,double& y) noe
 }
 inline bool Tip(const Geometry& g,unsigned ordinal,Point8& p) noexcept
 {
+    if(IsBallRadial(g))return BallRadial::Tip(g,ordinal,p);
     unsigned spoke=0U;
     double x=0.0,y=0.0;
     if(!PhysicalSpoke(g,ordinal,spoke)||!UnitOffset(g,spoke,x,y))return false;
@@ -111,6 +112,7 @@ inline bool FinishVertex(const Geometry& g,unsigned vertex,Point8& p) noexcept
 {
     const unsigned n=RadialDirectionCount(g);
     if(!n||vertex>2U*n)return false;
+    if(IsBallRadial(g)){p=g.endMCS;return !(vertex%2U)||BallRadial::Tip(g,vertex/2U,p);}
     if(Taper(g)){
         if(!(vertex%2U)){p=Center(g,Lead(g));return true;}
         p=g.endMCS;return Tip(g,vertex/2U,p);
@@ -161,6 +163,7 @@ inline bool RadialFinishStroke(const Geometry& g,unsigned index,unsigned& spoke,
 {
     const unsigned n=RadialDirectionCount(g);
     if(!n||index>=2U*n)return false;
+    if(IsBallRadial(g))return BallRadial::Stroke(g,true,index,spoke,outward);
     if(Radial::Taper(g)){
         outward=(index%2U)==0U;
         return Radial::PhysicalSpoke(g,index/2U,spoke);

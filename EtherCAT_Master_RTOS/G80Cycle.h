@@ -1,5 +1,8 @@
 #pragma once
 #include "G80Config.h"
+#include "G80GrooveOptions.h"
+#include "G80MeasureTypes.h"
+#include "G213Types.h"
 #include <array>
 #include <cstdint>
 
@@ -44,6 +47,11 @@ struct Request
     // into the G80 parent, its ramps use the frozen G80 times for the cycle.
     Point6 rapidVelocityNative{};     // native units / second, moving axes > 0
     int sourceLine=0; // Authored NC line used only for fault reporting.
+    bool positioningOnly = false; // Protected exact stop at approachEndMCS without a seek.
+    bool guardRetreatRecontact = false; // For a groove probe returning between two walls.
+    G80Groove::Options groove{};
+    G80Measure::Options measure{};
+    G213::Options spark{};
 };
 struct Input
 {
@@ -79,6 +87,9 @@ struct Feedback
     Point6 meanAbsDeviation{}, maxDeviation{}, spread{};
     double linearMeanError = 0.0, rotaryMeanError = 0.0;
     double linearMaxDeviation = 0.0, rotaryMaxDeviation = 0.0;
+    Point6 grooveNegativeTouchMCS{}, groovePositiveTouchMCS{};
+    double grooveWidthMm = 0.0, grooveBallDiameterMm = 0.0;
+    bool grooveMeasured = false, grooveIndexed = false;
 };
 
 // Single-session, fixed-storage, no allocation, logging, IO, or wall clock calls.
@@ -129,6 +140,6 @@ private:
     std::uint32_t lowCount_ = 0, releaseCount_ = 0;
     bool initialized_ = false, fastSeek_ = false, finalRetreat_ = false;
     bool settleStarted_ = false, touchStored_ = false, seekTravelBound_ = false;
-    bool holdBraking_ = false;
+    bool holdBraking_ = false, retreatReleased_ = false;
 };
 }

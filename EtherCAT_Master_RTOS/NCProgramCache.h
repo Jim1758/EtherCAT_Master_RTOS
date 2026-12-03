@@ -66,6 +66,7 @@ struct NCProgramCacheLine
     NCExecutionRangeMarker rangeMarker{};
     bool physicalControl = false;
     int firstNonMarkerPC = -1;
+    int firstSingleG76CandidatePC = -1;
     int sourceLineNumber = 0;
 };
 
@@ -120,6 +121,13 @@ public:
     {
         const auto* row = TryGetLine(pc);
         return row ? row->firstNonMarkerPC : pc;
+    }
+
+    // One-block G76 lookahead across non-executing comments and passive markers.
+    int FirstSingleG76CandidatePC(int pc) const noexcept
+    {
+        const auto* row = TryGetLine(pc);
+        return row ? row->firstSingleG76CandidatePC : pc;
     }
 
     bool TryFindSequence(

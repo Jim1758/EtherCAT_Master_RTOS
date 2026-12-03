@@ -12,7 +12,7 @@ constexpr char CountAddress='L';
 constexpr std::uint32_t DefaultPasses=1U,MaximumPasses=99U;
 constexpr std::uint32_t PercentScale=1000000U,MinimumPercentScaled=10000000U,MaximumPercentScaled=100000000U;
 inline bool SupportedMode(double p) noexcept
-{return p==50.0||p==51.0||NCMachiningTimePolicy::TimedContourMode(p);}
+{return p==50.0||NCG76Mode::IsBallScanLiteral(p)||NCMachiningTimePolicy::TimedContourMode(p);}
 inline bool Polygon(double p) noexcept {return NCMachiningTimePolicy::PolygonMode(p);}
 inline bool Requests(const NCBlock& block) noexcept
 {

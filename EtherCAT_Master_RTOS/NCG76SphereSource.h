@@ -29,6 +29,9 @@
 namespace NCG76SphereSource
 {
 constexpr unsigned ModeP = 50U;
+constexpr unsigned SphericalSpiralMode = 51U;
+inline bool IsSphericalSpiral(const NCBlock& block) noexcept
+{return block.has('P')&&block.val('P')==static_cast<double>(SphericalSpiralMode);}
 
 enum class Status : unsigned char
 {
@@ -130,7 +133,7 @@ inline bool AllowedAddress(char word) noexcept
 {
     return word == 'N' || word == 'P' || word == 'R' || word == 'K' ||
         word == 'F' || word == 'B' || word == 'X' || word == 'Y' || word == 'Z' || word == 'J' ||
-        word == 'L' || word == NCMachiningTimePolicy::TotalAddress || word == NCMachiningTimePolicy::AdditionalAddress;
+        word == 'L' || word == 'A' || word == NCMachiningTimePolicy::TotalAddress || word == NCMachiningTimePolicy::AdditionalAddress;
 }
 }
 
@@ -165,10 +168,15 @@ inline Status Decode(const NCParsedBlock& parsed, const ModalB& inherited, Words
     if (!NCPreparedBlockQueueShadow::TryBuildLiteralBlock(parsed, literal) ||
         !Detail::ExactG76(parsed.gExpressions[0])) return Status::NonLiteral;
     if (!literal.hasG || literal.gCode != 76 || literal.gCodes[0] != 76 ||
-        !literal.has('P') || literal.val('P') != static_cast<double>(ModeP) ||
+        !literal.has('P') || (literal.val('P') != static_cast<double>(ModeP) && !IsSphericalSpiral(literal)) ||
         !literal.has('R') || !literal.has('K') ||
         !(literal.has('X') || literal.has('Y') || literal.has('Z')))
         return Status::UnsupportedBlock;
+    const bool spiral=IsSphericalSpiral(literal);
+    const double capAngle=literal.has('A')?literal.val('A'):90.0;
+    if((!spiral&&literal.has('A'))||(spiral&&(!(capAngle>0.0&&capAngle<=90.0)||
+       literal.has('J'))))return Status::InvalidProcessOption;
+    if(spiral&&literal.has('B')&&literal.val('B')!=2.0)return Status::InvalidProcessOption;
     std::uint32_t inspectionRounds=0U;
     if(!NCOrbitCompletionPolicy::Decode(parsed,literal,inspectionRounds,physicalGap))return Status::InvalidProcessOption;
     NCMachiningTime::Config timing{};
@@ -198,6 +206,7 @@ inline Status Decode(const NCParsedBlock& parsed, const ModalB& inherited, Words
     candidate.explicitB = literal.has('B');
     candidate.inheritedB = !candidate.explicitB;
     candidate.requestedB = candidate.explicitB ? static_cast<unsigned>(literal.val('B')) : frozenModal.value;
+    if(spiral&&candidate.requestedB!=2U)return Status::InvalidProcessOption;
     if (candidate.inheritedB) candidate.inheritedBSource = frozenModal;
     candidate.valid = true;
     output = candidate;
@@ -225,6 +234,9 @@ inline Status Build(const NCParsedBlock& parsed, const NCTranslationSnapshot& sn
     Words words{};
     const Status sourceStatus = Decode(parsed, frozenModal, words, physicalGap);
     if (sourceStatus != Status::Ok) return sourceStatus;
+    // This preparation builds the P50 layer descriptor. P51 uses Decode and
+    // its own native spherical trajectory.
+    if(IsSphericalSpiral(words.authored))return Status::UnsupportedBlock;
     if (words.inheritedB && frozenModal.current.run != frozenSnapshot.runToken)
         return Status::UnresolvedModalB;
     if (frozenSnapshot.unitsMode != 21) return Status::UnsupportedUnits;

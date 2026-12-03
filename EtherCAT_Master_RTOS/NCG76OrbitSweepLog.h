@@ -78,12 +78,17 @@ void Write(const SweepDiagnostic& s,std::uint64_t previousSequence,Print print,c
         s.qualifiedPasses,s.requiredPasses,s.retryLimit,s.circles,missed,s.atPerimeter?"PERIMETER":"ENDPOINT",
         s.physicalVoltageRule?"GAP_ABOVE_E9":"SIGNED_DEMAND_TRACKING",threshold,
         static_cast<unsigned long long>(s.lagObservedTicks));
+    if(s.sphericalZones){
+        print("event=P51_ZONE_RESULT session=%llu sweep=%llu innerPct=%.2f middlePct=%.2f outerPct=%.2f rimPct=%.2f minimumPct=%.6f targetPct=%.6f rule=LOWEST_ZONE\n",
+            session,sweep,s.regionHundredthPercent[0]/100.0,s.regionHundredthPercent[1]/100.0,
+            s.regionHundredthPercent[2]/100.0,s.regionHundredthPercent[3]/100.0,score,target);
+    }
     if(s.radialVisited){
-        for(unsigned spoke=0U;spoke<s.radialHundredthPercent.size();++spoke){
+        for(unsigned spoke=0U;spoke<s.regionHundredthPercent.size();++spoke){
             const unsigned bit=1U<<spoke;
             if(s.radialVisited&bit)print("event=RADIAL_SPOKE_RESULT session=%llu sweep=%llu spoke=%u result=%s percent=%.2f target=%.6f criterion=FIRST_OUTBOUND_LENGTH\n",
                 session,sweep,spoke+1U,(s.radialFailed&bit)?"FAIL":"PASS",
-                s.radialHundredthPercent[spoke]/100.0,target);
+                s.regionHundredthPercent[spoke]/100.0,target);
         }
     }
     const double width=(s.fullCircle?360.0:100.0)/BinCount;

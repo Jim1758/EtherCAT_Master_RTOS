@@ -342,7 +342,7 @@ inline bool CaptureDeepFlush(const EDMRecipe::Controller& controller,const EDMRe
     double height=0.0;
     if(!NCG76SphereDeepFlush::ResolveScaledHeight(static_cast<std::uint64_t>(out.values[1]),
         static_cast<std::uint64_t>(out.deepFlushValues[1]),
-        NCG76SphereGapProcess::MaximumResolvedFlushHeightScaled(out.config),height)){
+        NCG76SphereGapProcess::MaximumResolvedFlushHeightScaled(out.config),height,out.config.physicalZManual)){
         out.deepFlushReason=DeepFlushReason::InvalidField;out.deepFlushError=EDM58::BindingError::EngineeringRange;
         out.deepFlushFailedFieldId=out.deepFlushFields[1];return false;
     }

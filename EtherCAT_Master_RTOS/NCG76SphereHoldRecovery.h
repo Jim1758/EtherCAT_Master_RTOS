@@ -6,6 +6,10 @@ namespace NCG76SphereCycle
 inline bool Cycle::RecoveryTotal(const NCG76SphereCycle::Geometry& g,double& total) const noexcept
 {
     NCG76SphereRetreat::Span span{};
+    if(g.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral){
+        if(!NCG76SphereRetreat::GetSpan(g,NCG76SphereRetreat::Stage::ReturnCenter,0U,span))return false;
+        total=span.end;return true;
+    }
     if(g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)return NCG76SphereRetreat::ContourTotal(g,total);
     const bool sphere=g.kind==NCG76SphereRuntimeGeometry::Kind::Sphere;
     if(!NCG76SphereRetreat::GetSpan(g,sphere?NCG76SphereRetreat::Stage::AdvanceCenter:
@@ -186,6 +190,7 @@ inline bool Cycle::AdmitsAuxiliaryReplayOutput(unsigned axis,double* nativeError
     const auto& r=recovery_;
     const NCG76SphereCycle::Geometry* history=nullptr;
     bool atRetreatAnchor=false;
+    const Leg* sourceLeg=&leg_;
     if(r.active&&r.captured&&r.history&&r.ordinal>=r.targetOrdinal&&r.ordinal<r.historyCount){
         const auto& parent=r.history[r.ordinal];
         if(r.evaluationGeometry==&parent)history=&parent;
@@ -198,6 +203,17 @@ inline bool Cycle::AdmitsAuxiliaryReplayOutput(unsigned axis,double* nativeError
                stage==S::JogSettle||stage==S::JogReturn){history=&parent;atRetreatAnchor=true;}
         }
     }
+    // A timed wash may borrow a completed parent with a different C/U/V
+    // posture. Only its actual leg, or its verified parked HOLD point, owns it.
+    if(!history){
+        const auto* borrowed=BorrowedFlushGeometry();
+        if(borrowed&&(!r.active||!r.captured||r.evaluationGeometry==borrowed))history=borrowed;
+        else if(borrowed&&r.active&&r.captured&&feedback_.holdRoute==HoldRoute::CapturedPoint&&
+                output_.commandMCS[axis]==r.processPoint[axis]&&
+                output_.velocityNative[axis]==0.0&&output_.accelerationNative[axis]==0.0){
+            history=borrowed;sourceLeg=&r.sourceLeg;
+        }
+    }
     if(!history&&previousPrimitiveLegActive_&&feedback_.gapHistoryActive&&
        (!r.evaluationGeometry||r.evaluationGeometry==&previousPrimitive_))history=&previousPrimitive_;
     if(!history)return false;
@@ -208,16 +224,16 @@ inline bool Cycle::AdmitsAuxiliaryReplayOutput(unsigned axis,double* nativeError
     if(atRetreatAnchor||history->startMCS[axis]==history->endMCS[axis]){
         if(position!=history->startMCS[axis]||velocity!=0.0||acceleration!=0.0)return false;
     }else{
-        if(history->kind!=NCG76SphereRuntimeGeometry::Kind::Line||leg_.circle||
-           !Detail::Positive(leg_.length)||!std::isfinite(leg_.position)||
-           leg_.position<0.0||leg_.position>leg_.length)return false;
+        if(history->kind!=NCG76SphereRuntimeGeometry::Kind::Line||sourceLeg->circle||
+           !Detail::Positive(sourceLeg->length)||!std::isfinite(sourceLeg->position)||
+           sourceLeg->position<0.0||sourceLeg->position>sourceLeg->length)return false;
         const double low=history->boundsMinMCS[axis], high=history->boundsMaxMCS[axis];
-        if(leg_.start[axis]<low-bound||leg_.start[axis]>high+bound||
-           leg_.end[axis]<low-bound||leg_.end[axis]>high+bound)return false;
-        const double ratio=(leg_.end[axis]-leg_.start[axis])/leg_.length;
-        const double expected=leg_.position==0.0?leg_.start[axis]:leg_.position==leg_.length?
-            leg_.end[axis]:leg_.start[axis]+leg_.position*ratio;
-        if(position!=expected||velocity!=ratio*leg_.speed||acceleration!=ratio*leg_.accelerationNow)return false;
+        if(sourceLeg->start[axis]<low-bound||sourceLeg->start[axis]>high+bound||
+           sourceLeg->end[axis]<low-bound||sourceLeg->end[axis]>high+bound)return false;
+        const double ratio=(sourceLeg->end[axis]-sourceLeg->start[axis])/sourceLeg->length;
+        const double expected=sourceLeg->position==0.0?sourceLeg->start[axis]:sourceLeg->position==sourceLeg->length?
+            sourceLeg->end[axis]:sourceLeg->start[axis]+sourceLeg->position*ratio;
+        if(position!=expected||velocity!=ratio*sourceLeg->speed||acceleration!=ratio*sourceLeg->accelerationNow)return false;
     }
     if(nativeError)*nativeError=bound;
     return true;
@@ -301,18 +317,29 @@ inline bool Cycle::StartRecoveryPath(const NCG76SphereCycle::Geometry& g,double 
     if(fromStation==toStation)return false;
     recovery_.trackingWaitSeconds=0.0;
     const bool reverse=toStation<fromStation;
+    // Borrowed radial blocks retain only the centerline. Their old spokes
+    // are outside this issued wash and cannot become a HOLD/START shortcut.
+    if(recovery_.borrowedFlushSource&&NCG76OrbitContour::IsRadial(g)){
+        Point8 end{};
+        if(!PreviousFlushPoint(g,toStation,end)){Fail(Fault::Numeric);return false;}
+        if(returning&&recovery_.ordinal==recovery_.sourceOrdinal&&toStation==recovery_.nominalStation)
+            end=recovery_.processPoint;
+        recovery_.legStartStation=fromStation;recovery_.legEndStation=toStation;
+        const bool ok=StartRecoveryLine(end,returning);recovery_.evaluationGeometry=&g;return ok;
+    }
     Span span{};if(!Locate(g,fromStation,reverse,span)){Fail(Fault::Numeric);return false;}
     const double finish=reverse?(std::max)(toStation,span.start):(std::min)(toStation,span.end);
     const double from=Fraction(span,fromStation),to=Fraction(span,finish);
     Point8 end{},center{};
     if(!Evaluate(g,span,to,end,center)||!(reverse?finish<fromStation:finish>fromStation)){Fail(Fault::Numeric);return false;}
-    if(recovery_.stage==RecoveryStage::Forward&&recovery_.ordinal==recovery_.historyCount&&finish==recovery_.nominalStation)
+    if(recovery_.stage==RecoveryStage::Forward&&recovery_.ordinal==recovery_.sourceOrdinal&&finish==recovery_.nominalStation)
         end=recovery_.nominalAnchor;
     if(recovery_.stage==RecoveryStage::BridgeOutPath&&finish==recovery_.bridgeEndStation)end=recovery_.nominalAnchor;
     if(recovery_.stage==RecoveryStage::BridgeInPath&&finish==recovery_.bridgeStartStation)end=recovery_.processPoint;
     recovery_.legStartStation=fromStation;recovery_.legEndStation=finish;
     double angleStart=0.0,angleEnd=0.0,radius=0.0;unsigned circleLayer=0U;
-    const bool spiral=span.stage==Stage::ContourNominal&&NCG76OrbitContour::IsSpiralLeg(g,span.layer);
+    double curveFrom=0.0,curveTo=0.0;
+    const bool spiral=ContinuousCurveRange(g,span,from,to,curveFrom,curveTo);
     if(!spiral&&!ArcParameters(g,span,angleStart,angleEnd,radius,circleLayer)){
         const bool ok=StartRecoveryLine(end,returning);recovery_.evaluationGeometry=&g;return ok;
     }
@@ -322,7 +349,7 @@ inline bool Cycle::StartRecoveryPath(const NCG76SphereCycle::Geometry& g,double 
     const double dec=returning?c.resumeDecelSeconds:c.retreatDecelSeconds;
     Leg next{};
     if(spiral){
-        if(!InitializeGrowth(next,g,from,to,end)){Fail(Fault::Numeric);return false;}
+        if(!InitializeGrowth(next,g,curveFrom,curveTo,end)){Fail(Fault::Numeric);return false;}
     }else{
         next.circle=true;next.circleLayer=circleLayer;next.boundaryPiece=span.pieceIndex;
         next.start=output_.commandMCS;next.end=end;next.center=center;
@@ -338,7 +365,8 @@ inline bool Cycle::StartRecoveryPath(const NCG76SphereCycle::Geometry& g,double 
     }
     double curvatureSpeed=0.0;
     if(spiral){
-        const double curvature=NCG76OrbitContour::SpiralCurvatureBound(g);
+        const double curvature=g.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral?
+            NCG76P51::CurvatureBound(g.sphericalSpiral):NCG76OrbitContour::SpiralCurvatureBound(g);
         if(!Detail::Positive(curvature)){Fail(Fault::Numeric);return false;}
         curvatureSpeed=std::sqrt(budget)/std::sqrt(curvature);
     }else curvatureSpeed=std::sqrt(budget)*std::sqrt(radius);
@@ -362,6 +390,7 @@ inline bool Cycle::BeginRecoveryHold(const Input& input) noexcept
           feedback_.phase==Phase::TimedReturnCenter))))return false;
     feedback_.holdRoute=HoldRoute::Unselected;
     recovery_.active=true;recovery_.captured=false;recovery_.stage=RecoveryStage::Capture;
+    recovery_.sourceOrdinal=recovery_.historyCount;recovery_.borrowedFlushSource=false;
     recovery_.rewindToHeldAnchor=false;
     recovery_.sourcePhase=feedback_.phase;recovery_.sourceAction=settleAction_;
     recovery_.sourceFeedback=feedback_;recovery_.inspectionCount=0U;
@@ -721,7 +750,7 @@ inline bool Cycle::CaptureRecoveryStop(const Input& input) noexcept
 {
     using S=RecoveryStage;
     const auto sourcePhase=recovery_.sourcePhase;
-    if(feedback_.flushCheckpointSaved&&EffectiveFlushRouteMode()==2U&&
+    if(!BorrowedFlushGeometry()&&feedback_.flushCheckpointSaved&&EffectiveFlushRouteMode()==2U&&
        (sourcePhase==Phase::FlushPathRetreat||sourcePhase==Phase::FlushPathReturn)){
         feedback_.flushPathStationMm=leg_.position==leg_.length?flushPathLegEnd_:
             flushPathLegStart_+(flushPathLegEnd_-flushPathLegStart_)*(leg_.length==0.0?1.0:leg_.position/leg_.length);
@@ -730,6 +759,34 @@ inline bool Cycle::CaptureRecoveryStop(const Input& input) noexcept
     recovery_.sourceLeg=leg_;recovery_.sourceFeedback=feedback_;recovery_.sourceFeedback.phase=sourcePhase;
     recovery_.processPoint=output_.commandMCS;recovery_.nominalAnchor=output_.commandMCS;
     recovery_.bridgeGeometry=nullptr;recovery_.bridgeCount=1U;recovery_.bridgePoints[0]=output_.commandMCS;
+    if(const auto* borrowed=BorrowedFlushGeometry()){
+        // This leg is already on a previous parent's issued clearance path.
+        // Its ordinal and local station survive a full HOLD/START cycle.
+        if(!feedback_.flushActive||!feedback_.flushCheckpointSaved||!Detail::Positive(leg_.length)||
+           leg_.speed!=0.0||!std::isfinite(leg_.position)||leg_.position<0.0||leg_.position>leg_.length||
+           previousFlush_.ordinal>=recovery_.historyCount||&RecoveryGeometry(previousFlush_.ordinal)!=borrowed)
+        {Fail(Fault::HoldCapture);return false;}
+        const double fraction=leg_.position/leg_.length;
+        const double station=leg_.position==leg_.length?previousFlush_.end:
+            previousFlush_.start+(previousFlush_.end-previousFlush_.start)*fraction;
+        Point8 mapped{};
+        if(!PreviousFlushPoint(*borrowed,station,mapped)){Fail(Fault::HoldCapture);return false;}
+        for(unsigned axis=0U;axis<8U;++axis){
+            const double bound=axis<6U?NCG76SphereRuntimeGeometry::NativeAxisErrorBound(*borrowed,axis):0.0;
+            if(!std::isfinite(bound)||std::fabs(mapped[axis]-output_.commandMCS[axis])>
+                bound+(axis<3U?borrowed->arithmeticErrorBoundMm:0.0)){Fail(Fault::HoldCapture);return false;}
+        }
+        recovery_.borrowedFlushSource=true;recovery_.sourceOrdinal=previousFlush_.ordinal;
+        recovery_.nominalStation=station;recovery_.retreatAnchor=recovery_.processPoint;
+        feedback_.holdRoute=HoldRoute::CapturedPoint;
+        if(!machiningTime_.totalExpired&&recovery_.retreatConfigured&&recovery_.targetOrdinal<=recovery_.sourceOrdinal){
+            recovery_.retreatAnchor=RecoveryGeometry(recovery_.targetOrdinal).startMCS;
+            feedback_.holdRoute=HoldRoute::RetainedProcessPath;
+        }
+        recovery_.captured=true;recovery_.brakingCapture=false;recovery_.stage=S::Capture;
+        StartSettle(Phase::RecoverySettle,SettleAction::RecoveryContinue,input);
+        return !output_.faulted;
+    }
     if(IsPhysicalOrbit(request_)){
         PreparePhysicalOrbitHoldRoute();
         recovery_.captured=true;recovery_.brakingCapture=false;recovery_.stage=S::Capture;
@@ -793,7 +850,7 @@ inline bool Cycle::CaptureRecoveryStop(const Input& input) noexcept
             recovery_.bridgePoints[recovery_.bridgeCount++]=recovery_.nominalAnchor;
     }
     recovery_.captured=true;recovery_.brakingCapture=false;
-    recovery_.ordinal=recovery_.historyCount;recovery_.pathStation=recovery_.nominalStation;
+    recovery_.ordinal=recovery_.sourceOrdinal;recovery_.pathStation=recovery_.nominalStation;
     recovery_.retreatAnchor=RecoveryGeometry(recovery_.targetOrdinal).startMCS;
     recovery_.stage=S::Capture;StartSettle(Phase::RecoverySettle,SettleAction::RecoveryContinue,input);return !output_.faulted;
 }
@@ -803,8 +860,8 @@ inline void Cycle::DriveRecoveryPath(const Input& input,bool returning) noexcept
     // Zero-length parents remain counted, but require no invented physical leg.
     for(unsigned hops=0U;hops<17U;++hops){
         const auto& g=RecoveryGeometry(recovery_.ordinal);double total=0.0;
-        if(!RecoveryTotal(g,total)){Fail(Fault::Numeric);return;}
-        const double target=returning&&recovery_.ordinal==recovery_.historyCount?recovery_.nominalStation:returning?total:0.0;
+        if(!(recovery_.borrowedFlushSource?PreviousFlushTotal(g,total):RecoveryTotal(g,total))){Fail(Fault::Numeric);return;}
+        const double target=returning&&recovery_.ordinal==recovery_.sourceOrdinal?recovery_.nominalStation:returning?total:0.0;
         if(recovery_.pathStation!=target){
             (void)StartRecoveryPath(g,recovery_.pathStation,target,returning);return;
         }
@@ -816,9 +873,11 @@ inline void Cycle::DriveRecoveryPath(const Input& input,bool returning) noexcept
                 feedback_.phase=Phase::HeldAtStart;heldStartFloor_=input.startSequence;RefreshOutput();return;
             }
             --recovery_.ordinal;
-            if(!RecoveryTotal(RecoveryGeometry(recovery_.ordinal),recovery_.pathStation)){Fail(Fault::Numeric);return;}
+            const auto& previous=RecoveryGeometry(recovery_.ordinal);
+            if(!(recovery_.borrowedFlushSource?PreviousFlushTotal(previous,recovery_.pathStation):
+                RecoveryTotal(previous,recovery_.pathStation))){Fail(Fault::Numeric);return;}
         }else{
-            if(recovery_.ordinal==recovery_.historyCount){
+            if(recovery_.ordinal==recovery_.sourceOrdinal){
                 if(recovery_.bridgeGeometry&&recovery_.bridgeStartStation!=recovery_.bridgeEndStation){
                     recovery_.stage=S::BridgeInPath;recovery_.pathStation=recovery_.bridgeEndStation;
                     (void)StartRecoveryPath(*recovery_.bridgeGeometry,recovery_.pathStation,recovery_.bridgeStartStation,true);return;
@@ -890,14 +949,15 @@ inline bool Cycle::RewindRecoveryReturn(const Input& input) noexcept
        !std::isfinite(leg_.position)||leg_.position<0.0||leg_.position>leg_.length)return false;
     const auto& g=RecoveryGeometry(recovery_.ordinal);
     const double from=recovery_.legStartStation,to=recovery_.legEndStation;
+    const bool radialAxis=recovery_.borrowedFlushSource&&NCG76OrbitContour::IsRadial(g);
     Span span{};
-    if(recovery_.evaluationGeometry!=&g||!std::isfinite(from)||!std::isfinite(to)||
-       !(from<to)||!Locate(g,from,false,span)||to>span.end)return false;
+    if(recovery_.evaluationGeometry!=&g||!std::isfinite(from)||!std::isfinite(to)||!(from<to)||
+       (!radialAxis&&(!Locate(g,from,false,span)||to>span.end)))return false;
     const double stopped=leg_.position==leg_.length?to:from+(to-from)*(leg_.position/leg_.length);
     if(!std::isfinite(stopped)||stopped<from||stopped>to||
        (stopped==from&&point!=leg_.start)||(stopped==to&&point!=leg_.end))return false;
     Point8 mapped{},center{};
-    if(!Evaluate(g,span,Fraction(span,stopped),mapped,center))return false;
+    if(!(radialAxis?PreviousFlushPoint(g,stopped,mapped):Evaluate(g,span,Fraction(span,stopped),mapped,center)))return false;
     Point3 error{};
     for(unsigned axis=0U;axis<3U;++axis)error[axis]=mapped[axis]-point[axis];
     if(!Detail::Finite(error)||Detail::Norm(error)>g.arithmeticErrorBoundMm)return false;
@@ -925,18 +985,18 @@ inline void Cycle::ContinueRecovery(const Input& input) noexcept
             recovery_.stage=S::BridgeOutLines;recovery_.bridgeIndex=1U;
             (void)StartRecoveryLine(recovery_.bridgePoints[1U],false);return;
         }
-        recovery_.stage=S::Retreat;recovery_.ordinal=recovery_.historyCount;recovery_.pathStation=recovery_.nominalStation;
+        recovery_.stage=S::Retreat;recovery_.ordinal=recovery_.sourceOrdinal;recovery_.pathStation=recovery_.nominalStation;
         DriveRecoveryPath(input,false);return;
     case S::BridgeOutPath:
         recovery_.pathStation=recovery_.legEndStation;
         if(recovery_.pathStation!=recovery_.bridgeEndStation){
             (void)StartRecoveryPath(*recovery_.bridgeGeometry,recovery_.pathStation,recovery_.bridgeEndStation,false);return;
         }
-        recovery_.stage=S::Retreat;recovery_.ordinal=recovery_.historyCount;recovery_.pathStation=recovery_.nominalStation;
+        recovery_.stage=S::Retreat;recovery_.ordinal=recovery_.sourceOrdinal;recovery_.pathStation=recovery_.nominalStation;
         DriveRecoveryPath(input,false);return;
     case S::BridgeOutLines:
         if(++recovery_.bridgeIndex<recovery_.bridgeCount){(void)StartRecoveryLine(recovery_.bridgePoints[recovery_.bridgeIndex],false);return;}
-        recovery_.stage=S::Retreat;recovery_.ordinal=recovery_.historyCount;recovery_.pathStation=recovery_.nominalStation;
+        recovery_.stage=S::Retreat;recovery_.ordinal=recovery_.sourceOrdinal;recovery_.pathStation=recovery_.nominalStation;
         DriveRecoveryPath(input,false);return;
     case S::Retreat:case S::Forward:
         recovery_.pathStation=recovery_.legEndStation;DriveRecoveryPath(input,recovery_.stage==S::Forward);return;

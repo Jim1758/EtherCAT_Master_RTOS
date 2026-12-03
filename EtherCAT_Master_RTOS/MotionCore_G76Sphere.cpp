@@ -546,7 +546,9 @@ bool MotionCore::TryG76SphereMove(const NCG76SphereCycle::Request& requested,
     frozen.flushFeatureFlags=static_cast<std::uint8_t>((process.config.independentFeedsEnabled?1U:0U)|
         (process.config.finalApproachEnabled?2U:0U)|(process.config.initialSlowEnabled?4U:0U)|
         (process.config.deepFlushEnabled?8U:0U));
+    const bool sphericalSpiral=request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral;
     const bool commonProcess=request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere;
+    if(sphericalSpiral&&!process.config.orbitFeedsEnabled)return reject(MotionG76SphereAdmissionGate::Request);
     if(request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
        (!process.config.enabled||!process.config.signedMotionEnabled||!process.config.orbitFeedsEnabled||
         request.parameterFeeds||!NCG76SphereRetreat::ValidMode(request.geometry,request.retreatMode)))
@@ -581,7 +583,7 @@ bool MotionCore::TryG76SphereMove(const NCG76SphereCycle::Request& requested,
         return reject(MotionG76SphereAdmissionGate::FlushEnvelope);
     // A positive L belongs to this real analytic machining parent. It cannot
     // turn an AIR, zero-length or spherical request into a verified finish.
-    if(finishRequiredCount!=0U&&(!commonProcess||
+    if(finishRequiredCount!=0U&&(!commonProcess||sphericalSpiral||
        request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||request.geometry.travelMm<=0.0||
        !process.config.enabled||!frozen.signedMotionEnabled||!process.config.flushMotionEnabled||!flush.enabled))
         return reject(MotionG76SphereAdmissionGate::FlushEnvelope);
@@ -722,13 +724,24 @@ bool MotionCore::TryG76SphereMove(const NCG76SphereCycle::Request& requested,
         const double lows[3]={axis.travelLimit1Negative_unit,axis.travelLimit2Negative_unit,axis.travelLimit3Negative_unit};
         const double highs[3]={axis.travelLimit1Positive_unit,axis.travelLimit2Positive_unit,axis.travelLimit3Positive_unit};
         double low=-(std::numeric_limits<double>::max)(),high=(std::numeric_limits<double>::max)();bool bounded=false;
-        if(axis.isHomed)for(unsigned k=0U;k<3U;++k)if(enabled[k]){
+        // Physical E6 is clipped at the stopped anchor. Retain every configured
+        // bound that NC used for admission, including during pre-HOME operation.
+        if(axis.isHomed||request.physicalZManual)for(unsigned k=0U;k<3U;++k)if(enabled[k]){
             if(!std::isfinite(lows[k])||!std::isfinite(highs[k])||lows[k]>=highs[k])return reject(MotionG76SphereAdmissionGate::Travel,static_cast<int>(i));
             low=(std::max)(low,lows[k]);high=(std::min)(high,highs[k]);bounded=true;
         }
         if(bounded){
-            if(!m_CompEngine.RestrictGroupTravel(static_cast<int>(i),low,high)||
-               envelopeMin<low||envelopeMax>high)return reject(MotionG76SphereAdmissionGate::Travel,static_cast<int>(i));
+            const double nativeLow=low,nativeHigh=high;
+            if(!m_CompEngine.RestrictGroupTravel(static_cast<int>(i),low,high))
+                return reject(MotionG76SphereAdmissionGate::Travel,static_cast<int>(i));
+            if(request.physicalZManual){low=(std::max)(low,nativeLow);high=(std::min)(high,nativeHigh);}
+        }
+        if(request.physicalZManual&&(requested.travelMask&(1U<<i))){
+            low=(std::max)(low,requested.travelMin[i]);high=(std::min)(high,requested.travelMax[i]);bounded=true;
+        }
+        if(bounded){
+            if(low>=high||envelopeMin<low||envelopeMax>high)
+                return reject(MotionG76SphereAdmissionGate::Travel,static_cast<int>(i));
             request.travelMask|=1U<<i;request.travelMin[i]=low;request.travelMax[i]=high;
         }
         const int slot=command.axisCount++;command.axisIndices[slot]=static_cast<int>(i);
@@ -831,20 +844,21 @@ bool MotionCore::IsG76SphereCommandAuthorized(const MotionCommand& command) cons
        (hold.enabled&&!NCHoldRecovery::Valid(hold.config))||
        !MotionG76SphereMachiningTime::Matches(hold.machiningTime,frozen.request))return false;
     const auto kind=frozen.request.geometry.kind;
+    const bool sphericalSpiral=kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral;
     if(frozen.orbitFeedsEnabled&&(!frozen.signedMotionEnabled||
-       (kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour)))return false;
+       (kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour&&!sphericalSpiral)))return false;
     if(kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
        (!NCG76OrbitContour::ModeP(frozen.request.geometry)||
         !frozen.orbitFeedsEnabled||!frozen.signedMotionEnabled||frozen.request.parameterFeeds))return false;
     if((kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&
         kind!=NCG76SphereRuntimeGeometry::Kind::Line&&
-        kind!=NCG76SphereRuntimeGeometry::Kind::Arc&&kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour)||
+        kind!=NCG76SphereRuntimeGeometry::Kind::Arc&&kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour&&!sphericalSpiral)||
         (kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&!frozen.signedMotionEnabled))return false;
     const auto& request=frozen.request;
     if(request.orbitInspectionRounds&&(!frozen.signedMotionEnabled||!frozen.orbitFeedsEnabled||
-       (kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour)||
+       (kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour&&!sphericalSpiral)||
        hold.finishRequiredCount!=0U))return false;
-    if(hold.finishRequiredCount!=0U&&(kind==NCG76SphereRuntimeGeometry::Kind::Sphere||
+    if(hold.finishRequiredCount!=0U&&(kind==NCG76SphereRuntimeGeometry::Kind::Sphere||sphericalSpiral||
        kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||
        !std::isfinite(request.geometry.travelMm)||request.geometry.travelMm<=0.0||
        !frozen.signedMotionEnabled))return false;
@@ -1969,6 +1983,7 @@ bool MotionCore::LoadG76SphereCommand(const MotionCommand& front) noexcept
        (m_g76SphereHoldFrozen.finishRequiredCount!=0U&&
         (m_g76SphereFrozen.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere||
          m_g76SphereFrozen.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||
+         m_g76SphereFrozen.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||
          !std::isfinite(m_g76SphereFrozen.request.geometry.travelMm)||m_g76SphereFrozen.request.geometry.travelMm<=0.0||
          !processScope||!processReady||!process.config.enabled||!process.config.signedMotionEnabled||
          !process.config.flushMotionEnabled||!flush.enabled))){
@@ -1984,11 +1999,10 @@ bool MotionCore::LoadG76SphereCommand(const MotionCommand& front) noexcept
     NCG76SphereCycle::GapConfig gap{};gap.enabled=m_g76SphereFrozen.signedMotionEnabled;
     gap.shortRetreatBoundaryTimeoutUs=request.physicalZManual?
         static_cast<std::uint64_t>(process.config.shortRetreatBoundaryTimeoutMs)*1000ULL:0ULL;
-    // P50 keeps its existing internal-leg history. EDM309 adds one released
-    // primitive predecessor for signed B2 GAP only; E5 flush remains local.
     gap.crossLegRetreatEnabled=gap.enabled&&
-        (m_g76SphereFrozen.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere||
-         m_g76SphereFrozen.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||previousParentReady);
+        (request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere||
+         request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||
+         request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||previousParentReady);
     if(previousParentReady)gap.previousPrimitive=&m_g76SpherePreviousGeometry;
     if(continueProcess)gap.completedFlushOffset=continuation.completedFlushes;
     auto holdConfig=m_g76SphereHoldFrozen.config;

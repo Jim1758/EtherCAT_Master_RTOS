@@ -130,9 +130,8 @@ inline bool ExactNonzeroSend(const MotionServoHandoffSample& sample,
 }
 }
 
-// EDM294: only a frozen, explicitly enabled SIM recipe may request an AIR
-// flush excursion. This conversion adds no authority to the observer's signed
-// GAP target; the unchanged P50 parent remains the sole motion owner.
+// Bound the geometry required at admission. Physical stroke headroom is
+// resolved from the stopped command and frozen travel limits in Cycle.
 namespace MotionG76SphereFlush
 {
 inline bool AxisEnvelope(const NCG76SphereRuntimeGeometry::Geometry& geometry,
@@ -145,6 +144,11 @@ inline bool AxisEnvelope(const NCG76SphereRuntimeGeometry::Geometry& geometry,
     if(config.deepFlushEnabled){
         if(!config.enabled||!std::isfinite(config.deepFlushHeightMm)||config.deepFlushHeightMm<=0.0)return false;
         height=(std::max)(height,config.deepFlushHeightMm);
+    }
+    if(geometry.frame.physicalZManual){
+        // The candidate height is limited at each stopped physical anchor.
+        // Admit the nominal geometry and all required intermediate corners.
+        return NCG76SphereCycle::RequiredPhysicalFlushEnvelope(geometry,retreatMode,config.enabled,axis,minimum,maximum);
     }
     // EDM307 single line/arc parents use the canonical per-kind envelope.
     // Arc B0 must cover every possible stopped tangent, and B1 is machine +Z.
@@ -173,7 +177,8 @@ inline bool Matches(const NCG76SphereCycle::Request& request,
 {
     if(request.physicalZManual!=config.physicalZManual)return false;
     if(config.orbitFeedsEnabled&&((request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere&&
-        request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour)||
+        request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+        request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)||
        request.parameterFeeds||(!request.physicalZManual&&!NCG76SphereGapProcess::Valid(config))))return false;
     if(request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
        (!NCG76OrbitContour::ModeP(request.geometry)||!config.enabled||!config.signedMotionEnabled||
@@ -182,6 +187,7 @@ inline bool Matches(const NCG76SphereCycle::Request& request,
     if(!NCG76SphereCycle::ValidNominalFeedCap(request))return false;
     if(NCG76SphereCycle::IsPhysicalOrbit(request)){
         const unsigned p=request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere?50U:
+            request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral?51U:
             NCG76OrbitContour::ModeP(request.geometry);
         double orbitCeiling=0.0;
         return NCG76SphereGapProcess::ResolveOrbitMachiningCeiling(config,p,orbitCeiling)&&
@@ -252,7 +258,8 @@ inline bool RetryExhaustionQualified(const NCG76SphereCycle::Feedback& f,
     return RetryExhaustionStateQualified(f,r.orbitInspectionRounds,r.orbitThresholdScaled,r.orbitRetryLimit)&&
         r.session&&f.session==r.session&&f.totalLimitUs==r.totalLimitUs&&f.additionalUs==r.additionalUs&&
         r.geometry.valid&&(r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere||
-            r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)&&
+            r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||
+            r.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)&&
         f.completedLayers==r.geometry.circleLayerCount;
 }
 // EDM359: D is a successful timed end, independently identified from a
@@ -569,9 +576,26 @@ namespace MotionG76SphereMachiningTime
 inline bool TimedCompletionEndpointMatches(const MotionG76SphereFeedback& report,
     const NCG76SphereCycle::Request& request) noexcept
 {
-    return TimedCompletionQualified(report.cycle,request)&&
-        std::memcmp(report.endpointMCS.data(),report.timedCompletionEndpoint.data(),
-            sizeof(report.endpointMCS))==0;
+    if(!TimedCompletionQualified(report.cycle,request)||
+       std::memcmp(report.endpointMCS.data(),report.timedCompletionEndpoint.data(),sizeof(report.endpointMCS))!=0)
+        return false;
+    const auto& g=request.geometry;const auto& f=report.cycle;
+    if(g.kind!=NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||report.returnGapMachiningActive)return true;
+    using P=NCG76SphereCycle::Phase;
+    if(f.nominalPhase==P::Orbit||f.nominalPhase==P::ReturnCenter)
+        return std::memcmp(report.endpointMCS.data(),g.endMCS.data(),sizeof(report.endpointMCS))==0;
+    if(f.nominalPhase!=P::InitialDepth||!std::isfinite(f.nominalProgressMm)||
+       !std::isfinite(f.nominalLengthMm)||f.nominalLengthMm<=0.0||
+       f.nominalProgressMm<0.0||f.nominalProgressMm>f.nominalLengthMm||
+       std::fabs(f.nominalLengthMm-g.travelMm)>g.arithmeticErrorBoundMm)return false;
+    NCG76SphereRetreat::Span span{};NCG76SphereCycle::Point8 point{},center{};
+    if(!NCG76SphereRetreat::GetSpan(g,NCG76SphereRetreat::Stage::InitialDepth,0U,span)||
+       !NCG76SphereRetreat::Evaluate(g,span,f.nominalProgressMm/f.nominalLengthMm,point,center))return false;
+    for(unsigned a=0U;a<8U;++a){
+        const double budget=a<3U?g.arithmeticErrorBoundMm:0.0;
+        if(!std::isfinite(report.endpointMCS[a])||std::fabs(point[a]-report.endpointMCS[a])>budget)return false;
+    }
+    return true;
 }
 // Reconstruct the immutable canonical work checkpoint and the exact analytic
 // return stroke. These observations never replace source/owner/zero proofs.

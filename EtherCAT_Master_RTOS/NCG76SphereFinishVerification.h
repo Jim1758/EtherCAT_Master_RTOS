@@ -29,6 +29,8 @@ inline void Cycle::BeginFinishFlush(const Input& input) noexcept
     feedback_.finishPhase=static_cast<std::uint8_t>(FinishPhase::ForcedFlush);
     feedback_.flushOrigin=static_cast<std::uint8_t>(FlushOrigin::Finish);
     feedback_.flushSelectedHeightMm=flush_.heightMm;feedback_.flushDeepActive=false;
+    feedback_.flushRequestedHeightMm=static_cast<float>(flush_.heightMm);
+    feedback_.flushPreviousParentsUsed=0U;
     feedback_.flushActive=true;feedback_.flushCheckpointSaved=false;
     StartSettle(Phase::FlushSettle,SettleAction::CaptureFlush,input);
 }

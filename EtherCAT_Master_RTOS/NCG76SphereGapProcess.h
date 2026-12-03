@@ -44,8 +44,8 @@ struct Config
     // percent scales the frozen initial pump base; E7 remains a separate factor.
     double initialSlowPercent=0.0,initialSlowDistanceMm=0.0;
     bool initialSlowEnabled=false;
-    // EDM306: every interval-th successful flush uses this exact native
-    // fixed-point E6 * E22 height. Inactive optional fields stay canonical zero.
+    // The deep ordinal requests E6 * E22 in native mm, bounded by the physical
+    // recipe range. Inactive optional fields stay canonical zero.
     std::uint32_t deepFlushCycleInterval=0U;
     double deepFlushHeightMultiplier=0.0,deepFlushHeightMm=0.0;
     bool deepFlushEnabled=false;
@@ -186,7 +186,7 @@ inline bool Valid(const Config& c) noexcept
         double expectedHeight=0.0;
         if(!c.independentFeedsEnabled||c.deepFlushCycleInterval==0U||c.deepFlushCycleInterval>20U||
             !NCG76SphereDeepFlush::ResolveHeight(c.jumpHeightMm,c.deepFlushHeightMultiplier,
-                MaximumResolvedFlushHeightScaled(c),expectedHeight)||
+                MaximumResolvedFlushHeightScaled(c),expectedHeight,c.physicalZManual)||
             c.deepFlushHeightMm!=expectedHeight)return false;
     }else if(c.deepFlushCycleInterval!=0U||c.deepFlushHeightMultiplier!=0.0||c.deepFlushHeightMm!=0.0)return false;
     if(Disabled(c))return true;
@@ -210,7 +210,7 @@ inline bool ResolveParameterMotionCeiling(const Config& c,double& ceiling) noexc
 inline bool ResolveOrbitMachiningCeiling(const Config& c, unsigned modeP, double& ceiling) noexcept
 {
     ceiling = 0.0;
-    if (!c.orbitFeedsEnabled || !Valid(c) || (modeP != 50U && !NCG76Mode::IsImplemented(modeP)))
+    if (!c.orbitFeedsEnabled || !Valid(c) || (modeP != 50U && modeP != 51U && !NCG76Mode::IsImplemented(modeP)))
         return false;
     const double forward = c.curve.maxFeedMmPerMin;
     const double reverse = c.curve.maxRetreatMmPerMin;
@@ -221,7 +221,7 @@ inline bool ResolveOrbitMachiningCeiling(const Config& c, unsigned modeP, double
         if(maximum>NCG76Sphere::MaximumNativeFeedMmMin)return false;
         ceiling=maximum;
     }else{
-        const double legacyMaximum=modeP==50U?100.0:NCG76::MaximumFeedMmMin;
+        const double legacyMaximum=(modeP==50U||modeP==51U)?100.0:NCG76::MaximumFeedMmMin;
         ceiling=(std::min)(legacyMaximum,maximum);
     }
     return true;

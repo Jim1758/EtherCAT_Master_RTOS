@@ -37,7 +37,7 @@ inline bool AllowedAddress(int code,char a,double mode=0.0) noexcept
     if(code==1&&(a=='C'||a=='U'||a=='V'))return true;
     return code==76?(a=='L'||a=='P'||a=='R'||a=='K'||(a=='J'&&NCG76QuadrantPolicy::Applies(mode))||(a=='Q'&&PolygonMode(mode))||
         (a=='I'&&NCG76ExpansionPolicy::Applies(mode))||
-        (NCG76TaperPolicy::Applies(mode)&&(a=='I'||a=='A'))):
+        (NCG76TaperPolicy::Applies(mode)&&(a=='I'||a=='A'))||(mode==51.0&&a=='A')):
         (a=='L'||((code==2||code==3)&&(a=='I'||a=='J'||a=='K'||a=='R')));
 }
 inline bool LiteralNumber(const std::string& expression,double& output) noexcept
@@ -167,8 +167,10 @@ inline bool ResolvedOwner(const NCBlock& block,bool physicalInput=false) noexcep
 {
     if(block.isEmpty||block.isBlockSkip||block.isGoto||!block.hasG||block.gCount!=1||
        block.gCodes[0]!=block.gCode||!IsProcessCode(block.gCode)||block.mCount!=0||block.gotoTarget!=-1||
-       (block.gCode==76&&(!block.has('P')||(block.val('P')!=50.0&&!TimedContourMode(block.val('P'))))))return false;
-    if(block.gCode==76){
+       (block.gCode==76&&(!block.has('P')||(block.val('P')!=50.0&&block.val('P')!=51.0&&!TimedContourMode(block.val('P'))))))return false;
+    if(block.gCode==76&&block.val('P')==51.0){
+        if(block.has('A')&&!(block.val('A')>0.0&&block.val('A')<=90.0))return false;
+    } else if(block.gCode==76){
         NCG76ExpansionPolicy::Options expansion{};
         if(!NCG76ExpansionPolicy::Resolve(block,expansion))return false;
         unsigned taperMode=0U;double taperAngle=0.0;

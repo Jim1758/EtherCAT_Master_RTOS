@@ -93,7 +93,7 @@ bool OrbitTerminalQualified(const NCG76SphereCycle::Feedback& f,const NCG76Spher
         f.orbitPercentScaled>=r.orbitThresholdScaled&&f.orbitPercentScaled<=NCOrbitCompletionPolicy::MaximumPercentScaled;
 }
 const char* ParentName(int sourceG,unsigned sourceP=50U) noexcept
-{ return sourceG==33?"[G33]":sourceG==1?"[G01]":sourceG==2?"[G02]":sourceG==3?"[G03]":sourceP==1U?"[P01]":sourceP==2U?"[P02]":sourceP==3U?"[P03]":sourceP==4U?"[P04]":sourceP==5U?"[P05]":sourceP==6U?"[P06]":sourceP==7U?"[P07]":sourceP==11U?"[P11]":sourceP==12U?"[P12]":sourceP==13U?"[P13]":sourceP==14U?"[P14]":sourceP==15U?"[P15]":sourceP==16U?"[P16]":sourceP==17U?"[P17]":sourceP==21U?"[P21]":sourceP==22U?"[P22]":sourceP==23U?"[P23]":sourceP==24U?"[P24]":sourceP==25U?"[P25]":sourceP==27U?"[P27]":sourceP==26U?"[P26]":"[P50]"; }
+{ return sourceG==33?"[G33]":sourceG==1?"[G01]":sourceG==2?"[G02]":sourceG==3?"[G03]":sourceP==1U?"[P01]":sourceP==2U?"[P02]":sourceP==3U?"[P03]":sourceP==4U?"[P04]":sourceP==5U?"[P05]":sourceP==6U?"[P06]":sourceP==7U?"[P07]":sourceP==11U?"[P11]":sourceP==12U?"[P12]":sourceP==13U?"[P13]":sourceP==14U?"[P14]":sourceP==15U?"[P15]":sourceP==16U?"[P16]":sourceP==17U?"[P17]":sourceP==21U?"[P21]":sourceP==22U?"[P22]":sourceP==23U?"[P23]":sourceP==24U?"[P24]":sourceP==25U?"[P25]":sourceP==27U?"[P27]":sourceP==26U?"[P26]":sourceP==51U?"[P51]":"[P50]"; }
 bool SameLiteral(const NCBlock& a,const NCBlock& b) noexcept
 {
     if(a.hasG!=b.hasG||a.gCode!=b.gCode||a.gCount!=b.gCount||a.mCount!=b.mCount||
@@ -110,6 +110,10 @@ bool G76QuadrantSourceMatchesGeometry(const NCBlock& source,
     const NCG76SphereRuntimeGeometry::Geometry& geometry) noexcept
 {
     unsigned mask=NCG76QuadrantPolicy::FullMask;
+    if(NCG76SphereSource::IsSphericalSpiral(source))
+        return source.hasG&&source.gCode==76&&source.gCount==1&&source.gCodes[0]==76&&
+            !source.has('J')&&geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral&&
+            geometry.quadrantMask==NCG76QuadrantPolicy::FullMask;
     return source.hasG&&source.gCode==76&&source.gCount==1&&source.gCodes[0]==76&&source.has('P')&&
         NCG76QuadrantPolicy::Applies(source.val('P'))&&
         (source.val('P')==50.0?geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere:
@@ -801,7 +805,7 @@ bool NCManager::IsG76SphereBlock(const NCBlock& block) noexcept
     // Explicit quadrant intent must reach typed rejection even for an AIR,
     // mixed-G or unknown-P source; it cannot fall through to legacy motion.
     return (NCGCodeSemantics::Contains(block,76)&&
-            (block.has('J')||(block.has('P')&&block.val('P')==50.0)))||
+            (block.has('J')||(block.has('P')&&(block.val('P')==50.0||NCG76SphereSource::IsSphericalSpiral(block)))))||
         NCG76TimedP11Source::IsOptIn(block,EDM382::Current().enabled);
 }
 
@@ -936,7 +940,9 @@ void NCManager::ExportMachiningTelemetrySameThread(NCMachiningTelemetry::Image& 
                 f.nominalPhase!=NCG76SphereCycle::Phase::ReturnCenter&&
                 f.nominalPhase!=NCG76SphereCycle::Phase::Idle)):
         s.sourceP==50U?(s.request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere||
-           report.nominalKind!=NCG76SphereRuntimeGeometry::Kind::Sphere):true))){
+           report.nominalKind!=NCG76SphereRuntimeGeometry::Kind::Sphere):
+        s.sourceP==51U?(s.request.geometry.kind!=NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||
+           report.nominalKind!=NCG76SphereRuntimeGeometry::Kind::SphericalSpiral):true))){
         image.phase=T::Phase::Unavailable;return;
     }
     image.parentSession=s.session;image.sampleTick=f.tick;
@@ -1116,12 +1122,14 @@ bool NCManager::IsCompletedEDMProcessPathTerminalAllowedSameThread(const NCBlock
     const bool timed=MotionG76SphereMachiningTime::TimedCompletionQualified(s.feedback.cycle,s.completionViewRequest);
     const bool sphereCheckpoint=(expectedM==0||s.request.orbitInspectionRounds!=0U||timed)&&s.sourceG==76&&s.pathSource.has('P')&&
         s.pathSource.val('P')==50.0&&s.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere;
+    const bool sphericalSpiral=s.sourceG==76&&s.sourceP==51U&&
+        s.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral;
     const bool timedContour=s.sourceG==76&&NCG76TimedP11Source::SupportedMode(static_cast<double>(s.sourceP))&&
         s.pathSource.has('P')&&s.pathSource.val('P')==static_cast<double>(s.sourceP)&&
         NCG76OrbitContour::ModeP(s.request.geometry)==s.sourceP&&NCG76TimedP11Source::IsOptIn(s.pathSource,s.request.physicalZManual)&&
         s.request.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
         NCG76Mode::ContourRetreatAllowed(s.request.retreatMode,s.request.physicalZManual);
-    if((expectedM!=0&&expectedM!=30)||(!analytic&&!sphereCheckpoint&&!timedContour)||!s.completed||!s.bound||!s.endpointCommitted||
+    if((expectedM!=0&&expectedM!=30)||(!analytic&&!sphereCheckpoint&&!timedContour&&!sphericalSpiral)||!s.completed||!s.bound||!s.endpointCommitted||
         s.active||s.staged||s.submitted||!s.session||!s.commit||!s.identity.IsAssigned()||pc<=s.pc||
         !s.feedback.terminal||!s.feedback.completed||s.feedback.runtimeFault||
         s.feedback.cycle.phase!=NCG76SphereCycle::Phase::Complete||s.feedback.cycle.fault!=NCG76SphereCycle::Fault::None||
@@ -1134,7 +1142,7 @@ bool NCManager::IsCompletedEDMProcessPathTerminalAllowedSameThread(const NCBlock
         !NCPreparedBlockQueueShadow::TryBuildLiteralBlock(row->parsedBlock,literal)||!SameLiteral(literal,block)||
         literal.hasG||literal.gCount||literal.mCount!=1||literal.mCode[0]!=expectedM||literal.isGoto||
         !ExactProcessG(row->parsedBlock.mExpressions[0],expectedM))return false;
-    if((expectedM==0||timedContour||sphereCheckpoint)&&(!s.request.geometry.valid||!s.feedback.accepted||!s.feedback.started||
+    if((expectedM==0||timedContour||sphereCheckpoint||sphericalSpiral)&&(!s.request.geometry.valid||!s.feedback.accepted||!s.feedback.started||
         s.identity.source!=MotionCommandSource::NC_MEMORY||s.identity.epoch!=s.epoch||
         s.identity.sourceBlockId!=static_cast<MotionSourceBlockId>(s.pc)||s.feedback.session!=s.session||
         s.feedback.cycle.session!=s.session||!s.feedback.cycle.tick||s.feedback.cycle.holdActive||s.feedback.cycle.held||
@@ -1459,6 +1467,7 @@ bool NCManager::PrepareG76SphereTranslationSameThread(const NCBlock& block)
     const bool processPath=NCFinishPolicy::IsProcessCode(block.gCode);
     const bool physicalZManual=EDM382::Current().enabled;
     const bool timedContour=NCG76TimedP11Source::IsOptIn(block,physicalZManual);
+    const bool sphericalSpiral=!processPath&&NCG76SphereSource::IsSphericalSpiral(block);
     if(!processPath&&!timedContour)PrintSphereMemoryStage("NC_PREPARE_ENTER",pc);
     if(processPath?!ValidateEDMProcessPathBlockSameThread(block,pc,source?source->sourceLineNumber:0):
         !ValidateG76SphereBlockSameThread(block,pc,source?source->sourceLineNumber:0))return false;
@@ -1501,7 +1510,7 @@ bool NCManager::PrepareG76SphereTranslationSameThread(const NCBlock& block)
     PublishCompletedMacroReceiptSameThread();
     s.pc=pc;s.line=source->sourceLineNumber;s.dispatch=m_currentExecutingBlockDispatchId;
     s.sourceG=processPath?block.gCode:76;
-    s.sourceP=processPath?0U:timedContour?static_cast<unsigned>(block.val('P')):50U;s.pathSource=block;
+    s.sourceP=processPath?0U:(timedContour||sphericalSpiral)?static_cast<unsigned>(block.val('P')):50U;s.pathSource=block;
     const auto reject=[this](const char* reason,int alarm,int axis=-1){RejectG76SphereSameThread(reason,alarm,0,axis);return false;};
     if(!NCMachiningTimePolicy::Decode(source->parsedBlock,block,s.machiningTime,physicalZManual))
         return reject("MACHINING_TIME_LITERAL",AlarmManager::EDM_ADMIT_TIME_DH);
@@ -1726,6 +1735,27 @@ bool NCManager::PrepareG76SphereTranslationSameThread(const NCBlock& block)
         // Contours bind B to the same source that produced their native geometry.
         s.prepared.requestedB=words.requestedB;s.prepared.explicitB=words.explicitB;
         s.prepared.inheritedB=words.inheritedB;s.prepared.inheritedBSource=words.inheritedBSource;
+    }else if(sphericalSpiral){
+        NCG76SphereSource::Words words{};
+        if(NCG76SphereSource::Decode(source->parsedBlock,CaptureG76SphereModalBSameThread(),words,physicalZManual)!=
+           NCG76SphereSource::Status::Ok||!SameLiteral(words.authored,block))
+            return reject("P51_SOURCE",AlarmManager::EDM_ADMIT_SOURCE_WORDS);
+        NCG76SphereCoordinates::FrozenFrame pathFrame{};
+        const auto status=NCG76SphereCoordinates::BuildFrame(s.frame,start,pathFrame,physicalZManual);
+        if(status!=NCG76SphereCoordinates::Status::Ok)return reject("P51_FRAME",ProcessFrameAlarm(status));
+        NCG76SphereCoordinates::Point8 authored{},pole{};
+        for(unsigned i=0U;i<3U;++i)authored[i]=words.authoredXYZ[i];
+        if(NCG76SphereCoordinates::MapCoordinatedPoint(pathFrame,authored,words.targetMask,pole)!=
+           NCG76SphereCoordinates::Status::Ok)return reject("P51_TARGET",AlarmManager::EDM_ADMIT_CONTOUR_DEPTH);
+        const double angle=block.has('A')?block.val('A'):90.0;
+        if(!NCG76SphereRuntimeGeometry::BuildSphericalSpiral(pathFrame,pole,words.radiusMm*pathFrame.nativeScale,
+           words.layerStepMm*pathFrame.nativeScale,angle,orbitFeedMmMin,s.request.geometry))
+            return reject("P51_CAP_GEOMETRY",AlarmManager::EDM_ADMIT_P50_GEOMETRY);
+        s.prepared.authoredXYZMask=words.targetMask;
+        s.prepared.requestedB=words.requestedB;
+        s.prepared.explicitB=words.explicitB;
+        s.prepared.inheritedB=words.inheritedB;
+        s.prepared.inheritedBSource=words.inheritedBSource;
     }else{
         PrintSphereMemoryStage("NC_SOURCE_PREPARE_BEGIN",pc);
         const auto prepared=NCG76SphereArchitecture::Prepare(source->parsedBlock,s.frame,start,NCG76Sphere::Limits{},
@@ -1790,7 +1820,7 @@ bool NCManager::PrepareG76SphereTranslationSameThread(const NCBlock& block)
         PrintSphereDeepFlushRejection(s.gapBinding,s.request.retreatMode,s.sourceG,s.sourceP);
         return reject("TYPED_DEEP_FLUSH_FIELD_INVALID",AlarmManager::EDM_ADMIT_DEEP_FIELD);
     }
-    if((processPath||timedContour)&&(!s.path.valid||!s.gapBinding.ready||!s.gapBinding.config.enabled||
+    if((processPath||timedContour||sphericalSpiral)&&(!s.path.valid||!s.gapBinding.ready||!s.gapBinding.config.enabled||
         !s.gapBinding.config.signedMotionEnabled))
         return reject("PROCESS_PATH_REQUIRES_FROZEN_GAP_RECIPE",ProcessBindingAlarm(s.gapBinding.reason));
     // B2 needs a canonical same-parent station. B3/B4 also retain this
@@ -2128,11 +2158,13 @@ void NCManager::AcceptG76SphereLiveRecipeSameThread(const NCG76SphereGapBinding:
     m_recipe.CopySnapshot(s.liveRecipeSnapshot);++s.liveRecipeSequence;
     s.e5LiveAcceptedGeneration=s.liveRecipeSnapshot.summary.generation;s.e5LiveWorkTimeUs=config.workTimeUs;
     RememberPhysicalLiveRecipeSameThread();
-    RtPrintf("[EDM386-RECIPE-LIVE] event=QUEUED session=%llu sequence=%llu COND=%u E=%u recipeGeneration=%llu tuningGeneration=%llu workTimeUs=%llu apply=%s discharge=0\n",
+    char message[384]{};
+    const int length=std::snprintf(message,sizeof(message),"[EDM386-RECIPE-LIVE] event=QUEUED session=%llu sequence=%llu COND=%u E=%u recipeGeneration=%llu tuningGeneration=%llu workTimeUs=%llu E6mm=%.9f deepHeightMm=%.9f apply=%s discharge=0\n",
         static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(s.liveRecipeSequence),
         s.liveRecipeSnapshot.summary.tableId,s.liveRecipeSnapshot.summary.eCode,
         static_cast<unsigned long long>(config.recipeGeneration),static_cast<unsigned long long>(tuningGeneration),
-        static_cast<unsigned long long>(config.workTimeUs),s.active?"SCOPED_RT_RECIPE":"NEXT_PARENT");
+        static_cast<unsigned long long>(config.workTimeUs),config.jumpHeightMm,config.deepFlushHeightMm,s.active?"SCOPED_RT_RECIPE":"NEXT_PARENT");
+    if(length>0&&static_cast<std::size_t>(length)<sizeof(message))RtPrintf("%s",message);
 }
 
 bool NCManager::PrepareG76SphereLiveTuningSameThread(const EDM20::ProcessProfile& candidate,
@@ -2173,7 +2205,7 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
     const bool timedContour=s.sourceG==76&&NCG76TimedP11Source::SupportedMode(static_cast<double>(s.sourceP));
     const auto currentModal=CaptureG76SphereModalBSameThread();
     const auto& inherited=s.prepared.inheritedBSource;
-    const bool processModalCurrent=(!processPath&&!timedContour)||s.prepared.explicitB||
+    const bool processModalCurrent=(!processPath&&!timedContour&&s.sourceP!=51U)||s.prepared.explicitB||
         (s.prepared.inheritedB?(NCG76SphereSource::ValidModalB(currentModal)&&
             currentModal.value==inherited.value&&currentModal.commit==inherited.commit&&
             NCG76SphereSource::SameModalBScope(currentModal.committed,inherited.committed)):
@@ -2341,6 +2373,12 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
     }
     const char* orbitFeedSource=s.pathSource.has('F')?"CURRENT_BLOCK_CAP":"MACHINING_PARAMETERS";
     const double orbitFcapMmMin=s.request.physicalZManual?s.request.nominalFeedCapMmMin:s.request.feedMmMin;
+    if(s.sourceP==51U){
+        const auto& curve=s.request.geometry.sphericalSpiral;
+        PrintParent(76,51U,"event=SPHERICAL_SPIRAL_CONFIG session=%llu radiusMm=%.9f maxPitchMm=%.9f angleDeg=%.9f growthMm=%.9f fullPathMm=%.9f B=2 L=%u discharge=0\n",
+            static_cast<unsigned long long>(s.session),curve.radiusMm,curve.maxPitchMm,curve.polarAngleDeg,
+            NCG76P51::GrowthLength(curve),NCG76P51::Length(curve),static_cast<unsigned>(s.request.orbitInspectionRounds));
+    }
     const bool zeroDepth=timedContour&&NCG76OrbitContour::IsZeroDepthExpansion(s.request.geometry);
     const char* orbitPlane=zeroDepth?"EXPANSION_AXIS_NORMAL":
         timedContour&&!s.request.geometry.orbit.source.targetAxis?"PROGRAM_XY":"TARGET_NORMAL";
@@ -2351,7 +2389,7 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
         s.pathSource.has('J')?static_cast<unsigned>(s.pathSource.val('J')):0U,
         s.pathSource.has('J')?1U:0U,static_cast<unsigned>(s.request.geometry.quadrantMask),
         orbitPlane,
-        s.sourceP==50U?"NOT_APPLICABLE_K_IS_LAYER_STEP":"K_ONLY",
+        s.sourceP==50U?"NOT_APPLICABLE_K_IS_LAYER_STEP":s.sourceP==51U?"NOT_APPLICABLE_K_IS_SURFACE_PITCH":"K_ONLY",
         s.request.geometry.quadrantMask==NCG76QuadrantPolicy::FullMask?"FULL":"SELECTED",
         s.request.physicalZManual?"PHYSICAL_AD":"SOFTWARE_SIMULATION");
     if(s.request.physicalZManual)RtPrintf("[EDM384] event=BEGIN session=%llu E=%u source=PHYSICAL_AD axisMask=%u motion=COORDINATED_NATIVE B=%u parameterFeeds=%s Fmode=%s E5=%.6f E6=%.6f E7=%.6f E8=%.6f E9=%.6f maxFeedMmMin=%.6f maxRetreatMmMin=%.6f flushAccSeconds=%.6f flushDecSeconds=%.6f generatorControl=EXTERNAL softwareS92=0 softwareS93=0 externalPowerOff=UNCONFIRMED\n",
@@ -2389,7 +2427,7 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
         PrintParent(s.sourceG,s.sourceP,"event=FEED_POLICY session=%llu source=PARAMETERS optionalF=%u nominalFcapMmMin=%.9f modalFRead=0 flushIndependent=1 internalCeilingMmMin=%.9f discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pathSource.has('F')?1U:0U,
             s.request.nominalFeedCapMmMin,s.processMotionCeiling);
-        PrintParent(s.sourceG,s.sourceP,"event=PROCESS_PATH session=%llu valid=%u pathMm=%.9f nominalScope=THIS_PARENT previousParentPolicy=RELEASED_ONE_B2 discharge=0\n",
+        PrintParent(s.sourceG,s.sourceP,"event=PROCESS_PATH session=%llu valid=%u pathMm=%.9f nominalScope=THIS_PARENT signedGapHistory=RELEASED_ONE_B2 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.path.valid?1U:0U,s.path.totalLengthMm);
         // Observe the admitted native geometry on NC, after the immutable
         // frame has been checked. Never apply a second coordinate transform.
@@ -2498,6 +2536,9 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
             s.request.retreatMode,s.prepared.inheritedB?1U:0U,orbitPlane);
         PrintParent(s.sourceG,s.sourceP,"event=PROCESS_PATH session=%llu valid=%u pathMm=%.9f kind=ORBIT_CONTOUR gap=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.path.valid?1U:0U,s.path.totalLengthMm);
+    }else if(s.sourceP==51U){
+        PrintParent(76,51U,"event=BEGIN session=%llu pc=%d B=2 inheritedB=%u path=AXIAL_LEAD_SPIRAL_RIM_REVERSE pathMm=%.9f discharge=0\n",
+            static_cast<unsigned long long>(s.session),s.pc,s.prepared.inheritedB?1U:0U,s.path.totalLengthMm);
     }else{
         PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d layers=%u R=%.9f K=%.9f F=%.9f B=%u inheritedB=%u radiusLaw=R_MINUS_DEPTH contour=%s discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pc,s.request.geometry.circleLayerCount,
@@ -2509,7 +2550,9 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
     }
     const unsigned routeMode=NCG76SphereCycle::EffectiveFlushRouteMode(s.request);
     const bool radialRoute=NCG76OrbitContour::IsRadial(s.request.geometry)&&(routeMode==3U||routeMode==4U);
-    const char* route=radialRoute?"RADIAL_HUB_THEN_AXIS":routeMode==2U?(zeroDepth?"VISITED_PLANAR_PATH":"SAME_PARENT_PATH"):routeMode==3U?
+    const bool retainedFlush=s.request.physicalZManual&&s.request.retreatMode==2U;
+    const char* route=retainedFlush?(radialRoute?"CURRENT_SPOKE_AXIS_THEN_HISTORY":"VISITED_PATH_THEN_HISTORY"):
+        radialRoute?"RADIAL_HUB_THEN_AXIS":routeMode==2U?(zeroDepth?"VISITED_PLANAR_PATH":"SAME_PARENT_PATH"):routeMode==3U?
         (processPath?"CENTERLINE_AXIS_COALESCED":"CENTER_THEN_AXIS"):routeMode==4U?
         (processPath?"CENTERLINE_DIAGONAL_COALESCED":"DIAGONAL_CENTER_THEN_AXIS"):routeMode==1U?
         "MACHINE_POSITIVE_Z":(processPath||timedContour)?"OPPOSITE_STOPPED_TANGENT":"OPPOSITE_NATIVE_CUT_AXIS";
@@ -2551,9 +2594,10 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
     TraceG76SphereStartupSameThread(48U,"SOURCE_LOGS_DONE");
     const auto& binding=s.gapBinding;const auto& config=binding.config;
     if(NCMachiningTime::Enabled(s.machiningTime))
-        PrintParent(s.sourceG,s.sourceP,"event=TIME_CONFIG session=%llu totalLimitUs=%llu additionalUs=%llu scope=THIS_PARENT H=VALID_PROCESS_TIME HOLD=PAUSED timeLimit=NORMAL_COMPLETION G76=CURRENT_CENTER discharge=0\n",
+        PrintParent(s.sourceG,s.sourceP,"event=TIME_CONFIG session=%llu totalLimitUs=%llu additionalUs=%llu scope=THIS_PARENT H=VALID_PROCESS_TIME HOLD=PAUSED timeLimit=NORMAL_COMPLETION G76=%s discharge=0\n",
             static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(s.request.totalLimitUs),
-            static_cast<unsigned long long>(s.request.additionalUs));
+            static_cast<unsigned long long>(s.request.additionalUs),
+            s.sourceP==51U?"VISITED_CURVE_TO_POLE":"CURRENT_CENTER");
     if(s.sourceG==76)
         PrintParent(s.sourceG,s.sourceP,"event=ORBIT_COMPLETION_CONFIG build=EDM355 session=%llu lSource=%s requiredPasses=%u enabled=%u targetPercent=%.6f field=%u source=%s order=NOMINAL_H_INSPECTION pass=CONSECUTIVE_FULL_SWEEPS retryLimit=%u retries=ADDITIONAL_FAILED_SWEEPS zero=UNLIMITED discharge=0\n",
             static_cast<unsigned long long>(s.session),s.pathSource.has('L')?"EXPLICIT":"DEFAULT",
@@ -2623,17 +2667,18 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
         s.request.physicalZManual?"PHYSICAL_MOTION_CONFIG":"SIM_MOTION_CONFIG",
         static_cast<unsigned long long>(s.session),binding.ready&&config.signedMotionEnabled?1U:0U,
         processPath?"SOURCE_AND_RELEASED_PREDECESSOR_B2":"PREVIOUS_COMPLETED_LEG",1U,
-        processPath?"SOURCE_FORWARD":zeroDepth?"ZERO_DEPTH_EXPANSION":NCG76OrbitContour::IsRadial(s.request.geometry)?"RADIAL_SPOKES":s.request.geometry.quadrantMask!=NCG76QuadrantPolicy::FullMask?"SELECTED_QUADRANT_PATH":NCG76OrbitContour::IsAngleTaperContour(s.request.geometry)?"ANGLE_TAPER_CENTER_LEAD_AND_GROW":timedContour?(NCG76Mode::IsFixedRadius(s.sourceP)?"P01_P07_26_FIXED_RADIUS_LEGS":s.sourceP==26U?"P26_26_EXACT_STOP_LEGS":s.sourceP==23U?"P23_26_EXACT_STOP_LEGS":s.sourceP==22U?"P22_26_EXACT_STOP_LEGS":s.sourceP==21U?"P21_26_EXACT_STOP_LEGS":s.sourceP==16U?"P16_25_EXACT_STOP_LEGS":s.sourceP==13U?"P13_25_EXACT_STOP_LEGS":s.sourceP==12U?"P12_25_EXACT_STOP_LEGS":"P11_25_EXACT_STOP_LEGS"):"INITIAL_DEPTH_CIRCLE_ENTRY_ORBIT",
+        processPath?"SOURCE_FORWARD":s.sourceP==51U?"AXIAL_LEAD_SPIRAL_RIM":zeroDepth?"ZERO_DEPTH_EXPANSION":NCG76OrbitContour::IsRadial(s.request.geometry)?"RADIAL_SPOKES":s.request.geometry.quadrantMask!=NCG76QuadrantPolicy::FullMask?"SELECTED_QUADRANT_PATH":NCG76OrbitContour::IsAngleTaperContour(s.request.geometry)?"ANGLE_TAPER_CENTER_LEAD_AND_GROW":timedContour?(NCG76Mode::IsFixedRadius(s.sourceP)?"P01_P07_26_FIXED_RADIUS_LEGS":s.sourceP==26U?"P26_26_EXACT_STOP_LEGS":s.sourceP==23U?"P23_26_EXACT_STOP_LEGS":s.sourceP==22U?"P22_26_EXACT_STOP_LEGS":s.sourceP==21U?"P21_26_EXACT_STOP_LEGS":s.sourceP==16U?"P16_25_EXACT_STOP_LEGS":s.sourceP==13U?"P13_25_EXACT_STOP_LEGS":s.sourceP==12U?"P12_25_EXACT_STOP_LEGS":"P11_25_EXACT_STOP_LEGS"):"INITIAL_DEPTH_CIRCLE_ENTRY_ORBIT",
         s.request.physicalZManual?"PHYSICAL_AD":"SOFTWARE_SIMULATION",
         s.request.physicalZManual?static_cast<unsigned>(m_edmGapChannel.GetProfile().adIndex):0U);
     TraceG76SphereStartupSameThread(49U,"RECIPE_LOGS_DONE");
     NCG76SphereCycle::FlushConfig flush{};
     const bool flushReady=NCG76SphereGapProcess::BuildFlushConfig(config,s.request.feedMmMin,flush)&&flush.enabled;
-    PrintParent(s.sourceG,s.sourceP,"event=FLUSH_CONFIG session=%llu enabled=%u B=%u routeB=%u route=%s quadrantB0Policy=%s heightMm=%.6f feedMmMin=%.6f zeroSamples=%u historyShort=%s source=%s discharge=0\n",
+    PrintParent(s.sourceG,s.sourceP,"event=FLUSH_CONFIG session=%llu enabled=%u B=%u routeB=%u route=%s quadrantB0Policy=%s heightMm=%.6f feedMmMin=%.6f zeroSamples=%u historyShort=%s previousParentLimit=%u source=%s discharge=0\n",
         static_cast<unsigned long long>(s.session),flushReady?1U:0U,s.request.retreatMode,routeMode,route,
         routeMode==s.request.retreatMode?"NOT_APPLICABLE":radialRoute?"RADIAL_HUB_THEN_AXIS":"CENTER_AXIS_TO_PRESERVE_SELECTION",
         flushReady?flush.heightMm:0.0,flushReady?flush.feedMmMin:0.0,s.request.settleSamples,
-        s.request.retreatMode==2U?"DEFER":"NOT_APPLICABLE",s.request.physicalZManual?"PHYSICAL_AD":"SOFTWARE_SIMULATION");
+        retainedFlush?"CLAMP_TO_AVAILABLE":routeMode==2U?(zeroDepth?"CLAMP_TO_VISITED":"DEFER"):"NOT_APPLICABLE",
+        retainedFlush?NCHoldPolicy::MaximumPreviousParents:0U,s.request.physicalZManual?"PHYSICAL_AD":"SOFTWARE_SIMULATION");
     TraceG76SphereStartupSameThread(50U,"FLUSH_LOG_DONE");
     if(s.request.physicalZManual)PrintParent(s.sourceG,s.sourceP,"event=SHORT_RETREAT_BOUNDARY_CONFIG session=%llu enabled=%u timeoutMs=%u scope=QUALIFIED_SHORT_AT_EXHAUSTED_RETREAT HOLD=RESET_COUNTER source=PHYSICAL_AD discharge=0\n",
         static_cast<unsigned long long>(s.session),config.shortRetreatBoundaryTimeoutMs?1U:0U,
@@ -3132,7 +3177,8 @@ void NCManager::ServiceG76SphereSameThread()
     const auto& cycle=observed.cycle;
     const auto& probe=observed.processShadow;
     const auto routeMode=NCG76SphereCycle::EffectiveFlushRouteMode(s.request);
-    const char* strokePolicy=observed.returnGapMachiningActive?"BOUNDED_EXISTING_RETURN_STROKE":
+    const char* strokePolicy=s.request.physicalZManual&&s.request.retreatMode==2U?"CLAMP_TO_VISITED_PATH":
+        observed.returnGapMachiningActive?"BOUNDED_EXISTING_RETURN_STROKE":s.request.physicalZManual?"LIMIT_AT_STOPPED_ANCHOR":
         routeMode==2U&&NCG76OrbitContour::IsZeroDepthExpansion(s.request.geometry)?"VISITED_PLANAR_PATH":"RECIPE_SELECTION";
     if(s.sourceG!=76&&observed.started&&cycle.session==s.session&&
        probe.enabled&&probe.session==s.session&&probe.tick==cycle.tick&&
@@ -3150,14 +3196,15 @@ void NCManager::ServiceG76SphereSameThread()
     if(observed.started&&cycle.session==s.session){
         const auto printEvent=[&](const char* event,std::uint64_t sequence){
             if(s.flushDiagnosticEvents++<192U)
-                PrintParent(s.sourceG,s.sourceP,"event=%s session=%llu request=%llu tick=%llu phase=%s completed=%llu checkpoint=%u B=%u routeB=%u leg=%llu selectionRequest=%llu selectionCurrent=%u ordinal=%llu heightMm=%.12f deep=%u auxWork=%u historyWork=%u strokePolicy=%s source=%s discharge=0\n",
+                PrintParent(s.sourceG,s.sourceP,"event=%s session=%llu request=%llu tick=%llu phase=%s completed=%llu checkpoint=%u B=%u routeB=%u leg=%llu selectionRequest=%llu selectionCurrent=%u ordinal=%llu requestedHeightMm=%.7g heightMm=%.12f previousParents=%u deep=%u auxWork=%u historyWork=%u strokePolicy=%s source=%s discharge=0\n",
                     event,static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(sequence),
                     static_cast<unsigned long long>(cycle.tick),PhaseName(cycle.phase,s.sourceG),
                     static_cast<unsigned long long>(cycle.flushCount),cycle.flushCheckpointSaved?1U:0U,s.request.retreatMode,
                     routeMode,
                     static_cast<unsigned long long>(cycle.flushLegSequence),
                     static_cast<unsigned long long>(cycle.flushRequestSequence),sequence==cycle.flushRequestSequence?1U:0U,
-                    static_cast<unsigned long long>(cycle.flushOrdinal),cycle.flushSelectedHeightMm,cycle.flushDeepActive?1U:0U,
+                    static_cast<unsigned long long>(cycle.flushOrdinal),static_cast<double>(cycle.flushRequestedHeightMm),
+                    cycle.flushSelectedHeightMm,static_cast<unsigned>(cycle.flushPreviousParentsUsed),cycle.flushDeepActive?1U:0U,
                     observed.returnGapMachiningActive?1U:0U,cycle.gapHistoryActive?1U:0U,
                     strokePolicy,
                     s.request.physicalZManual?"PHYSICAL_AD":"SOFTWARE_SIMULATION");
@@ -3408,12 +3455,13 @@ void NCManager::ServiceG76SphereSameThread()
             if(cycle.flushActive&&(!cycle.holdRecoveryEnabled||!cycle.holdActive)){
                 const bool finishFlush=cycle.flushOrigin==2U;
                 const auto diagnosticSequence=finishFlush?cycle.finishAttemptCount:cycle.flushRequestSequence;
-                PrintParent(s.sourceG,s.sourceP,"event=%s session=%llu request=%llu B=%u routeB=%u phase=%s leg=%llu stationMm=%.9f anchorStationMm=%.9f checkpoint=%u heightMm=%.12f auxWork=%u strokePolicy=%s E5=SUSPENDED scope=SAME_PARENT discharge=0\n",
+                PrintParent(s.sourceG,s.sourceP,"event=%s session=%llu request=%llu B=%u routeB=%u phase=%s leg=%llu stationMm=%.9f anchorStationMm=%.9f checkpoint=%u requestedHeightMm=%.7g heightMm=%.12f previousParents=%u auxWork=%u strokePolicy=%s E5=SUSPENDED discharge=0\n",
                     finishFlush?"FINISH_FLUSH_ROUTE":"FLUSH_ROUTE",static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(diagnosticSequence),
                     s.request.retreatMode,routeMode,
                     PhaseName(cycle.phase,s.sourceG),static_cast<unsigned long long>(cycle.flushLegSequence),
                     cycle.flushPathStationMm,cycle.flushAnchorStationMm,cycle.flushCheckpointSaved?1U:0U,
-                    cycle.flushSelectedHeightMm,observed.returnGapMachiningActive?1U:0U,
+                    static_cast<double>(cycle.flushRequestedHeightMm),cycle.flushSelectedHeightMm,
+                    static_cast<unsigned>(cycle.flushPreviousParentsUsed),observed.returnGapMachiningActive?1U:0U,
                     strokePolicy);
                 PrintParent(s.sourceG,s.sourceP,"event=%s session=%llu request=%llu B=%u phase=%s leg=%llu stageSpeedMmMin=%.6f selectedMmMin=%.6f targetMmMin=%.6f remainingMm=%.9f approachActive=%u initialSlowActive=%u E5=SUSPENDED discharge=0\n",
                     finishFlush?"FINISH_FLUSH_SPEED":"FLUSH_SPEED",static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(diagnosticSequence),
@@ -3485,10 +3533,12 @@ bool NCManager::PollG76SphereSameThread()
         const bool orbit=s.sourceG==76;
         const bool lFulfilled=orbit?s.feedback.cycle.orbitQualifiedPasses==s.request.orbitInspectionRounds:
             s.feedback.cycle.finishVerifiedCount==s.finishRequiredCount;
+        const bool atCenter=orbit&&!s.feedback.returnGapMachiningActive&&
+            (s.sourceP!=51U||s.endpoint==s.request.geometry.endMCS);
         PrintParent(s.sourceG,s.sourceP,"event=D_COMPLETE session=%llu totalElapsedUs=%llu totalLimitUs=%llu X=%.9f Y=%.9f Z=%.9f returnedCenter=%u returnGapEndpoint=%u endpointCommitted=1 Hfulfilled=%u Lfulfilled=%u alarm=0 discharge=0\n",
             static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(s.feedback.cycle.totalElapsedUs),
             static_cast<unsigned long long>(s.request.totalLimitUs),s.endpoint[0],s.endpoint[1],s.endpoint[2],
-            orbit&&!s.feedback.returnGapMachiningActive?1U:0U,s.feedback.returnGapMachiningActive?1U:0U,
+            atCenter?1U:0U,s.feedback.returnGapMachiningActive?1U:0U,
             s.feedback.cycle.additionalElapsedUs==s.request.additionalUs?1U:0U,lFulfilled?1U:0U);
     }
     if(!timed&&!exhausted&&s.request.orbitInspectionRounds)

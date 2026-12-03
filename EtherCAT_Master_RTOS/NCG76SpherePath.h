@@ -88,6 +88,14 @@ inline bool Shape(const Descriptor& p) noexcept
 {
     if(!p.valid||p.version!=Version||!p.geometry.valid||
         p.geometry.version!=NCG76SphereRuntimeGeometry::Version)return false;
+    if(p.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral){
+        NCG76SphereRetreat::Span last{};
+        return NCG76SphereRetreat::SphericalSpiralSpan(p.geometry,NCG76SphereRetreat::Stage::ReturnCenter,0U,last)&&
+            p.layerCount==1U&&p.geometry.circleLayerCount==1U&&p.initialRetreatLengthMm==0.0&&Bits(p.initialDepthLengthMm,p.geometry.travelMm)&&
+            Bits(p.layeredStartMm,p.geometry.travelMm)&&Bits(p.totalLengthMm,last.end)&&
+            Positive(p.stationErrorBoundMm)&&p.stationErrorBoundMm<=MaximumStationErrorMm&&
+            (std::min)(p.geometry.travelMm,last.length)>p.stationErrorBoundMm*64.0;
+    }
     if(p.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour){
         double total=0.0;
         return NCG76SphereRetreat::ContourTotal(p.geometry,total)&&p.layerCount==0U&&
@@ -155,7 +163,8 @@ inline Status SpanUnchecked(const Descriptor& p,Stage stage,unsigned layer,Span&
         if(pieceIndex>=NCG76QuadrantGeometry::MaximumPieces)return Status::InvalidProgress;
         out.pieceIndex=static_cast<std::uint8_t>(pieceIndex);
     }
-    if(NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)){
+    if(NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)||
+       p.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral){
         if(stage==Stage::Complete){
             if(pieceIndex!=NCG76SphereRetreat::NoPiece||layer!=p.layerCount)return Status::InvalidLayer;
             out.startMm=out.endMm=p.totalLengthMm;return Status::Ok;
@@ -252,8 +261,20 @@ inline Status Build(const Geometry& source,Descriptor& output) noexcept
     // In-place rebuild from output.geometry is valid; freeze before clearing.
     const Geometry geometry=source;output=Descriptor{};
     if(!NCG76SphereRuntimeGeometry::Valid(geometry))return Status::InvalidGeometry;
-    if(geometry.radiusLaw!=NCG76Sphere::RadiusLaw::Linear)return Status::UnsupportedRadiusLaw;
+    if(geometry.kind!=NCG76SphereRuntimeGeometry::Kind::SphericalSpiral&&
+       geometry.radiusLaw!=NCG76Sphere::RadiusLaw::Linear)return Status::UnsupportedRadiusLaw;
     Descriptor p{};p.geometry=geometry;p.layerCount=geometry.circleLayerCount;
+    if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral){
+        NCG76SphereRetreat::Span scan{},back{};
+        if(!NCG76SphereRetreat::GetSpan(geometry,NCG76SphereRetreat::Stage::Orbit,0U,scan)||
+           !NCG76SphereRetreat::GetSpan(geometry,NCG76SphereRetreat::Stage::ReturnCenter,0U,back))return Status::NumericRange;
+        p.layerCount=1U;p.initialDepthLengthMm=p.layeredStartMm=geometry.travelMm;p.totalLengthMm=back.end;
+        const double ulp=std::nextafter(back.end,std::numeric_limits<double>::infinity())-back.end;
+        p.stationErrorBoundMm=16.0*ulp;p.version=Version;p.valid=true;
+        if(!Detail::Shape(p)||std::fabs((scan.end-scan.start)-scan.length)>p.stationErrorBoundMm||
+           std::fabs((back.end-back.start)-back.length)>p.stationErrorBoundMm)return Status::PrecisionLoss;
+        output=p;return Status::Ok;
+    }
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour){
         p.layerCount=0U;p.initialDepthLengthMm=p.layeredStartMm=NCG76SphereRetreat::ContourApproachLength(geometry);
         if(!NCG76SphereRetreat::ContourTotal(geometry,p.totalLengthMm))return Status::NumericRange;
@@ -408,7 +429,8 @@ inline Status Locate(const Descriptor& p,double stationMm,Cursor& output) noexce
     output=Cursor{};if(!Detail::Shape(p))return Status::InvalidDescriptor;
     if(!std::isfinite(stationMm)||stationMm<0.0||stationMm>p.totalLengthMm)return Status::InvalidStation;
     if(stationMm==p.totalLengthMm)return MakeCursorByFraction(p,Stage::Complete,p.layerCount,0.0,output);
-    if(NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)){
+    if(NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)||
+       p.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral){
         NCG76SphereRetreat::Span span{};
         if(!NCG76SphereRetreat::Locate(p.geometry,stationMm,false,span))return Status::InvalidStation;
         Span pathSpan{};const auto status=Detail::SpanUnchecked(p,Detail::ContourPathStage(span.stage),span.layer,pathSpan,span.pieceIndex);
@@ -476,6 +498,12 @@ inline Status Evaluate(const Descriptor& p,const Cursor& cursor,Sample& output) 
         std::fabs(cursor.localProgressMm-expected.localProgressMm)>p.stationErrorBoundMm)return Status::InvalidCursor;
     Sample sample{};sample.cursor=cursor;const auto stage=cursor.span.stage;
     if(stage==Stage::Complete){sample.position=sample.center=p.geometry.endMCS;sample.terminal=true;}
+    else if(p.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral){
+        NCG76SphereRetreat::Span span{};
+        if(!NCG76SphereRetreat::GetSpan(p.geometry,Detail::ContourRetreatStage(stage),cursor.span.layerIndex,span,pieceIndex)||
+           !NCG76SphereRetreat::SphericalSpiralSample(p.geometry,span,cursor.fraction,
+               sample.position,sample.center,sample.tangent))return Status::InvalidGeometry;
+    }
     else if(NCG76SphereRuntimeGeometry::QuadrantRestricted(p.geometry)){
         NCG76SphereRetreat::Span span{};
         if(!NCG76SphereRetreat::GetSpan(p.geometry,Detail::ContourRetreatStage(stage),cursor.span.layerIndex,span,pieceIndex)||

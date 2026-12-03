@@ -17,6 +17,7 @@ struct Span { double start=0.0,end=0.0,length=0.0;Stage stage=Stage::InitialDept
 inline bool ValidMode(unsigned mode) noexcept {return mode==0U||mode==2U||mode==3U||mode==4U;}
 inline bool ValidMode(const Geometry& geometry,unsigned mode) noexcept
 {
+    if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)return mode==2U;
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)
         return NCG76Mode::ContourRetreatAllowed(mode,geometry.frame.physicalZManual);
     if(geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere)return ValidMode(mode);
@@ -186,12 +187,69 @@ inline long double LayerStart(const Geometry& g,unsigned count) noexcept
     return static_cast<long double>(g.travelMm)+r+
         (2.0L+static_cast<long double>(unit))*sum+advance;
 }
+// P51 uses the same analytic curve in both directions. The rim closure and
+// the end of growth occupy the same XYZ, so the station, never XYZ, selects
+// the branch. The forward scan includes the complete rim revolution.
+inline bool SphericalSpiralSpan(const Geometry& g,Stage stage,unsigned layer,Span& out) noexcept
+{
+    out=Span{};
+    if(g.kind!=NCG76SphereRuntimeGeometry::Kind::SphericalSpiral||layer!=0U||
+       !g.valid||g.version!=NCG76SphereRuntimeGeometry::Version)return false;
+    const double length=NCG76P51::Length(g.sphericalSpiral);
+    const double rimEnd=g.travelMm+length,terminal=rimEnd+length;
+    if(!std::isfinite(terminal)||g.travelMm<=0.0||!(rimEnd>g.travelMm&&terminal>rimEnd))return false;
+    out.stage=stage;
+    if(stage==Stage::InitialDepth){out.end=out.length=g.travelMm;return true;}
+    if(stage==Stage::Orbit){out.start=g.travelMm;out.end=rimEnd;}
+    else if(stage==Stage::ReturnCenter){out.start=rimEnd;out.end=terminal;}
+    else return false;
+    out.length=length;
+    return true;
+}
+inline bool ContinuousCurveRange(const Geometry& g,const Span& span,double from,double to,
+    double& curveFrom,double& curveTo) noexcept
+{
+    curveFrom=from;curveTo=to;
+    if(g.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral){
+        if(span.stage==Stage::ReturnCenter){curveFrom=1.0-from;curveTo=1.0-to;return true;}
+        return span.stage==Stage::Orbit;
+    }
+    return span.stage==Stage::ContourNominal&&NCG76OrbitContour::IsSpiralLeg(g,span.layer);
+}
+inline bool SphericalSpiralSample(const Geometry& g,const Span& span,double fraction,
+    Point8& point,Point8& center,Point3& tangent) noexcept
+{
+    Span canonical{};
+    if(!std::isfinite(fraction)||fraction<0.0||fraction>1.0||span.pieceIndex!=NoPiece||
+       !SphericalSpiralSpan(g,span.stage,span.layer,canonical)||canonical.start!=span.start||
+       canonical.end!=span.end||canonical.length!=span.length)return false;
+    if(span.stage==Stage::InitialDepth){
+        point=fraction==1.0?g.endMCS:g.startMCS;
+        if(fraction>0.0&&fraction<1.0)for(unsigned a=0U;a<3U;++a)
+            point[a]+=fraction*(g.endMCS[a]-g.startMCS[a]);
+        tangent=g.axis;center=point;
+        return NCG76SphereRuntimeGeometry::Detail::Finite(point);
+    }
+    const bool reverse=span.stage==Stage::ReturnCenter;
+    const double station=span.length*(reverse?1.0-fraction:fraction);
+    Point3 curvature{};
+    if(!NCG76SphereRuntimeGeometry::SphericalSpiralAt(g,station,point,tangent,curvature))return false;
+    if(reverse)for(double& value:tangent)value=-value;
+    // The displayed center is the projection onto the programmed axis at
+    // this latitude. Only the evaluated surface point is used for replay.
+    double axial=0.0;
+    for(unsigned a=0U;a<3U;++a)axial+=(point[a]-g.endMCS[a])*g.axis[a];
+    center=g.endMCS;
+    for(unsigned a=0U;a<3U;++a)center[a]+=axial*g.axis[a];
+    return NCG76SphereRuntimeGeometry::Detail::Finite(center);
+}
 inline bool GetSpan(const Geometry& g,Stage stage,unsigned layer,Span& out,unsigned pieceIndex=NoPiece) noexcept
 {
     out=Span{};out.stage=stage;out.layer=layer;out.pieceIndex=pieceIndex;
     if(pieceIndex!=NoPiece&&(!NCG76SphereRuntimeGeometry::QuadrantRestricted(g)||
        g.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere||stage!=Stage::Orbit))return false;
     if(!g.valid)return false;
+    if(g.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)return SphericalSpiralSpan(g,stage,layer,out);
     if(g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)return ContourSpan(g,stage,layer,out);
     if(g.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere){
         if((g.kind!=NCG76SphereRuntimeGeometry::Kind::Line&&g.kind!=NCG76SphereRuntimeGeometry::Kind::Arc)||
@@ -243,6 +301,10 @@ inline bool Station(const Geometry& g,Stage stage,unsigned layer,double fraction
 inline bool MaximumFlushStation(const Geometry& g,double& station) noexcept
 {
     Span span{};
+    if(g.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral){
+        if(!GetSpan(g,Stage::Orbit,0U,span))return false;
+        station=span.end;return true;
+    }
     if(g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour){
         if(NCG76OrbitContour::IsRadial(g))
             return ContourTotal(g,station);
@@ -262,6 +324,13 @@ inline bool MaximumFlushStation(const Geometry& g,double& station) noexcept
 inline bool Locate(const Geometry& g,double station,bool reverse,Span& out) noexcept
 {
     if(!std::isfinite(station)||station<0.0)return false;
+    if(g.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral){
+        Span last{};if(!SphericalSpiralSpan(g,Stage::ReturnCenter,0U,last)||
+            station>last.end||(!reverse&&station==last.end))return false;
+        const bool depth=reverse?station<=g.travelMm:station<g.travelMm;
+        const bool scan=reverse?station<=last.start:station<last.start;
+        return SphericalSpiralSpan(g,depth?Stage::InitialDepth:scan?Stage::Orbit:Stage::ReturnCenter,0U,out);
+    }
     if(g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour)return ContourLocate(g,station,reverse,out);
     if(g.kind!=NCG76SphereRuntimeGeometry::Kind::Sphere){
         if(g.travelMm==0.0||station>g.travelMm||(!reverse&&station==g.travelMm))return false;
@@ -302,6 +371,7 @@ inline bool ArcParameters(const Geometry& g,const Span& span,double& angleStart,
     double& radius,unsigned& layerIndex) noexcept
 {
     angleStart=0.0;angleEnd=NCG76SphereRuntimeGeometry::TwoPi;radius=g.radiusMm;layerIndex=span.layer;
+    if(g.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)return false;
     if(g.kind==NCG76SphereRuntimeGeometry::Kind::Arc){angleEnd=g.arcSweepRad;return true;}
     if(NCG76OrbitContour::IsRadial(g))return false;
     if(NCG76SphereRuntimeGeometry::QuadrantRestricted(g)){
@@ -341,6 +411,8 @@ inline bool Evaluate(const Geometry& g,const Span& span,double fraction,Point8& 
 {
     if(!std::isfinite(fraction)||fraction<0.0||fraction>1.0)return false;
     Point8 begin{},end{};Point3 tangent{},curvature{};
+    if(g.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)
+        return SphericalSpiralSample(g,span,fraction,point,center,tangent);
     if(g.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour){
         Span expected{};
         if(!ContourSpan(g,span.stage,span.layer,expected)||span.start!=expected.start||

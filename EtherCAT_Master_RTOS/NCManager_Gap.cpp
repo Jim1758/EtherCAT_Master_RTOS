@@ -590,9 +590,10 @@ bool NCManager::ApplyEDMRecipeHmiCommandSameThread(const EDMRecipeControl::HmiCo
         }
         if(!prepared){
             result.status=HmiStatus::DomainRejected;result.domainError=EDMRecipe::Error::ValueRange;
-            RtPrintf("[EDM386-RECIPE-LIVE] event=REJECT_BEFORE_COMMIT session=%llu operation=%u field=%u requestedE=%u reason=RECIPE_OR_FROZEN_ENVELOPE activeUnchanged=1 alarm=0\n",
+            RtPrintf("[EDM386-RECIPE-LIVE] event=REJECT_BEFORE_COMMIT session=%llu operation=%u field=%u requestedE=%u rawActual=%lld stage=%u step=%d reason=RECIPE_OR_FROZEN_ENVELOPE activeUnchanged=1 alarm=0\n",
                 static_cast<unsigned long long>(parent.session),static_cast<unsigned>(command.operation),
-                command.fieldId,command.eCode);
+                command.fieldId,command.eCode,static_cast<long long>(command.actualValue),
+                static_cast<unsigned>(command.stageId),static_cast<int>(command.step));
             return false;
         }
         parent.liveRecipePreview.CopySnapshot(parent.liveRecipePreparedSnapshot);

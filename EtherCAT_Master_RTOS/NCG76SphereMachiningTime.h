@@ -148,8 +148,11 @@ inline void Cycle::ObserveOrbitCompletion(const Input& input,bool holdEdge) noex
             }
         }
     }
+    const bool sphericalSpiral=request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral;
+    if(sphericalSpiral)sphericalZones_.Observe(o.lastStation,station,o.lastStationValid,reasons==0U);
     o.lastStation=station;o.lastStationValid=true;
-    o.percent=o.attemptInvalid?0U:o.QualifiedPercent(o.qualifiedLength+o.CurrentQualifiedLength());
+    o.percent=o.attemptInvalid?0U:sphericalSpiral?sphericalZones_.MinimumPercent():
+        o.QualifiedPercent(o.qualifiedLength+o.CurrentQualifiedLength());
     o.percentAvailable=true;o.state=NCG76OrbitCompletion::State::Inspecting;
     RefreshOrbitCompletionFeedback();
 }
@@ -169,13 +172,20 @@ inline void Cycle::FinishOrbitInspectionCircle() noexcept
         o.diagnostic.radialVisited|=static_cast<std::uint16_t>(1U<<o.radialSpoke);
         if(score<LiveOrbitThresholdScaled())
             o.diagnostic.radialFailed|=static_cast<std::uint16_t>(1U<<o.radialSpoke);
-        o.diagnostic.radialHundredthPercent[o.radialSpoke]=static_cast<std::uint16_t>(
+        o.diagnostic.regionHundredthPercent[o.radialSpoke]=static_cast<std::uint16_t>(
             score/(NCG76OrbitCompletion::PercentScale/100U));
         o.minimumSpokePercent=(std::min)(o.minimumSpokePercent,score);
     }
+    if(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral){
+        o.diagnostic.sphericalZones=true;
+        for(unsigned zone=0U;zone<4U;++zone)
+            o.diagnostic.regionHundredthPercent[zone]=static_cast<std::uint16_t>(
+                sphericalZones_.Percent(zone)/(NCG76OrbitCompletion::PercentScale/100U));
+    }
     o.qualifiedLength+=o.CurrentQualifiedLength();++o.closedCircles;
     o.circleOpen=false;o.lastStationValid=false;
-    o.percent=o.attemptInvalid?0U:o.QualifiedPercent(o.qualifiedLength);
+    o.percent=o.attemptInvalid?0U:request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral?
+        sphericalZones_.MinimumPercent():o.QualifiedPercent(o.qualifiedLength);
     o.percentAvailable=true;RefreshOrbitCompletionFeedback();
 }
 
@@ -205,7 +215,13 @@ inline bool Cycle::BeginOrbitInspectionSweep(const Input& input,bool atPerimeter
     auto& o=orbitInspection_;
     const bool contour=request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour;
     if(!request_.orbitInspectionRounds||!gap_.enabled){Fail(Fault::InvalidRequest);return false;}
-    if(contour){
+    const bool sphericalSpiral=request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral;
+    if(sphericalSpiral){
+        if(atPerimeter||output_.commandMCS!=request_.geometry.endMCS||leg_.speed!=0.0||
+           !AtCommand(input.actualMCS)){Fail(Fault::Numeric);return false;}
+        if(!sphericalZones_.Begin(request_.geometry.sphericalSpiral)){Fail(Fault::Numeric);return false;}
+        o.expectedLength=ContinuousCurveLength(request_.geometry);o.expectedCircles=1U;
+    }else if(contour){
         if(NCG76OrbitContour::IsStraightSideContour(request_.geometry))o.expectedLength=NCG76OrbitContour::FinishLength(request_.geometry);
         else{
             NCG76SphereRuntimeGeometry::Layer layer{};
@@ -227,7 +243,7 @@ inline bool Cycle::BeginOrbitInspectionSweep(const Input& input,bool atPerimeter
         }else o.expectedCircles=1U;
     }
     if(!std::isfinite(o.expectedLength)||o.expectedLength<=0.0||
-       (!contour&&o.expectedCircles!=request_.geometry.circleLayerCount))
+       (!sphericalSpiral&&!contour&&o.expectedCircles!=request_.geometry.circleLayerCount))
     {Fail(Fault::Numeric);return false;}
     o.active=true;o.attemptInvalid=false;o.percent=0U;o.percentAvailable=false;o.qualifiedLength=0.0;o.closedCircles=0U;o.lastStationValid=false;o.circleOpen=false;
     o.physicalVoltageRule=request_.physicalZManual;
@@ -239,6 +255,11 @@ inline bool Cycle::BeginOrbitInspectionSweep(const Input& input,bool atPerimeter
     o.diagnostic.voltageThresholdValid=o.voltageThresholdValid;
     o.diagnostic.voltageThresholdV=o.voltageThresholdV;
     if(o.state!=NCG76OrbitCompletion::State::Retry)o.state=NCG76OrbitCompletion::State::Inspecting;
+    if(sphericalSpiral){
+        if(!o.BeginCoverage(o.expectedLength)){Fail(Fault::Numeric);return false;}
+        o.circleOpen=true;feedback_.layerIndex=0U;feedback_.gapHistoryActive=false;
+        return StartNominal(Phase::Orbit);
+    }
     if(contour&&!radialWork_.mode&&NCG76OrbitContour::IsStraightSideContour(request_.geometry)){
         if(!o.BeginCoverage(o.expectedLength)){Fail(Fault::Numeric);return false;}o.circleOpen=true;
     }
@@ -320,7 +341,9 @@ inline void Cycle::CompleteOrbitInspectionSweep(const Input& input,bool atPerime
        o.attempts==(std::numeric_limits<std::uint64_t>::max)())
     {Fail(Fault::Numeric);return;}
     if(!o.awaitingCenter){
-        o.percent=o.attemptInvalid?0U:radialWork_.mode?o.minimumSpokePercent:o.QualifiedPercent(o.qualifiedLength);
+        o.percent=o.attemptInvalid?0U:
+            request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral?sphericalZones_.MinimumPercent():
+            radialWork_.mode?o.minimumSpokePercent:o.QualifiedPercent(o.qualifiedLength);
         o.percentAvailable=true;
     }
     // Threshold and retry changes queue while this sweep is active. Keep its
@@ -462,6 +485,23 @@ inline void Cycle::ContinueTimedStop(const Input& input) noexcept
         feedback_.phase=Phase::TimedHistoryReturn;RefreshOutput();return;
     }
     if(feedback_.gapHistoryActive){Fail(Fault::Numeric);return;}
+    if(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral){
+        const Phase nominal=feedback_.nominalPhase;
+        feedback_.nominalProgressMm=leg_.position;feedback_.nominalLengthMm=leg_.length;
+        if(nominal==Phase::InitialDepth&&!leg_.growth){
+            // An interrupted axial approach has not earned a move to the pole.
+            machiningTime_.endpoint=output_.commandMCS;machiningTime_.endpointReady=true;
+            CompleteTimed(input);return;
+        }
+        if((nominal!=Phase::Orbit&&nominal!=Phase::ReturnCenter)||!leg_.growth){Fail(Fault::Numeric);return;}
+        const double stopped=GrowthFractionAt(leg_,leg_.position);
+        machiningTime_.endpoint=request_.geometry.endMCS;machiningTime_.endpointReady=true;
+        if(stopped==0.0){CompleteTimed(input);return;}
+        // Both outward machining and inward positioning refer to the same
+        // arc-length coordinate. Retrace only the portion between here and the pole.
+        (void)StartSphericalStroke(Phase::TimedReturnCenter,stopped,0.0,
+            NominalLegFeed(request_,request_.returnFeedMmMin));return;
+    }
     Point8 endpoint=output_.commandMCS;
     const bool contour=request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour;
     const bool g76=contour||request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere;

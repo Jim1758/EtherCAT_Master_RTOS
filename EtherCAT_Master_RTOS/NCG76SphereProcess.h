@@ -108,7 +108,7 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
         case P::HeldAtCapturedPoint:{
             using K=NCG76SphereRuntimeGeometry::Kind;
             const bool physicalOrbit=path.geometry.frame.physicalZManual&&
-                (path.geometry.kind==K::OrbitContour||path.geometry.kind==K::Sphere);
+                (path.geometry.kind==K::OrbitContour||path.geometry.kind==K::Sphere||path.geometry.kind==K::SphericalSpiral);
             if(!feedback.held||feedback.inspectionJogActive||
                !NCG76SphereCycle::HasCapturedHoldRoute(feedback,physicalOrbit)||
                feedback.speedMmS!=0.0||feedback.signedSpeedMmS!=0.0||feedback.gapApplied)return false;
@@ -127,7 +127,8 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
                 // After the actual send receipt the B2 return walker can
                 // stop at a retained segment boundary before rejoining work.
                 const bool contourReturn=auxiliaryWork&&path.geometry.frame.physicalZManual&&
-                    path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour&&
+                    (path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||
+                     path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)&&
                     feedback.retreatMode==2U&&!feedback.gapHistoryActive&&feedback.gapMotionEnabled&&
                     !feedback.flushCheckpointSaved&&!feedback.gapApplied&&feedback.flushCount!=0U&&
                     feedback.flushRequestSequence!=0ULL&&feedback.flushRequestSequence==feedback.flushCompletedSequence&&
@@ -183,6 +184,7 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
     }else{
         const bool sphere=path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Sphere;
         const bool contour=path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour;
+        const bool sphericalSpiral=path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral;
         if(!NominalStage(feedback.nominalPhase,stage))return false;
         const bool contourStage=stage==S::ContourNominal?
             feedback.layerIndex<NCG76OrbitContour::NominalLegCountFor(path.geometry):
@@ -192,6 +194,8 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
                 (NCG76OrbitContour::IsCircleContour(path.geometry)&&stage==S::Orbit));
         if((sphere?feedback.layerIndex>=path.layerCount:contour?
                (feedback.completedLayers!=0U||!contourStage):
+               sphericalSpiral?(feedback.layerIndex!=0U||
+                   (stage!=S::InitialDepth&&stage!=S::Orbit&&stage!=S::ReturnCenter)):
                (feedback.layerIndex!=0U||stage!=S::InitialDepth||feedback.completedLayers!=0U))||
            !std::isfinite(feedback.nominalProgressMm)||!std::isfinite(feedback.nominalLengthMm)||
            (stationary?feedback.nominalLengthMm!=0.0:feedback.nominalLengthMm<=0.0)||feedback.nominalProgressMm<0.0||
@@ -255,6 +259,11 @@ inline bool Observe(const NCG76SpherePath::Descriptor& path,
         }
     }
     if(NCG76SpherePath::Evaluate(path,cursor,e.nominal)!=NCG76SpherePath::Status::Ok)return false;
+    if(path.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral&&
+       (cursor.span.stage==S::Orbit||cursor.span.stage==S::ReturnCenter)){
+        e.layerRadiusMm=NCG76OrbitContour::Detail::Distance(e.nominal.position,e.nominal.center);
+        e.layerDepthMm=NCG76OrbitContour::Detail::Distance(path.geometry.endMCS,e.nominal.center);
+    }
     e.valid=true;output=e;return true;
 }
 

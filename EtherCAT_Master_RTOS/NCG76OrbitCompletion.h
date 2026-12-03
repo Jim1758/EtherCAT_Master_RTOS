@@ -81,8 +81,9 @@ struct SweepDiagnostic
     bool physicalVoltageRule=false,voltageThresholdValid=false;
     std::uint16_t lossSectors=0U;
     std::uint16_t radialVisited=0U,radialFailed=0U;
-    std::array<std::uint16_t,12> radialHundredthPercent{};
-    bool accepted=false,invalidatedByHistory=false,fullCircle=false,atPerimeter=false;
+    // Up to 12 radial spokes or 4 P51 regions (pole to rim).
+    std::array<std::uint16_t,12> regionHundredthPercent{};
+    bool accepted=false,invalidatedByHistory=false,fullCircle=false,atPerimeter=false,sphericalZones=false;
 };
 static_assert(std::is_trivially_copyable<SweepDiagnostic>::value&&sizeof(SweepDiagnostic)<=352U,
     "Completed-sweep diagnostic must fit a fixed small mailbox entry");

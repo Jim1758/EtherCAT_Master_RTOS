@@ -3,12 +3,14 @@
 #include "NCG76SphereCoordinates.h"
 #include "NCG76OrbitContourGeometry.h"
 #include "NCG76QuadrantGeometry.h"
+#include "NCG76P51Curve.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 
 // EDM286 analytic geometry only. Build/Valid run at admission, never per tick.
 // LayerAt/CircleAt consume the caller's already validated immutable Geometry;
@@ -23,7 +25,7 @@ namespace NCG76SphereRuntimeGeometry
 using Point3=NCG76Sphere::Point3;
 using Point8=NCG76SphereCoordinates::Point8;
 using RadiusLaw=NCG76Sphere::RadiusLaw;
-enum class Kind : std::uint8_t { Sphere, Line, Arc, OrbitContour };
+enum class Kind : std::uint8_t { Sphere, Line, Arc, OrbitContour, SphericalSpiral };
 constexpr unsigned Version=1U;
 constexpr double Pi=NCG76Sphere::Pi,TwoPi=2.0*Pi;
 constexpr double MaximumArithmeticErrorMm=1.e-9;
@@ -31,7 +33,7 @@ constexpr double OrthonormalTolerance=1.e-12;
 struct Geometry
 {
     NCG76SphereCoordinates::FrozenFrame frame{};
-    union { NCG76Sphere::Descriptor descriptor{}; NCG76OrbitContour::Descriptor orbit; };
+    union { NCG76Sphere::Descriptor descriptor{}; NCG76OrbitContour::Descriptor orbit; NCG76P51::Curve sphericalSpiral; };
     Point8 startMCS{},endMCS{},boundsMinMCS{},boundsMaxMCS{};
     Point3 axis{},u{},v{},maxCircleTangentAbs{},maxCircleCurvatureAbs{};
     double radiusMm=0.0,layerStepMm=0.0,travelMm=0.0,feedMmMin=0.0;
@@ -209,6 +211,7 @@ inline bool SameGeometry(const Geometry& a,const Geometry& b) noexcept
         Detail::Bits(a.arcSweepRad,b.arcSweepRad)&&a.arcDirection==b.arcDirection&&
         NCG76SphereCoordinates::SameFrame(a.frame,b.frame)&&
         (a.kind==Kind::OrbitContour?NCG76OrbitContour::SameDescriptor(a.orbit,b.orbit):
+            a.kind==Kind::SphericalSpiral?NCG76P51::Same(a.sphericalSpiral,b.sphericalSpiral):
             NCG76Sphere::SameDescriptor(a.descriptor,b.descriptor))&&
         Detail::Same(a.startMCS,b.startMCS)&&Detail::Same(a.endMCS,b.endMCS)&&
         Detail::Same(a.boundsMinMCS,b.boundsMinMCS)&&Detail::Same(a.boundsMaxMCS,b.boundsMaxMCS)&&
@@ -449,6 +452,71 @@ inline bool BuildArc(const NCG76SphereCoordinates::FrozenFrame& frame,const Poin
     const auto frozenFrame=frame;const Point8 frozenTarget=target;const Point3 frozenCenter=center,frozenNormal=normal;output=Geometry{};
     return Detail::DeriveArc(frozenFrame,frozenTarget,frozenCenter,frozenNormal,direction,feed,fullCircle,output);
 }
+// Pole and sphere basis are already resolved in native machine millimetres.
+// Projecting a mapped program basis vector also keeps the original handedness
+// through mirror and coordinate rotation.
+inline bool BuildSphericalSpiral(const NCG76SphereCoordinates::FrozenFrame& frame,const Point8& pole,
+    double radiusMm,double maxPitchMm,double angleDeg,double feedMmMin,Geometry& result) noexcept
+{
+    Geometry g{};
+    if(!Detail::PrimitiveSource(frame,pole,feedMmMin,g)||frame.fixedEccentric||
+       !std::isfinite(radiusMm)||radiusMm<=0.0||radiusMm>1000.0||
+       !std::isfinite(maxPitchMm)||maxPitchMm<=0.0||maxPitchMm>1000.0)return false;
+    Point3 travel{};
+    for(unsigned i=0U;i<3U;++i)travel[i]=pole[i]-g.startMCS[i];
+    g.travelMm=Detail::Norm(travel);
+    if(!Detail::Positive(g.travelMm)||g.travelMm>10000.0)return false;
+    for(unsigned i=0U;i<3U;++i)g.axis[i]=travel[i]/g.travelMm;
+    std::array<Point3,3U> basis{};
+    unsigned reference=0U;
+    for(unsigned i=0U;i<3U;++i){
+        Point3 cardinal{};cardinal[i]=1.0;
+        if(NCG76SphereCoordinates::MapVector(frame,cardinal,basis[i])!=NCG76SphereCoordinates::Status::Ok)return false;
+        for(auto& value:basis[i])value/=frame.nativeScale;
+        if(std::fabs(Detail::Dot(g.axis,basis[i]))<std::fabs(Detail::Dot(g.axis,basis[reference])))reference=i;
+    }
+    const double axial=Detail::Dot(g.axis,basis[reference]);
+    for(unsigned i=0U;i<3U;++i)g.u[i]=basis[reference][i]-axial*g.axis[i];
+    const double normal=Detail::Norm(g.u);
+    if(!Detail::Positive(normal))return false;
+    for(auto& value:g.u)value/=normal;
+    g.v=Detail::Cross(g.axis,g.u);
+    const double handedness=Detail::Dot(Detail::Cross(basis[0],basis[1]),basis[2]);
+    if(handedness<0.0)for(auto& value:g.v)value=-value;
+    NCG76P51::Curve curve{};
+    if(!Detail::Basis(g)||!NCG76P51::Build(radiusMm,angleDeg,maxPitchMm,curve)||
+       !NCG76P51::Bounds(curve,pole,g.axis,g.u,g.v,g.boundsMinMCS,g.boundsMaxMCS))return false;
+    double envelope=0.0;
+    for(unsigned i=0U;i<3U;++i){
+        g.boundsMinMCS[i]=(std::min)(g.boundsMinMCS[i],g.startMCS[i]);
+        g.boundsMaxMCS[i]=(std::max)(g.boundsMaxMCS[i],g.startMCS[i]);
+        envelope=(std::max)(envelope,(std::max)(std::fabs(g.boundsMinMCS[i]),std::fabs(g.boundsMaxMCS[i])));
+    }
+    const double smallestFeature=(std::min)({g.travelMm,radiusMm,maxPitchMm,curve.rimRadiusMm});
+    if(!Detail::ArcMappingEnvelope(frame,(std::max)(radiusMm,g.travelMm),envelope)||
+       !Detail::PrimitiveBudget(g,smallestFeature,envelope))return false;
+    for(unsigned i=0U;i<3U;++i){
+        g.boundsMinMCS[i]=std::nextafter(g.boundsMinMCS[i]-g.coordinateErrorBoundMm,-std::numeric_limits<double>::infinity());
+        g.boundsMaxMCS[i]=std::nextafter(g.boundsMaxMCS[i]+g.coordinateErrorBoundMm,std::numeric_limits<double>::infinity());
+    }
+    ::new(static_cast<void*>(&g.sphericalSpiral)) NCG76P51::Curve(curve);
+    g.radiusMm=radiusMm;
+    g.layerStepMm=maxPitchMm;
+    g.maximumCircleArcLengthMm=NCG76P51::Length(curve);
+    g.circleLayerCount=1U;
+    g.maxCircleTangentAbs.fill(1.0);
+    // The active P51 leg applies its curvature limit. Do not slow the axial lead.
+    g.kind=Kind::SphericalSpiral;
+    g.version=Version;
+    g.valid=true;
+    result=g;
+    return true;
+}
+inline bool SphericalSpiralAt(const Geometry& g,double station,Point8& point,Point3& tangent,Point3& curvature) noexcept
+{
+    return g.valid&&g.kind==Kind::SphericalSpiral&&
+        NCG76P51::At(g.sphericalSpiral,g.endMCS,g.axis,g.u,g.v,station,point,tangent,curvature);
+}
 // Full admission check. Never call this from the periodic interpolation path.
 inline bool Valid(const Geometry& g) noexcept
 {
@@ -484,6 +552,11 @@ inline bool Valid(const Geometry& g) noexcept
     }
 
     if(!g.valid||g.version!=Version)return false;
+    if(g.kind==Kind::SphericalSpiral){
+        Geometry expected{};
+        return BuildSphericalSpiral(g.frame,g.endMCS,g.radiusMm,g.layerStepMm,
+            g.sphericalSpiral.polarAngleDeg,g.feedMmMin,expected)&&SameGeometry(g,expected);
+    }
     if(g.kind==Kind::OrbitContour){
         Geometry expected{};
         if(g.orbit.source.zeroDepth){

@@ -6,7 +6,7 @@
 #include "AlarmManager.h"
 #include "EDMRuntimeAlarm.h"
 #include "NCG76StartDiagnostic.h"
-#include "NCPathCoreRadiusArc.h"
+#include "NCG02G03ProcessArc.h"
 #include "NCHoldTelemetry.h"
 #include "NCMachiningTelemetry.h"
 #include "NCMachiningTimePolicy.h"
@@ -315,7 +315,7 @@ bool DecodeProcessPath(const NCParsedBlock& parsed,const NCBlock& resolved,int p
         if(!literal.has(c))continue;
         if(!std::isfinite(literal.val(c)))return invalid(AlarmManager::EDM_ADMIT_WORD_RANGE);
         const bool allowed=c=='N'||c=='F'||c=='B'||c=='L'||(literal.gCode==33?NCMachiningTimePolicy::AllowedAddress(33,c):literal.gCode==1?(c=='X'||c=='Y'||c=='Z'||c=='C'||c=='U'||c=='V'):
-            (c==axes.uAddress||c==axes.vAddress||c==axes.uCenter||c==axes.vCenter||c=='R'));
+            NCG02G03ProcessArc::IsAddressSupported(plane,c));
         if(!allowed)return invalid(AlarmManager::EDM_ADMIT_WORD_SCOPE);
     }
     if(literal.has('F')&&(literal.val('F')<=0.0||
@@ -367,34 +367,7 @@ bool BuildProcessPath(const NCBlock& block,const NCG76SphereCoordinates::FrozenF
         }
         return NCG76SphereRuntimeGeometry::BuildNativeCoordinatedLine(frame,target,feed,output);
     }
-    Point3 targetProgram{{frame.programStart[0],frame.programStart[1],frame.programStart[2]}};
-    for(unsigned a=0U;a<3U;++a)if(block.has(static_cast<char>('X'+a)))targetProgram[a]=block.val(static_cast<char>('X'+a));
-    NCArcPlaneAxes plane{};if(!TryGetNCArcPlaneAxes(frame.translation.rotationPlane,plane))return false;
-    const bool fullCircle=block.gCode!=1&&!block.has(plane.uAddress)&&!block.has(plane.vAddress);
-    Point8 target{};
-    // An omitted circular endpoint is the exact accepted native start. Keep
-    // its bits across G90 inverse/forward transforms at a nonzero work origin.
-    if(fullCircle)target=frame.startMCS;
-    else if(MapPoint(frame,targetProgram,target)!=Status::Ok)return false;
-    Point3 offset{};
-    if(block.has('R')){
-        if(!TryResolveNCPathRadiusArcCenter(frame.programStart[plane.u],frame.programStart[plane.v],
-            targetProgram[plane.u],targetProgram[plane.v],block.val('R'),block.gCode==2?-1:1,
-            offset[plane.u],offset[plane.v]))return false;
-    }else{
-        offset[plane.u]=block.has(plane.uCenter)?block.val(plane.uCenter):0.0;
-        offset[plane.v]=block.has(plane.vCenter)?block.val(plane.vCenter):0.0;
-    }
-    Point3 centerVector{},uProgram{},vProgram{},uNative{},vNative{},normal{};
-    if(MapVector(frame,offset,centerVector)!=Status::Ok)return false;
-    Point3 center{};for(unsigned a=0U;a<3U;++a)center[a]=frame.startMCS[a]+centerVector[a];
-    uProgram[plane.u]=1.0;vProgram[plane.v]=1.0;
-    if(MapVector(frame,uProgram,uNative)!=Status::Ok||MapVector(frame,vProgram,vNative)!=Status::Ok)return false;
-    normal={{uNative[1]*vNative[2]-uNative[2]*vNative[1],uNative[2]*vNative[0]-uNative[0]*vNative[2],
-        uNative[0]*vNative[1]-uNative[1]*vNative[0]}};
-    const double norm=std::hypot(std::hypot(normal[0],normal[1]),normal[2]);if(!std::isfinite(norm)||norm<=0.0)return false;
-    for(double& value:normal)value/=norm;
-    return NCG76SphereRuntimeGeometry::BuildArc(frame,target,center,normal,block.gCode==2?-1:1,feed,fullCircle,output);
+    return NCG02G03ProcessArc::Build(block,frame,feed,output);
 }
 // Formatting stays on the NC thread. RtPrintf receives only a bounded string.
 void PrintParentV(int sourceG,unsigned sourceP,const char* format,va_list args) noexcept {
@@ -440,7 +413,7 @@ void PrintHoldMotionTrace(const MotionG76HoldMotionTrace::Record& record,int sou
         case Limit::ActualSlow:reason="ACTUAL_SPEED_LOW";break;
         case Limit::None:break;
         }
-        PrintParent(sourceG,sourceP,"event=HOLD_MOTION_PACE session=%llu hold=%llu leg=%llu tick=%llu reason=%s posMm=%.9f remainingMm=%.9f pathCmdMmMin=%.6f actXYZMmMin=(%.6f,%.6f,%.6f) targetMmMin=%.6f trackMmMin=%.6f approachMmMin=%.6f maxAxisErrorMm=%.9f\n",
+        PrintParent(sourceG,sourceP,"event=HOLD_MOTION_PACE session=%llu hold=%llu leg=%llu tick=%llu reason=%s posMm=%.9f remainingMm=%.9f pathCmdMmMin=%.6f actXYZMmMin=(%.6f,%.6f,%.6f) targetMmMin=%.6f trackMmMin=%.6f approachMmMin=%.6f followingErrorMm=%.9f\n",
             session,hold,leg,tick,reason,s.positionMm,s.lengthMm-s.positionMm,60.0*s.commandMmS,
             s.actualVelocityMmMin[0],s.actualVelocityMmMin[1],s.actualVelocityMmMin[2],s.paceValid?60.0*s.targetMmS:-1.0,
             s.paceValid?60.0*s.trackingLimitMmS:-1.0,s.approachLimitMmS<0.0?-1.0:60.0*s.approachLimitMmS,
@@ -451,7 +424,7 @@ void PrintHoldMotionTrace(const MotionG76HoldMotionTrace::Record& record,int sou
             session,hold,leg,tick,s.atEnd?1U:0U,s.positionMm);
         break;
     case Event::End:
-        PrintParent(sourceG,sourceP,"event=HOLD_MOTION_END session=%llu hold=%llu leg=%llu tick=%llu atLegEnd=%u settleUs=%llu trackingZeroTargetTicks=%llu trackingStoppedTicks=%llu trackingStops=%llu maxAxisErrorMm=%.9f droppedBefore=%llu\n",
+        PrintParent(sourceG,sourceP,"event=HOLD_MOTION_END session=%llu hold=%llu leg=%llu tick=%llu atLegEnd=%u settleUs=%llu trackingZeroTargetTicks=%llu trackingStoppedTicks=%llu trackingStops=%llu followingErrorMaxMm=%.9f droppedBefore=%llu\n",
             session,hold,leg,tick,s.atEnd?1U:0U,static_cast<unsigned long long>(record.settleUs),
             static_cast<unsigned long long>(record.zeroTargetTicks),static_cast<unsigned long long>(record.stoppedTicks),
             static_cast<unsigned long long>(record.stopCount),record.maxFollowingErrorMm,
@@ -602,18 +575,18 @@ const char* RejectTypedBinding(NCG76SphereGapBinding::Binding& binding,unsigned 
     }
     return nullptr;
 }
-const char* HoldRouteName(const NCG76SphereCycle::Feedback& cycle,bool physicalOrbit) noexcept
+const char* HoldRouteName(const NCG76SphereCycle::Feedback& cycle,bool physical) noexcept
 {
     using R=NCG76SphereCycle::HoldRoute;
     switch(cycle.holdRoute){
     case R::Unselected:return "UNSELECTED";
     case R::CapturedPoint:return "STOP_AT_CAPTURED_POINT";
     case R::TaperCenterline:return "VIA_TAPER_CENTER";
-    case R::RetainedProcessPath:return physicalOrbit&&cycle.retreatMode==2U?"B2_ORIGINAL_PATH":"RETAINED_PROCESS_PATH";
+    case R::RetainedProcessPath:return physical&&cycle.retreatMode==2U?"B2_ORIGINAL_PATH":"RETAINED_PROCESS_PATH";
     default:return "UNKNOWN";
     }
 }
-const char* PhaseName(NCG76SphereCycle::Phase phase,int sourceG=76) noexcept {
+const char* PhaseName(NCG76SphereCycle::Phase phase,const NCG76SphereCycle::Feedback* current=nullptr) noexcept {
     using P=NCG76SphereCycle::Phase;
     switch(phase){
     case P::ContourFinish:return "CONTOUR_FINISH";
@@ -624,7 +597,11 @@ const char* PhaseName(NCG76SphereCycle::Phase phase,int sourceG=76) noexcept {
     case P::HoldBrake:return "HOLD_BRAKE";case P::HoldSettle:return "HOLD_SETTLE";
     case P::HoldToCenter:return "HOLD_TO_CENTER";case P::HoldToStart:return "HOLD_TO_START";
     case P::HeldAtCapturedPoint:return "HELD_AT_CAPTURED_POINT";
-    case P::HeldAtStart:return sourceG==76?"HELD_AT_START":"HELD_IN_PLACE";case P::ResumeToCenter:return "RESUME_TO_CENTER";
+    case P::HeldAtStart:
+        if(current&&current->holdRecoveryPaused)return "HOLD_RECOVERY_PAUSED";
+        if(current&&current->inspectionTraceCount)return "HELD_FOR_INSPECTION";
+        return "HELD_AT_START";
+    case P::ResumeToCenter:return "RESUME_TO_CENTER";
     case P::ResumeToAnchor:return "RESUME_TO_ANCHOR";case P::FaultBrake:return "FAULT_BRAKE";
     case P::FaultSettle:return "FAULT_SETTLE";case P::Complete:return "COMPLETE";case P::Fault:return "FAULT";
     case P::ResumeBrake:return "RESUME_BRAKE";
@@ -674,6 +651,7 @@ const char* CycleFaultName(NCG76SphereCycle::Fault fault) noexcept {
     case F::HoldCapture:return "HOLD_CAPTURE";
     case F::ReturnAdvance:return "RETURN_ADVANCE";
     case F::ShortRetreatBoundaryTimeout:return "SHORT_RETREAT_BOUNDARY_TIMEOUT";
+    case F::FlushHistoryUnavailable:return "FLUSH_HISTORY_UNAVAILABLE";
     default:return "UNKNOWN";}
 }
 bool FailedSphereFeedback(const MotionG76SphereFeedback& report) noexcept {
@@ -686,7 +664,7 @@ void PrintShortRetreatBoundary(const char* event,const MotionG76SphereFeedback& 
     const auto phase=static_cast<NCG76SphereCycle::Phase>(report.shortRetreatBoundaryPhase);
     PrintParent(sourceG,sourceP,"event=SHORT_RETREAT_BOUNDARY_%s session=%llu tick=%llu phase=%s waiting=%u elapsedUs=%llu previousElapsedUs=%llu timeoutUs=%llu shortValid=%u shortActive=%u sourceSequence=%llu GAP=%.6f demandMmMin=%.6f localProgressMm=%.9f localLengthMm=%.9f commandX=%.5f commandY=%.5f commandZ=%.5f commandC=%.5f commandU=%.5f commandV=%.5f actualX=%.5f actualY=%.5f actualZ=%.5f actualC=%.5f actualU=%.5f actualV=%.5f stopped=%u evidence=CONSUMED_RT_SOURCE discharge=0\n",
         event,static_cast<unsigned long long>(report.session),static_cast<unsigned long long>(report.cycle.tick),
-        PhaseName(phase,sourceG),report.shortRetreatBoundaryWaiting?1U:0U,
+        PhaseName(phase),report.shortRetreatBoundaryWaiting?1U:0U,
         static_cast<unsigned long long>(report.shortRetreatBoundaryElapsedUs),
         static_cast<unsigned long long>(previous.shortRetreatBoundaryElapsedUs),
         static_cast<unsigned long long>(report.shortRetreatBoundaryTimeoutUs),
@@ -704,7 +682,7 @@ void PrintSphereRuntimeFailure(const MotionG76SphereFeedback& report,
     const NCG76SphereCycle::Request& request,int line,int sourceG=76,unsigned sourceP=50U) noexcept {
     PrintParent(sourceG,sourceP,"event=FAULT session=%llu line=%d tick=%llu phase=%s nominal=%s cycleFault=%u cause=%s runtimeFault=%u gate=%s started=%u alarm=%u axis=%d discharge=0\n",
         static_cast<unsigned long long>(report.session),line,static_cast<unsigned long long>(report.inputSequence),
-        PhaseName(report.cycle.phase,sourceG),PhaseName(report.cycle.nominalPhase,sourceG),static_cast<unsigned>(report.cycle.fault),
+        PhaseName(report.cycle.phase,&report.cycle),PhaseName(report.cycle.nominalPhase),static_cast<unsigned>(report.cycle.fault),
         CycleFaultName(report.cycle.fault),report.runtimeFault,
         RuntimeFaultName(report.runtimeFault),report.started?1U:0U,static_cast<unsigned>(report.runtimeAlarmCode),static_cast<int>(report.runtimeAlarmAxis));
     const auto& clock=report.cycle.clockFault;
@@ -732,7 +710,7 @@ void PrintSphereRuntimeFailure(const MotionG76SphereFeedback& report,
             MotionG76SphereInputStageName(input.stage),MotionG76SphereInputGateName(input.gate),
             static_cast<int>(input.axis),static_cast<unsigned>(input.flags),static_cast<unsigned>(input.validAxisMask),
             static_cast<unsigned>(input.statusWord),static_cast<int>(input.mode),static_cast<int>(input.rawPosition),
-            PhaseName(input.phaseBeforeFault,sourceG),input.returnGapWorkBeforeFault?1U:0U,input.emptyRxProved?1U:0U,
+            PhaseName(input.phaseBeforeFault),input.returnGapWorkBeforeFault?1U:0U,input.emptyRxProved?1U:0U,
             static_cast<unsigned>(report.transportMissCount),static_cast<unsigned>(report.transportMissLimit));
         if (input.gate == MotionG76SphereInputGate::PdoCycleInvalid) {
             EtherCatPdoExchangeTrace exchange{};
@@ -2501,10 +2479,14 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
     if(processPath)PrintParent(s.sourceG,s.sourceP,"event=FINISH_CONFIG session=%llu required=%u scope=THIS_PARENT rework=RESIDUAL_GAP_PATH periodicE5=INDEPENDENT forcedHeight=NORMAL_E6 discharge=0\n",
         static_cast<unsigned long long>(s.session),s.finishRequiredCount);
     if(processPath){
+        const auto& geometry=s.request.geometry;
+        const bool arc=s.sourceG==2||s.sourceG==3;
         const unsigned requested=s.prepared.explicitB?static_cast<unsigned>(s.pathSource.val('B')):
             s.prepared.inheritedB?s.prepared.inheritedBSource.value:0U;
+        const char* geometryName=s.sourceG==33?"COORDINATED_HELIX":s.sourceG==1?"ANALYTIC_LINE":
+            NCG76SphereRuntimeGeometry::ArcAxialTravelMm(geometry)!=0.0?"ANALYTIC_XYZ_HELIX":"ANALYTIC_ARC";
         PrintParent(s.sourceG,s.sourceP,"event=BEGIN session=%llu pc=%d g=%d geometry=%s Fmode=%s nominalFcapMmMin=%.9f motionCeilingMmMin=%.9f B=%u inheritedB=%u parents=1 layers=0 discharge=0\n",
-            static_cast<unsigned long long>(s.session),s.pc,s.sourceG,s.sourceG==33?"COORDINATED_HELIX":s.sourceG==1?"ANALYTIC_LINE":"ANALYTIC_ARC",
+            static_cast<unsigned long long>(s.session),s.pc,s.sourceG,geometryName,
             s.pathSource.has('F')?"CURRENT_BLOCK_CAP":"PARAMETER_ONLY",s.request.nominalFeedCapMmMin,
             s.processMotionCeiling,s.request.retreatMode,s.prepared.inheritedB?1U:0U);
         if(s.sourceG==33){
@@ -2517,6 +2499,11 @@ WaitConditionFunc NCManager::StartG76SphereSameThread(const NCBlock& block)
                     (g.endMCS[axis]-g.startMCS[axis])/360.0,s.request.retreatMode);
             }
         }
+        if(arc)PrintParent(s.sourceG,s.sourceP,
+            "event=ARC_GEOMETRY session=%llu plane=G%d sweepRad=%.9f radiusMm=%.9f axialMm=%.9f pathMm=%.9f full=%u\n",
+            static_cast<unsigned long long>(s.session),s.frame.rotationPlane,geometry.arcSweepRad,geometry.radiusMm,
+            NCG76SphereRuntimeGeometry::ArcAxialTravelMm(geometry),geometry.travelMm,
+            geometry.arcSweepRad==NCG76SphereRuntimeGeometry::TwoPi?1U:0U);
         PrintParent(s.sourceG,s.sourceP,"event=B_RESOLUTION session=%llu g=%d authoredB=%d requestedB=%u effectiveB=%u forced=%u policy=%s origin=%s discharge=0\n",
             static_cast<unsigned long long>(s.session),s.sourceG,s.prepared.explicitB?static_cast<int>(requested):-1,
             requested,s.request.retreatMode,s.sourceG!=1&&requested!=2U?1U:0U,
@@ -2996,8 +2983,19 @@ void NCManager::CommitG76SphereCaptureSameThread(NCBlockDispatchId dispatch,cons
     // P50 is not a retained legacy history segment. Reusing pre-P50 B2 or
     // return history would bridge across an unrepresented three-dimensional path.
     m_edm171Air->history.Clear();ClearPathCoreReplayHistorySameThread();InvalidatePathCoreReturnCursorSameThread();
-    m_g76Modal.lease=s.owner;m_g76Modal.run=s.run;m_g76Modal.cache=s.cache;m_g76Modal.commit=s.commit;
-    m_g76Modal.mode=s.prepared.requestedB;m_g76Modal.valid=true;
+    const bool circularPath=s.sourceG==2||s.sourceG==3;
+    const bool authoredB=s.pathSource.has('B');
+    if(!circularPath||authoredB){
+        m_g76Modal.lease=s.owner;m_g76Modal.run=s.run;m_g76Modal.cache=s.cache;m_g76Modal.commit=s.commit;
+        // Circles run B2 locally. Only an authored B may change the modal B
+        // seen by the following G01. An omitted B preserves its provenance.
+        m_g76Modal.mode=circularPath?static_cast<unsigned>(s.pathSource.val('B')):s.prepared.requestedB;
+        m_g76Modal.valid=true;
+    }
+    if(circularPath)PrintParent(s.sourceG,s.sourceP,
+        "event=ARC_B_MODE session=%llu blockB=%u effectiveB=%u modalB=%u modalValid=%u modalCommit=%llu\n",
+        static_cast<unsigned long long>(s.session),authoredB?1U:0U,s.prepared.requestedB,m_g76Modal.mode,
+        m_g76Modal.valid?1U:0U,static_cast<unsigned long long>(m_g76Modal.commit));
     PrintParent(s.sourceG,s.sourceP,"event=BOUND session=%llu dispatch=%llu commit=%llu children=1 discharge=0\n",
         static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(s.dispatch),static_cast<unsigned long long>(s.commit));
 }
@@ -3062,16 +3060,19 @@ void NCManager::ServiceG76SphereSameThread()
         if(record.session==s.session&&SameIdentity(record.identity,s.identity)&&record.owner.Matches(s.owner))
             PrintHoldMotionTrace(record,s.sourceG,s.sourceP);
     });
-    if(matching&&s.request.physicalZManual&&s.request.retreatMode==2U&&observed.holdSequence){
+    if(matching&&s.request.physicalZManual){
         MotionG76B2ArcTracking::Summary arc{};
-        if(m_motion.ReadG76B2HoldArc(s.session,s.identity,s.owner,s.b2ArcPublication,arc)){
-            PrintParent(s.sourceG,s.sourceP,"event=B2_HOLD_ARC_TRACK session=%llu hold=%llu direction=%s samples=%llu normalMaxMm=%.9g radialAtPeakMm=%.9g planeAtPeakMm=%.9g actualTick=%llu commandTick=%llu followMaxMm=%.9g followTick=%llu source=PDO\n",
-                static_cast<unsigned long long>(arc.session),static_cast<unsigned long long>(arc.hold),arc.returning?"START":"HOLD",
+        if(m_motion.ReadG76B2ArcTracking(s.session,s.identity,s.owner,s.b2ArcPublication,arc)){
+            const char* scope=arc.flush?"FLUSH":"HOLD";
+            const char* sequence=arc.flush?"leg":"hold";
+            const char* direction=arc.flush?(arc.returning?"RETURN":"RETREAT"):(arc.returning?"START":"HOLD");
+            PrintParent(s.sourceG,s.sourceP,"event=B2_%s_ARC_TRACK session=%llu %s=%llu direction=%s samples=%llu normalMaxMm=%.9g radialAtPeakMm=%.9g planeAtPeakMm=%.9g actualTick=%llu commandTick=%llu followMaxMm=%.9g followTick=%llu source=PDO\n",
+                scope,static_cast<unsigned long long>(arc.session),sequence,static_cast<unsigned long long>(arc.sequence),direction,
                 static_cast<unsigned long long>(arc.samples),std::sqrt(arc.normalSquared),arc.radialMm,arc.planeMm,
                 static_cast<unsigned long long>(arc.normalTick),static_cast<unsigned long long>(arc.commandTick),std::sqrt(arc.followingSquared),
                 static_cast<unsigned long long>(arc.followingTick));
-            PrintParent(s.sourceG,s.sourceP,"event=B2_HOLD_ARC_POINT session=%llu hold=%llu direction=%s actualTick=%llu parentOrdinal=%u radiusMm=%.9g centerXYZ=(%.9g,%.9g,%.9g) cmdXYZ=(%.9g,%.9g,%.9g) actXYZ=(%.9g,%.9g,%.9g)\n",
-                static_cast<unsigned long long>(arc.session),static_cast<unsigned long long>(arc.hold),arc.returning?"START":"HOLD",
+            PrintParent(s.sourceG,s.sourceP,"event=B2_%s_ARC_POINT session=%llu %s=%llu direction=%s actualTick=%llu parentOrdinal=%u radiusMm=%.9g centerXYZ=(%.9g,%.9g,%.9g) cmdXYZ=(%.9g,%.9g,%.9g) actXYZ=(%.9g,%.9g,%.9g)\n",
+                scope,static_cast<unsigned long long>(arc.session),sequence,static_cast<unsigned long long>(arc.sequence),direction,
                 static_cast<unsigned long long>(arc.normalTick),arc.parentOrdinal,arc.radiusMm,arc.center[0],arc.center[1],arc.center[2],
                 arc.command[0],arc.command[1],arc.command[2],arc.actual[0],arc.actual[1],arc.actual[2]);
         }
@@ -3194,6 +3195,9 @@ void NCManager::ServiceG76SphereSameThread()
     }
     const auto& previousCycle=s.feedback.cycle;
     const auto& nextCycle=observed.cycle;
+    if(observed.started&&nextCycle.session==s.session&&nextCycle.flushHistoryWaitSeen&&!previousCycle.flushHistoryWaitSeen)
+        PrintParent(s.sourceG,s.sourceP,"event=FLUSH_HISTORY_WAIT session=%llu observedTick=%llu routeB=2 reason=NO_PROVEN_RETREAT_STATION policy=DEFER_REQUEST source=PHYSICAL_AD discharge=0\n",
+            static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(nextCycle.tick));
     const bool holdRouteChanged=nextCycle.holdActive&&
         (!previousCycle.holdActive||previousCycle.holdSequence!=nextCycle.holdSequence||
          previousCycle.phase!=nextCycle.phase||previousCycle.holdRecoveryPhase!=nextCycle.holdRecoveryPhase||
@@ -3296,8 +3300,13 @@ void NCManager::ServiceG76SphereSameThread()
     const auto& probe=observed.processShadow;
     const auto routeMode=NCG76SphereCycle::EffectiveFlushRouteMode(s.request);
     const bool ballCenterFlush=s.sourceG==76&&NCG76Mode::IsBallScanLiteral(s.sourceP)&&s.request.retreatMode>=3U;
+    const double requestedStroke=static_cast<double>(cycle.flushRequestedHeightMm);
+    const bool historyLimited=s.sourceG!=76&&routeMode==2U&&cycle.flushCheckpointSaved&&
+        cycle.flushSelectedHeightMm>0.0&&
+        requestedStroke-cycle.flushSelectedHeightMm>(std::max)(1.0e-8,requestedStroke*1.0e-6);
     const char* strokePolicy=cycle.flushCenterRoute?(s.request.retreatMode==4U?"E6_ALONG_VERIFIED_PATH":"E6_FROM_VERIFIED_CENTER"):
         ballCenterFlush?(s.request.retreatMode==3U?"E6_ALONG_VISITED_AXIS":"E6_ALONG_VISITED_PATH"):
+        historyLimited?"RETAINED_HISTORY_INSUFFICIENT":
         s.request.physicalZManual&&s.request.retreatMode==2U?"CLAMP_TO_VISITED_PATH":
         observed.returnGapMachiningActive?"BOUNDED_EXISTING_RETURN_STROKE":s.request.physicalZManual?"LIMIT_AT_STOPPED_ANCHOR":
         routeMode==2U&&NCG76OrbitContour::IsZeroDepthExpansion(s.request.geometry)?"VISITED_PLANAR_PATH":"RECIPE_SELECTION";
@@ -3319,7 +3328,7 @@ void NCManager::ServiceG76SphereSameThread()
             if(s.flushDiagnosticEvents++<192U)
                 PrintParent(s.sourceG,s.sourceP,"event=%s session=%llu request=%llu tick=%llu phase=%s completed=%llu checkpoint=%u B=%u routeB=%u leg=%llu selectionRequest=%llu selectionCurrent=%u ordinal=%llu requestedHeightMm=%.7g heightMm=%.12f previousParents=%u deep=%u auxWork=%u historyWork=%u strokePolicy=%s source=%s discharge=0\n",
                     event,static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(sequence),
-                    static_cast<unsigned long long>(cycle.tick),PhaseName(cycle.phase,s.sourceG),
+                    static_cast<unsigned long long>(cycle.tick),PhaseName(cycle.phase,&cycle),
                     static_cast<unsigned long long>(cycle.flushCount),cycle.flushCheckpointSaved?1U:0U,s.request.retreatMode,
                     routeMode,
                     static_cast<unsigned long long>(cycle.flushLegSequence),
@@ -3355,7 +3364,7 @@ void NCManager::ServiceG76SphereSameThread()
                 static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(cycle.tick),
                 observed.returnGapCaptureCount,observed.returnGapHandoffCount,captured?1U:0U,rejoined?1U:0U,
                 observed.returnGapControlActive?1U:0U,observed.returnGapHandoffPending?1U:0U,
-                cycle.flushActive?1U:0U,PhaseName(cycle.phase,s.sourceG),observed.commandMCS[0],observed.commandMCS[1],observed.commandMCS[2],
+                cycle.flushActive?1U:0U,PhaseName(cycle.phase,&cycle),observed.commandMCS[0],observed.commandMCS[1],observed.commandMCS[2],
                 observed.commandMCS[3],observed.commandMCS[4],observed.commandMCS[5],voltageValid?1U:0U,
                 probe.voltageV,probe.referenceV,s.request.physicalZManual?"PHYSICAL_AD":"SOFTWARE_SIMULATION");
     }
@@ -3427,7 +3436,7 @@ void NCManager::ServiceG76SphereSameThread()
             PrintParent(s.sourceG,s.sourceP,"event=FEED_SELECTION session=%llu tick=%llu nextGapRole=%s scale=%.9f overridePct=%.6f nextSignedTargetMmMin=%.6f phase=%s layer=%u history=%u flush=%u hold=%u discharge=0\n",
                 static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(shadow.tick),
                 NCG76SphereGapProcess::FeedRoleName(shadow.selectedFeedRole),shadow.selectedScaleMmPerVoltMin,
-                shadow.selectedOverridePercent,shadow.signedGapSpeedMmMin,PhaseName(cycle.phase,s.sourceG),cycle.layerIndex,
+                shadow.selectedOverridePercent,shadow.signedGapSpeedMmMin,PhaseName(cycle.phase,&cycle),cycle.layerIndex,
                 cycle.gapHistoryActive?1U:0U,cycle.flushActive?1U:0U,cycle.holdActive?1U:0U);
         const int direction=valid?(shadow.signedGapSpeedMmMin>0.0?1:shadow.signedGapSpeedMmMin<0.0?-1:0):0;
         if(coherent&&(!s.gapDiagnosticInitialized||phaseChanged||s.gapLastDirection!=direction||
@@ -3437,7 +3446,7 @@ void NCManager::ServiceG76SphereSameThread()
             if(s.gapDiagnosticEvents++<64U)
                 PrintParent(s.sourceG,s.sourceP,"event=%s session=%llu tick=%llu valid=%u phase=%s layer=%u voltageV=%.3f signedTargetMmMin=%.6f eligible=%u suspended=%u %sWorkUs=%llu pending=%u reason=%s source=%s motionApplied=%u actualSignedMmMin=%.6f discharge=0\n",
                     s.request.physicalZManual?"PHYSICAL_GAP":"SIM_GAP",static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(shadow.tick),valid?1U:0U,
-                    PhaseName(observed.cycle.phase,s.sourceG),observed.cycle.layerIndex,valid?shadow.voltageV:0.0,
+                    PhaseName(cycle.phase,&cycle),observed.cycle.layerIndex,valid?shadow.voltageV:0.0,
                     valid?shadow.signedGapSpeedMmMin:0.0,valid&&shadow.eligible?1U:0U,shadow.suspended?1U:0U,
                     s.request.physicalZManual?"eligible":"simulated",static_cast<unsigned long long>(valid?shadow.simulatedWorkUs:0ULL),valid&&shadow.pending?1U:0U,
                     NCG76SphereGapProcess::ReasonName(shadow.reason),s.request.physicalZManual?"PHYSICAL_AD":"SOFTWARE_SIMULATION",gapApplied?1U:0U,
@@ -3449,7 +3458,7 @@ void NCManager::ServiceG76SphereSameThread()
             PrintParent(s.sourceG,s.sourceP,"event=FLUSH_REQUEST session=%llu request=%llu tick=%llu workUs=%llu phase=%s layer=%u candidateX=%.9f candidateY=%.9f candidateZ=%.9f time=%s candidateOnly=1 stoppedProof=0 motionApplied=0 discharge=0\n",
                 static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(shadow.requestSequence),
                 static_cast<unsigned long long>(shadow.requestTick),static_cast<unsigned long long>(shadow.simulatedWorkUs),
-                PhaseName(shadow.nominalPhase,s.sourceG),shadow.layerIndex,shadow.candidateMCS[0],shadow.candidateMCS[1],shadow.candidateMCS[2],
+                PhaseName(shadow.nominalPhase),shadow.layerIndex,shadow.candidateMCS[0],shadow.candidateMCS[1],shadow.candidateMCS[2],
                 s.request.physicalZManual?"PHYSICAL_GAP_ELIGIBLE":"SIMULATED_WORK");
         }
         // A long pending request needs a live snapshot even after the
@@ -3464,7 +3473,7 @@ void NCManager::ServiceG76SphereSameThread()
             PrintParent(s.sourceG,s.sourceP,"event=FLUSH_PENDING_STATUS session=%llu request=%llu tick=%llu requestedAt=%llu B=%u phase=%s accepted=%llu completed=%llu active=%u returnAck=%u transportPaused=%u progressMm=%.9f lengthMm=%.9f commandZ=%.9f actualZ=%.9f actualValid=%u GAP=%.3f discharge=0\n",
                 static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(shadow.requestSequence),
                 static_cast<unsigned long long>(shadow.tick),static_cast<unsigned long long>(shadow.requestTick),
-                cycle.retreatMode,PhaseName(cycle.phase,s.sourceG),
+                cycle.retreatMode,PhaseName(cycle.phase,&cycle),
                 static_cast<unsigned long long>(cycle.flushRequestSequence),
                 static_cast<unsigned long long>(cycle.flushCompletedSequence),cycle.flushActive?1U:0U,
                 observed.returnGapHandoffPending?1U:0U,observed.transportPaused?1U:0U,
@@ -3523,7 +3532,7 @@ void NCManager::ServiceG76SphereSameThread()
         const bool pointsValid=cycle.holdRecoveryEnabled&&cycle.holdRecoveryPhase>=3U&&cycle.holdRecoveryPhase<=8U;
         PrintParent(s.sourceG,s.sourceP,"event=HOLD_ROUTE session=%llu hold=%llu B=%u motionRoute=%s phase=%s stage=%u paused=%u pointsValid=%u anchorX=%.9f anchorY=%.9f anchorZ=%.9f processX=%.9f processY=%.9f processZ=%.9f declared=%u effective=%u available=%u jog=%u trace=%u E5=RESET_ROUND discharge=0\n",
             static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(cycle.holdSequence),
-            cycle.retreatMode,HoldRouteName(cycle,s.sourceG==76&&s.request.physicalZManual),PhaseName(cycle.phase,s.sourceG),
+            cycle.retreatMode,HoldRouteName(cycle,s.request.physicalZManual),PhaseName(cycle.phase,&cycle),
             static_cast<unsigned>(cycle.holdRecoveryPhase),cycle.holdRecoveryPaused?1U:0U,pointsValid?1U:0U,
             observed.holdRetreatAnchorMCS[0],observed.holdRetreatAnchorMCS[1],observed.holdRetreatAnchorMCS[2],
             observed.holdProcessPointMCS[0],observed.holdProcessPointMCS[1],observed.holdProcessPointMCS[2],
@@ -3537,22 +3546,22 @@ void NCManager::ServiceG76SphereSameThread()
         if(cycle.held&&NCG76SphereCycle::IsHeldPhase(cycle.phase))
             PrintParent(s.sourceG,s.sourceP,"event=HELD session=%llu hold=%llu B=%u path=%s tick=%llu nominalProgressMm=%.9f commandX=%.9f commandY=%.9f commandZ=%.9f actualX=%.9f actualY=%.9f actualZ=%.9f freshStartRequired=1 discharge=0\n",
                 static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(cycle.holdSequence),
-                cycle.retreatMode,HoldRouteName(cycle,s.sourceG==76&&s.request.physicalZManual),static_cast<unsigned long long>(cycle.tick),cycle.nominalProgressMm,
+                cycle.retreatMode,HoldRouteName(cycle,s.request.physicalZManual),static_cast<unsigned long long>(cycle.tick),cycle.nominalProgressMm,
                 observed.commandMCS[0],observed.commandMCS[1],observed.commandMCS[2],
                 observed.actualMCS[0],observed.actualMCS[1],observed.actualMCS[2]);
         if(s.diagnosticEvents++<512U||observed.terminal||observed.cycle.held){
             PrintParent(s.sourceG,s.sourceP,"event=STATE session=%llu tick=%llu phase=%s layer=%u finishedLayers=%u progress=%.9f held=%u heldRequal=%llu xyzTol=%.9f rotaryTol=%.9f flushActive=%u request=%llu flushes=%llu discharge=0\n",
                 static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(observed.cycle.tick),
-                PhaseName(observed.cycle.phase,s.sourceG),observed.cycle.layerIndex,observed.cycle.completedLayers,
+                PhaseName(cycle.phase,&cycle),observed.cycle.layerIndex,observed.cycle.completedLayers,
                 observed.cycle.nominalProgressMm,observed.cycle.held?1U:0U,
                 static_cast<unsigned long long>(cycle.heldRequalificationSequence),observed.positionToleranceMm,observed.rotaryToleranceDeg,cycle.flushActive?1U:0U,
                 static_cast<unsigned long long>(cycle.flushRequestSequence),static_cast<unsigned long long>(cycle.flushCount));
             if(cycle.gapHistoryActive||cycle.historyBoundarySequence||cycle.historyReturnSequence)
                 PrintParent(s.sourceG,s.sourceP,"event=HISTORY_STATE session=%llu tick=%llu phase=%s active=%u boundary=%llu returned=%llu nominal=%s layer=%u X=%.9f Y=%.9f Z=%.9f scope=%s depth=1 previousProgressMm=%.9f previousLengthMm=%.9f E5=%s discharge=0\n",
                     static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(cycle.tick),
-                    PhaseName(cycle.phase,s.sourceG),cycle.gapHistoryActive?1U:0U,
+                    PhaseName(cycle.phase,&cycle),cycle.gapHistoryActive?1U:0U,
                     static_cast<unsigned long long>(cycle.historyBoundarySequence),
-                    static_cast<unsigned long long>(cycle.historyReturnSequence),PhaseName(cycle.nominalPhase,s.sourceG),
+                    static_cast<unsigned long long>(cycle.historyReturnSequence),PhaseName(cycle.nominalPhase),
                     cycle.layerIndex,observed.commandMCS[0],observed.commandMCS[1],observed.commandMCS[2],
                     cycle.previousParentHistoryReady?"PREVIOUS_PARENT":"SAME_PARENT",
                     cycle.previousParentProgressMm,cycle.previousParentLengthMm,
@@ -3561,7 +3570,7 @@ void NCManager::ServiceG76SphereSameThread()
             // return/resume; it is deliberately not the excursion's position.
             const auto& p=s.process;
             PrintParent(s.sourceG,s.sourceP,"event=PROCESS_CURSOR session=%llu valid=%u phase=%s role=%u stage=%u layer=%u piece=%u radiusMm=%.9f depthMm=%.9f stationMm=%.9f saved=%u atNominal=%u nominalValid=%u gap=0 discharge=0\n",
-                static_cast<unsigned long long>(s.session),p.valid?1U:0U,PhaseName(observed.cycle.phase,s.sourceG),
+                static_cast<unsigned long long>(s.session),p.valid?1U:0U,PhaseName(cycle.phase,&cycle),
                 static_cast<unsigned>(p.role),static_cast<unsigned>(p.nominal.cursor.span.stage),
                 p.nominal.cursor.span.layerIndex,static_cast<unsigned>(p.nominal.cursor.span.pieceIndex),
                 p.layerRadiusMm,p.layerDepthMm,p.nominal.cursor.stationMm,
@@ -3579,19 +3588,19 @@ void NCManager::ServiceG76SphereSameThread()
                 PrintParent(s.sourceG,s.sourceP,"event=%s session=%llu request=%llu B=%u routeB=%u phase=%s leg=%llu stationMm=%.9f anchorStationMm=%.9f checkpoint=%u requestedHeightMm=%.7g heightMm=%.12f previousParents=%u auxWork=%u strokePolicy=%s E5=SUSPENDED discharge=0\n",
                     finishFlush?"FINISH_FLUSH_ROUTE":"FLUSH_ROUTE",static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(diagnosticSequence),
                     s.request.retreatMode,routeMode,
-                    PhaseName(cycle.phase,s.sourceG),static_cast<unsigned long long>(cycle.flushLegSequence),
+                    PhaseName(cycle.phase,&cycle),static_cast<unsigned long long>(cycle.flushLegSequence),
                     cycle.flushPathStationMm,cycle.flushAnchorStationMm,cycle.flushCheckpointSaved?1U:0U,
                     static_cast<double>(cycle.flushRequestedHeightMm),cycle.flushSelectedHeightMm,
                     static_cast<unsigned>(cycle.flushPreviousParentsUsed),observed.returnGapMachiningActive?1U:0U,
                     strokePolicy);
                 PrintParent(s.sourceG,s.sourceP,"event=%s session=%llu request=%llu B=%u phase=%s leg=%llu stageSpeedMmMin=%.6f selectedMmMin=%.6f targetMmMin=%.6f remainingMm=%.9f approachActive=%u initialSlowActive=%u E5=SUSPENDED discharge=0\n",
                     finishFlush?"FINISH_FLUSH_SPEED":"FLUSH_SPEED",static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(diagnosticSequence),
-                    s.request.retreatMode,PhaseName(cycle.phase,s.sourceG),static_cast<unsigned long long>(cycle.flushLegSequence),
+                    s.request.retreatMode,PhaseName(cycle.phase,&cycle),static_cast<unsigned long long>(cycle.flushLegSequence),
                     cycle.speedMmS*60.0,cycle.flushSelectedFeedMmMin,cycle.flushTargetFeedMmMin,
                     cycle.flushRemainingMm,cycle.flushApproachActive?1U:0U,cycle.flushInitialSlowActive?1U:0U);
                 PrintParent(s.sourceG,s.sourceP,"event=%s session=%llu request=%llu phase=%s X=%.9f Y=%.9f Z=%.9f nominalX=%.9f nominalY=%.9f nominalZ=%.9f checkpoint=%u nominalValid=%u discharge=0\n",
                     finishFlush?"FINISH_FLUSH_POSITION":"FLUSH_POSITION",static_cast<unsigned long long>(s.session),static_cast<unsigned long long>(diagnosticSequence),
-                    PhaseName(cycle.phase,s.sourceG),observed.commandMCS[0],observed.commandMCS[1],observed.commandMCS[2],
+                    PhaseName(cycle.phase,&cycle),observed.commandMCS[0],observed.commandMCS[1],observed.commandMCS[2],
                     p.nominal.position[0],p.nominal.position[1],p.nominal.position[2],cycle.flushCheckpointSaved?1U:0U,
                     p.valid&&p.nominal.valid?1U:0U);
             }
@@ -3871,7 +3880,7 @@ bool NCManager::TryResumeG76SphereSameThread(std::uint64_t startSequence)
         !NCG76SphereCycle::IsHeldPhase(s.feedback.cycle.phase)){
         PrintParent(s.sourceG,s.sourceP,"event=START_CONSUMED session=%llu reason=%s freshStartRequired=1 discharge=0\n",
             static_cast<unsigned long long>(s.session),s.feedback.cycle.holdRecoveryEnabled?
-            "WAIT_HOLD_RECOVERY_READY":s.sourceG==76?"WAIT_HELD_PROOF":"WAIT_HELD_IN_PLACE");return true;
+            "WAIT_HOLD_RECOVERY_READY":"WAIT_HELD_PROOF");return true;
     }
     if(!s.bound){
         RejectG76SphereSameThread("RESUME_UNBOUND",AlarmManager::NC_START_UNBOUND);return true;

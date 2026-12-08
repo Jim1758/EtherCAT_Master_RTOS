@@ -6,10 +6,13 @@
 #include "NCPositioningDryRun.h"
 #include "NCPhysicalProgramControl.h"
 #include "NCFinishPolicy.h"
+#include "NCWorkCoordinateCode.h"
 #include "NCG33Source.h"
 #include "NCPositionHelix.h"
 #include "NCMachiningTimePolicy.h"
 #include "NCG80Direct.h"
+#include "HmiMeasureWire.h"
+#include "HmiManualMotionSource.h"
 #include "NCG80GrooveCall.h"
 #include "NCG80MeasureCall.h"
 #include "NCSpindleSource.h"
@@ -146,13 +149,14 @@ namespace
 
     // EDM382 capability assertion is deliberately distinct from HOLD history.
     // It changes no source grant, Motion frame, feed, E row or generator output.
-    bool ManualGapZAssertion382(const NCParsedBlock& parsed,const NCBlock& block) noexcept
+    bool DecodeManualGapAssertion(const NCParsedBlock& parsed,const NCBlock& block) noexcept
     {
-        if(block.isEmpty||block.isBlockSkip||block.isGoto||!block.hasG||block.gCode!=181||
-           block.gCount!=1||block.gCodes[0]!=181||block.mCount!=0||!block.has('P')||(block.val('P')!=382.0&&block.val('P')!=384.0&&block.val('P')!=385.0&&block.val('P')!=386.0)||
+        constexpr int command=NCGCodeSemantics::ManualGapAssertionCode;
+        if(block.isEmpty||block.isBlockSkip||block.isGoto||!block.hasG||block.gCode!=command||
+           block.gCount!=1||block.gCodes[0]!=command||block.mCount!=0||!block.has('P')||(block.val('P')!=382.0&&block.val('P')!=384.0&&block.val('P')!=385.0&&block.val('P')!=386.0)||
            parsed.error!=NCParseError::NONE||parsed.controlType!=NCParsedControlType::NONE||parsed.isEmpty||
            parsed.isBlockSkip||parsed.dependsOnMacroState||parsed.duplicateAddressMask||parsed.gCount!=1||parsed.mCount!=0)return false;
-        double code=0.0;if(!NCHoldPolicy::LiteralNumber(parsed.gExpressions[0],code)||code!=181.0)return false;
+        double code=0.0;if(!NCHoldPolicy::LiteralNumber(parsed.gExpressions[0],code)||code!=command)return false;
         for(char address='A';address<='Z';++address){
             if(parsed.has(address)!=block.has(address))return false;
             if(!block.has(address))continue;
@@ -858,6 +862,8 @@ bool NCManager::LoadProgram(const std::string& filepath)
 
 void NCManager::ChangeMode(NCOperationMode newMode)
 {
+    if (m_state != NCState::IDLE && m_state != NCState::READY && m_state != NCState::P_END)
+        return;
     if (newMode != m_mode)
     {
         m_edm149Confirmation = EDM149Confirmation{};
@@ -890,6 +896,250 @@ void NCManager::ChangeMode(NCOperationMode newMode)
     {
         Reset();
     }
+}
+
+HmiCoordinateSetup::Result NCManager::ApplyHmiCoordinateSetupSameThread(
+    const HmiCoordinateSetup::Page& request)
+{
+    using HmiCoordinateSetup::Kind;
+    using HmiCoordinateSetup::Result;
+    const auto kind = static_cast<Kind>(request.kind);
+    const NCState state = GetState();
+    if ((kind != Kind::SetOrigins && kind != Kind::SelectWcs) ||
+        request.requestId == 0ULL || (request.expectedUnit != 0 && request.expectedUnit != 1) ||
+        !IsNCWorkCoordinateCode(request.expectedWcs))
+        return Result::Invalid;
+    if (request.expectedMode != static_cast<std::int32_t>(m_mode) ||
+        request.expectedNcState != static_cast<std::int32_t>(state) ||
+        request.expectedWcs != CoordSys.GetCurrentWCSGCode() ||
+        request.expectedUnit != (CoordSys.isInchMode ? 1 : 0) ||
+        request.expectedCoordinateRevision == 0ULL ||
+        request.expectedCoordinateRevision != CoordSys.GetCoordinateRevisionSameThread())
+        return Result::Stale;
+    if (kind == Kind::SetOrigins)
+    {
+        if (request.axisMask == 0U || (request.axisMask & ~HmiCoordinateSetup::AxisBits) != 0U ||
+            (request.rotaryMask & ~request.axisMask) != 0U)
+            return Result::Invalid;
+        for (unsigned axis = 0U; axis < 8U; ++axis)
+            if ((request.axisMask & (1U << axis)) != 0U && !std::isfinite(request.targets[axis]))
+                return Result::Invalid;
+    }
+    else if (request.axisMask != 0U || request.rotaryMask != 0U ||
+        !CoordSys.IsHmiWcsRowAvailable(request.targetWcs))
+        return Result::Invalid;
+
+    AlarmManager::MotionAdmissionReservation admission{};
+    const auto check = CheckHmiCoordinateMutationSameThread(state, request.axisMask,
+        request.rotaryMask, &admission);
+    if (check != Result::Applied) return check;
+    AlarmManager& alarms = AlarmManager::GetInstance();
+    const bool applied = kind == Kind::SetOrigins
+        ? CoordSys.ApplyCoordinateOrigins(request.axisMask, request.targets, this, false)
+        : CoordSys.SetWCS(request.targetWcs, this, false);
+    // Once the table changes, report it truthfully even if a later alarm wins.
+    (void)alarms.EndMotionAdmission(admission);
+    return applied ? Result::Applied : Result::Unsupported;
+}
+
+HmiCoordinateSetup::Result NCManager::CheckHmiCoordinateMutationSameThread(NCState state,
+    std::uint32_t axisMask, std::uint32_t rotaryMask,
+    AlarmManager::MotionAdmissionReservation* admission)
+{
+    using HmiCoordinateSetup::Result;
+    const auto rejectNotIdle = [admission](const char* reason)
+    {
+        if (admission != nullptr) RtPrintf("[HMI-COORD] rejected: %s\n", reason);
+        return Result::NotIdle;
+    };
+    if (Close_System_Com_flag || m_programRunStartPending || Homing.IsActive() || IsG80ActiveSameThread() ||
+        m_lifecycleInterruptionShadow.IsActive())
+        return Result::Conflict;
+    if ((m_mode != NCOperationMode::MANUAL && m_mode != NCOperationMode::MDI) ||
+        (state != NCState::READY && state != NCState::IDLE && state != NCState::P_END) ||
+        (m_edmState != EDMState::READY && m_edmState != EDMState::STOP) ||
+        CoordSys.IsTranslationRunFrozen())
+        return rejectNotIdle("NC_CONTEXT_OR_TRANSLATION_FROZEN");
+
+    AlarmManager& alarms = AlarmManager::GetInstance();
+    const auto alarmRevision = alarms.GetUpdateCount();
+    const auto owner = m_motion.GetMotionOwnerLease();
+    const auto epoch = m_motion.GetCurrentExecutionEpoch();
+    if (alarms.HasAlarm() || (owner.owner != MotionOwner::NONE && owner.owner != MotionOwner::IDLE_HOLD) ||
+        m_motion.HasPendingSafetyOrRecoveryRequests() || !m_motion.IsGroupNCDrained() ||
+        m_motion.GetAxisCommandMailboxDepth() != 0U)
+        return rejectNotIdle("ALARM_OWNER_OR_PENDING_MOTION");
+
+    // The encoder derivative and final drive PDO velocity include idle
+    // servo holding corrections. The RT publication separately reports
+    // NC commands, axis motion states, and pending group work.
+    const auto settle = m_motion.GetStopSettleSnapshot();
+    if (settle.publicationGeneration == 0ULL || settle.sampleSequence == 0ULL ||
+        settle.existingAxisCount == 0U)
+        return rejectNotIdle("RT_MOTION_SAMPLE_UNAVAILABLE");
+    if (settle.groupActive || settle.commandQueueDepth != 0U ||
+        settle.commandIngressDepth != 0U || settle.commandReplayDepth != 0U ||
+        settle.nonIdleAxisCount != 0U || settle.commandMovingAxisCount != 0U)
+        return rejectNotIdle("ACTIVE_OR_QUEUED_MOTION");
+
+    for (unsigned axis = 0U; axis < 8U; ++axis)
+    {
+        const auto& actualAxis = m_motion.GetAxisContext(static_cast<int>(axis));
+        if (actualAxis.isExist && (actualAxis.isFault || actualAxis.state != MotionState::MotionState_IDLE))
+            return rejectNotIdle("AXIS_FAULT_OR_NOT_IDLE");
+        const auto bit = 1U << axis;
+        if ((axisMask & bit) == 0U) continue;
+        if (!actualAxis.isExist) return rejectNotIdle("AXIS_UNAVAILABLE");
+        const bool rotary = actualAxis.axisType == AxisType::ROTARY ||
+            actualAxis.axisType == AxisType::ROTARY_CONTINUOUS;
+        if (rotary != ((rotaryMask & bit) != 0U) ||
+            (!rotary && actualAxis.axisType != AxisType::LINEAR))
+            return Result::Stale;
+    }
+
+    if (admission == nullptr) return Result::Applied;
+    if (!alarms.BeginMotionAdmission(alarmRevision, *admission))
+        return rejectNotIdle("ALARM_ADMISSION");
+    if (GetState() != state || !alarms.IsMotionAdmissionCurrent(*admission) ||
+        !m_motion.GetMotionOwnerLease().Matches(owner) ||
+        (owner.owner == MotionOwner::IDLE_HOLD && !m_motion.IsMotionOwnerLeaseCurrent(owner)) ||
+        m_motion.GetCurrentExecutionEpoch() != epoch || m_motion.HasPendingSafetyOrRecoveryRequests() ||
+        m_motion.GetCommandIngressSize() != 0U || m_motion.GetAxisCommandMailboxDepth() != 0U)
+    {
+        (void)alarms.EndMotionAdmission(*admission);
+        return rejectNotIdle("ADMISSION_CHANGED");
+    }
+    return Result::Applied;
+}
+
+bool NCManager::IsHmiWcsWriteReadySameThread() noexcept
+{
+    return CheckHmiCoordinateMutationSameThread(GetState(), 0U, 0U, nullptr) ==
+        HmiCoordinateSetup::Result::Applied;
+}
+
+HmiWcs::Result NCManager::ApplyHmiWcsSameThread(const HmiWcs::Request& request,
+    HmiWcs::SaveRetry& retry, std::uint32_t& flags)
+{
+    using HmiWcs::Kind;
+    using HmiWcs::Result;
+    flags = 0U;
+    const auto kind = static_cast<Kind>(request.kind);
+    const auto state = GetState();
+    const int target = request.targetCode;
+    const bool isExt = target == 0;
+    const bool isWorkpiece = HmiWcs::IsWorkpieceTarget(target);
+    const bool isElectrodeOffset = HmiWcs::IsElectrodeOffsetTarget(target);
+    int row = 0;
+    if (isWorkpiece) row = target - HmiWcs::WorkpieceTargetBase - 1;
+    if (isElectrodeOffset) row = target - HmiWcs::ElectrodeOffsetTargetBase - 1;
+    if ((!isExt && !isWorkpiece && !isElectrodeOffset && !TryDecodeNCWorkCoordinateCode(target, row)) ||
+        request.requestId == 0U ||
+        request.issuedAtMs == 0U || (kind != Kind::ApplyAndSave && kind != Kind::RetrySave) ||
+        (request.expectedUnit != 0 && request.expectedUnit != 1) ||
+        !IsNCWorkCoordinateCode(request.expectedCurrentWcs))
+        return Result::Invalid;
+    if (request.expectedMode != static_cast<std::int32_t>(m_mode) ||
+        request.expectedNcState != static_cast<std::int32_t>(state) ||
+        request.expectedCurrentWcs != CoordSys.GetCurrentWCSGCode() ||
+        request.expectedUnit != (CoordSys.isInchMode ? 1 : 0) ||
+        request.expectedRevision == 0ULL ||
+        request.expectedRevision != CoordSys.GetCoordinateRevisionSameThread())
+        return Result::Stale;
+
+    bool fields[HmiWcs::AxisCount] = {};
+    double values[HmiWcs::AxisCount] = {};
+    if (kind == Kind::ApplyAndSave)
+    {
+        const auto allowedFields = isWorkpiece ? HmiWcs::WorkpieceFieldBits : HmiWcs::AxisBits;
+        if (request.axisMask == 0U || (request.axisMask & ~allowedFields) != 0U ||
+            (request.rotaryMask & ~request.axisMask) != 0U || request.priorApplyRequestId != 0U ||
+            request.confirmation != HmiWcs::RequiredConfirmation(target)) return Result::Invalid;
+        if (isWorkpiece && request.rotaryMask != (request.axisMask & HmiWcs::WorkpieceAngleBits))
+            return Result::Invalid;
+        for (unsigned axis = 0U; axis < HmiWcs::AxisCount; ++axis)
+        {
+            if ((request.axisMask & (1U << axis)) == 0U) continue;
+            if (!std::isfinite(request.targets[axis])) return Result::Invalid;
+            fields[axis] = true;
+            values[axis] = HmiWcs::RoundNativeStorageValue(request.targets[axis]);
+            if (!std::isfinite(values[axis])) return Result::Invalid;
+        }
+        if (isWorkpiece || isElectrodeOffset)
+        {
+            const auto& table = isWorkpiece ? CoordSys.m_WorkOffset : CoordSys.m_ToolOffset;
+            const auto expectedRows = isWorkpiece ? HmiWcs::WorkpieceCount : HmiWcs::ElectrodeOffsetCount;
+            if (table.size() != expectedRows || table[row].size() != HmiWcs::AxisCount)
+                return Result::Unsupported;
+            for (unsigned field = 0U; field < HmiWcs::AxisCount; ++field)
+                if (!std::isfinite(fields[field] ? values[field] : table[row][field])) return Result::Invalid;
+        }
+        else
+        {
+            if (CoordSys.m_WCSTable.size() != HmiWcs::WcsCount) return Result::Unsupported;
+            const auto first = isExt ? 0U : static_cast<unsigned>(row);
+            const auto limit = isExt ? HmiWcs::WcsCount : first + 1U;
+            // Every origin affected by an EXT write, or the single chosen WCS
+            // otherwise, must still have a finite nominal machine position.
+            for (std::size_t i = first; i < limit; ++i)
+            {
+                const auto& tableRow = CoordSys.m_WCSTable[i];
+                if (tableRow.size() != HmiWcs::AxisCount) return Result::Unsupported;
+                for (unsigned axis = 0U; axis < HmiWcs::AxisCount; ++axis)
+                {
+                    if (!fields[axis]) continue;
+                    const double unchanged = isExt ? tableRow[axis] : CoordSys.extOffset[axis];
+                    if (!std::isfinite(unchanged) || !std::isfinite(unchanged + values[axis]))
+                        return Result::Invalid;
+                }
+            }
+        }
+    }
+    else
+    {
+        if (request.axisMask != 0U || request.rotaryMask != 0U || request.confirmation != 0U ||
+            request.priorApplyRequestId == 0U) return Result::Invalid;
+        if (retry.appliedRequestId != request.priorApplyRequestId ||
+            retry.appliedRevision != request.expectedRevision || retry.targetCode != target)
+            return Result::Stale;
+    }
+
+    // Only a later NC G168/G169 operation may change the active transform.
+    if (isWorkpiece && CoordSys.isWorkpieceRotationActive && CoordSys.currentWCode == row + 1)
+        return Result::Conflict;
+    if (isElectrodeOffset && HmiWcs::ActiveElectrodeOffset(CoordSys.toolLengthMode, CoordSys.currentHCode) == row + 1)
+        return Result::Conflict;
+
+    AlarmManager::MotionAdmissionReservation admission{};
+    // Workpiece fields describe a fixed XYZ/IJK frame independently of the
+    // configured machine axes. The common gate still checks all real motion.
+    const auto check = CheckHmiCoordinateMutationSameThread(state,
+        isWorkpiece ? 0U : request.axisMask, isWorkpiece ? 0U : request.rotaryMask, &admission);
+    if (check != HmiCoordinateSetup::Result::Applied)
+        return static_cast<Result>(check);
+    bool applied = true;
+    if (kind == Kind::ApplyAndSave)
+    {
+        const int tableType = isWorkpiece ? 3 : (isElectrodeOffset ? 2 : (isExt ? 0 : 1));
+        applied = CoordSys.ApplyCoordinateTableValues(tableType, row, fields, values, this, false);
+        if (applied)
+        {
+            flags = HmiWcs::Applied;
+            retry.appliedRequestId = request.requestId;
+            retry.appliedRevision = CoordSys.GetCoordinateRevisionSameThread();
+            retry.targetCode = target;
+        }
+    }
+    // File service runs on the same slow NC-owner task as legacy saves. It
+    // never holds the Alarm reservation or raises a new Alarm on I/O failure.
+    (void)AlarmManager::GetInstance().EndMotionAdmission(admission);
+    if (!applied) return Result::Unsupported;
+    const bool saved = isWorkpiece ? CoordSys.SaveWorkOffset() : (isElectrodeOffset ? CoordSys.SaveToolOffset() :
+        (isExt ? CoordSys.SaveExtOffset() : CoordSys.SaveWCSTable()));
+    if (!saved) return Result::SaveFailed;
+    flags |= HmiWcs::Saved;
+    retry = HmiWcs::SaveRetry{};
+    return Result::Success;
 }
 
 std::size_t NCManager::FindExecutionRecordIndex(NCBlockDispatchId dispatch) const noexcept
@@ -1142,12 +1392,95 @@ void NCManager::TryRollbackHomingResume() noexcept
 // ==========================================
 void NCManager::CycleStart()
 {
+    CycleStartSameThread(false);
+}
+
+void NCManager::CycleStartHmiMeasureSameThread()
+{
+    CycleStartSameThread(true);
+}
+
+void NCManager::CycleStartHmiManualMotionSameThread(std::uint64_t generation)
+{
+    if (generation != NC_PROGRAM_CACHE_GENERATION_INVALID)
+        CycleStartSameThread(false, generation);
+}
+
+bool NCManager::IsHmiManualMotionImageSameThread(std::uint64_t generation) const noexcept
+{
+    return generation != NC_PROGRAM_CACHE_GENERATION_INVALID &&
+        generation == m_hmiManualMotion.cache && generation == ManualProgramGenerationSameThread();
+}
+
+bool NCManager::IsHmiManualMotionStartContextCurrentSameThread() const noexcept
+{
+    return !m_isG66Active && m_macroStack.empty() &&
+        CoordSys.GetCoordinateRevisionSameThread() == m_hmiManualMotion.coordinateRevision;
+}
+
+bool NCManager::DidHmiManualMotionCompleteSameThread(std::uint64_t generation) const noexcept
+{
+    return IsHmiManualMotionImageSameThread(generation) &&
+        m_hmiManualMotion.run != NC_PROGRAM_RUN_ID_INVALID &&
+        m_hmiManualMotion.completedRun == m_hmiManualMotion.run;
+}
+
+bool NCManager::CancelPendingHmiManualMotionStartSameThread(std::uint64_t generation) noexcept
+{
+    if (!m_programRunStartPending || m_pendingProgramRunMode != NCOperationMode::MANUAL ||
+        m_pendingProgramRunCacheGeneration != generation || !IsHmiManualMotionImageSameThread(generation))
+        return false;
+    ReleasePendingProgramRunMotionOwner();
+    ClearPendingProgramRunStart(true);
+    m_programEndBoundary.Cancel();
+    m_programEndAlarmRaised = false;
+    return true;
+}
+
+void NCManager::CycleStartSameThread(bool hmiMeasure, std::uint64_t hmiManualGeneration)
+{
     ExecutionRecordHoldExit observeAcceptedHold{*this};
     // FIX13: record every explicit START, including a consumed EDM94 rejection.
     ++m_startDiagnosticRequests;
+    const bool freshStart = m_state == NCState::READY || m_state == NCState::P_END;
+    const bool guardedManual = m_mode == NCOperationMode::MANUAL &&
+        IsHmiManualMotionImageSameThread(ManualProgramGenerationSameThread());
+    if (hmiManualGeneration != NC_PROGRAM_CACHE_GENERATION_INVALID)
+    {
+        if (!guardedManual || !freshStart || m_programRunStartPending ||
+            m_hmiManualMotion.startConsumed || m_hmiManualMotion.cache != hmiManualGeneration ||
+            !IsHmiManualMotionStartContextCurrentSameThread())
+        {
+            m_startDiagnosticEvent = "HMI_MANUAL_MOTION_START_REJECTED";
+            m_startDiagnosticFinish = "BLOCKED";
+            return;
+        }
+        m_hmiManualMotion.startConsumed = true;
+    }
+    else if (guardedManual && freshStart)
+    {
+        // A retained image always requires a fresh HMI transaction. A normal
+        // button edge can still resume the current run in HOLD.
+        m_startDiagnosticEvent = "HMI_MANUAL_MOTION_NEW_REQUEST_REQUIRED";
+        m_startDiagnosticFinish = "BLOCKED";
+        return;
+    }
+
+    const bool guardedImage = m_mode == NCOperationMode::MDI &&
+        m_hmiMeasureAdmission.Owns(m_mdiProgramCache.GetGeneration());
+    if (hmiMeasure ? (!guardedImage || m_hmiMeasureAdmission.execution != 0U) :
+        (guardedImage && !m_programRunStartPending &&
+            (m_state == NCState::READY || m_state == NCState::P_END)))
+    {
+        m_startDiagnosticEvent = "HMI_MEASURE_REVIEW_REQUIRED";
+        m_startDiagnosticFinish = "BLOCKED";
+        PrintProgramStartDiagnostic();
+        return;
+    }
     if (g_PLC)
     {
-        bool startBlocked = g_PLC->Get_C(NCPLC::C::EMERGENCY_STOP) ||
+        bool startBlocked = g_PLC->HasLatchedPlcAlarm() ||
+            g_PLC->Get_C(NCPLC::C::EMERGENCY_STOP) ||
             g_PLC->Get_C(NCPLC::C::RESET) ||
             g_PLC->Get_C(NCPLC::C::CONTROLLED_STOP);
         for (int axis = 0; axis < NCPLC::AXIS_COUNT && !startBlocked; ++axis)
@@ -2570,7 +2903,11 @@ void NCManager::Reset()
         return;
     }
 
-    if (!resetAlarms.ClearUnderMotionAdmission(clearAdmission))
+    // Alarm clearing and the PLC's completed AL image share the scan lock.
+    const bool alarmsCleared = g_PLC
+        ? g_PLC->ClearAlarmsUnderReset(resetAlarms, clearAdmission)
+        : resetAlarms.ClearUnderMotionAdmission(clearAdmission);
+    if (!alarmsCleared)
     {
         (void)resetAlarms.EndMotionAdmission(clearAdmission);
         m_resetContinuationPhase =
@@ -6362,14 +6699,22 @@ void NCManager::ProcessExecutionEngine()
                     ChangeState(NCState::HOLD);return;
                 }
             }
-            // EDM331 validates the actual resolved authored row before any
-            // coordinate transition or source-capture side effect. This is
-            // not lookahead; only ExecuteBlock below commits the declaration.
+            // Each standalone setting is checked against the authored row
+            // before coordinate transitions. ExecuteBlock owns its effect.
+            if(NCGCodeSemantics::Contains(block,NCGCodeSemantics::ManualGapAssertionCode)&&
+                !DecodeManualGapAssertion(parsedBlock,block)){
+                const int alarm=AlarmManager::EDM_CFG_ASSERT_SOURCE;
+                markDispatchFailed(static_cast<std::uint32_t>(alarm));
+                RtPrintf("[EDM382] event=ASSERT_REJECT alarm=%d pc=%d line=%d reason=STANDALONE_LITERAL_G189 beforeFrame=1\n",
+                    alarm,currentPC,sourceLineNumber);
+                AlarmManager::GetInstance().Trigger(alarm,sourceLineNumber);
+                ChangeState(NCState::HOLD);return;
+            }
             if(NCGCodeSemantics::Contains(block,NCHoldPolicy::DeclarationCode)){
                 std::uint32_t ignored=0U;
-                if(!NCHoldPolicy::DecodeAuthored(parsedBlock,block,ignored)&&!ManualGapZAssertion382(parsedBlock,block)){
+                if(!NCHoldPolicy::DecodeAuthored(parsedBlock,block,ignored)){
                     markDispatchFailed(static_cast<std::uint32_t>(AlarmManager::G_Code_Invalid_parameter));
-                    RtPrintf("[HOLD] build=EDM332 event=DECLARATION_REJECT pc=%d line=%d reason=STANDALONE_LITERAL_G181_P0_TO_15_OR_P382_P384_P385_P386 beforeFrame=1\n",currentPC,sourceLineNumber);
+                    RtPrintf("[HOLD] build=EDM332 event=DECLARATION_REJECT pc=%d line=%d reason=STANDALONE_LITERAL_G181_P_COUNT beforeFrame=1\n",currentPC,sourceLineNumber);
                     AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter,sourceLineNumber);
                     ChangeState(NCState::HOLD);return;
                 }
@@ -7796,53 +8141,57 @@ bool NCManager::ValidateHoldPolicyBlockSameThread(const NCBlock& block,int pc,in
         m_currentExecutingBlockDispatchId!=NC_BLOCK_DISPATCH_ID_INVALID&&source&&source->sourceLineNumber==line&&
         NCHoldPolicy::DecodeAuthored(source->parsedBlock,block,count);
     if(!valid&&report){
-        RtPrintf("[HOLD] build=EDM332 event=DECLARATION_REJECT pc=%d line=%d reason=STANDALONE_LITERAL_G181_P0_TO_15\n",pc,line);
+        RtPrintf("[HOLD] build=EDM332 event=DECLARATION_REJECT pc=%d line=%d reason=STANDALONE_LITERAL_G181_P_COUNT\n",pc,line);
         AlarmManager::GetInstance().Trigger(AlarmManager::G_Code_Invalid_parameter,line);
         ChangeState(NCState::HOLD);
     }
     return valid;
 }
 
+bool NCManager::CommitManualGapAssertionSameThread(const NCBlock& block,int pc,int line)
+{
+    const NCProgramCache* program=m_macroStack.empty()?&GetBaseProgramCache():m_macroStack.back().program;
+    const auto* source=program?program->TryGetLine(pc):nullptr;
+    unsigned axes=0U;
+    for(unsigned axis=0U;axis<8U;++axis)
+        if(m_motion.GetAxisContext(static_cast<int>(axis)).isExist)axes|=1U<<axis;
+    const auto& config=EDM382::Current();
+    const bool sourceValid=m_state==NCState::RUN&&m_mode==NCOperationMode::MEMORY&&
+        m_currentExecutingBlockDispatchId!=NC_BLOCK_DISPATCH_ID_INVALID&&source&&
+        source->sourceLineNumber==line&&DecodeManualGapAssertion(source->parsedBlock,block);
+    if(!sourceValid||!EDM382::AssertionReady(config,m_recipe.Current().eCode,axes)){
+        int alarm;
+        if (!sourceValid) alarm = AlarmManager::EDM_CFG_ASSERT_SOURCE;
+        else if (config.configurationInvalid || config.requiredECode != 210U) alarm = EDM382::FileAlarm(config,AlarmManager::EDM_CFG_ASSERT_CONFIG);
+        else if (!config.enabled) alarm = AlarmManager::EDM_CFG_ASSERT_DISABLED;
+        else if (!config.manualExternalPower) alarm = AlarmManager::EDM_CFG_ASSERT_POWER;
+        else if (m_recipe.Current().eCode != config.requiredECode) alarm = AlarmManager::EDM_CFG_ASSERT_E;
+        else if ((axes & 7U) != 7U) alarm = AlarmManager::EDM_CFG_ASSERT_XYZ;
+        else if (axes & ~0x3fU) alarm = AlarmManager::EDM_CFG_ASSERT_AXIS_MASK;
+        else alarm = AlarmManager::EDM_PROCESS_CONFIG_INVALID;
+        RtPrintf("[EDM382] event=ASSERT_REJECT alarm=%d pc=%d line=%d source=%u enabled=%u invalid=%u manualExternalPower=%u E=%u requiredE=%u axisMask=%u motionSubmitted=0 generatorAuthority=NONE\n",
+            alarm,pc,line,sourceValid?1U:0U,config.enabled?1U:0U,config.configurationInvalid?1U:0U,
+            config.manualExternalPower?1U:0U,static_cast<unsigned>(m_recipe.Current().eCode),
+            config.requiredECode,axes);
+        AlarmManager::GetInstance().Trigger(alarm,line);
+        ChangeState(NCState::HOLD);return false;
+    }
+    RtPrintf("[EDM382] event=ASSERT_ACCEPT pc=%d line=%d E=%u axisMask=%u feeds=NORMAL_PARAMETER_E_ROW motionSubmitted=0 sourceGrant=UNCHANGED generatorAuthority=NONE externalPowerOff=UNCONFIRMED\n",
+        pc,line,static_cast<unsigned>(m_recipe.Current().eCode),axes);
+    return true;
+}
+
 bool NCManager::CommitHoldPolicySameThread(const NCBlock& block,int pc,int line)
 {
-    if(block.has('P')&&(block.val('P')==382.0||block.val('P')==384.0||block.val('P')==385.0||block.val('P')==386.0)){
-        const NCProgramCache* program=m_macroStack.empty()?&GetBaseProgramCache():m_macroStack.back().program;
-        const auto* source=program?program->TryGetLine(pc):nullptr;
-        unsigned axes=0U;
-        for(unsigned axis=0U;axis<8U;++axis)
-            if(m_motion.GetAxisContext(static_cast<int>(axis)).isExist)axes|=1U<<axis;
-        const auto& config=EDM382::Current();
-        const bool sourceValid=m_state==NCState::RUN&&m_mode==NCOperationMode::MEMORY&&
-            m_currentExecutingBlockDispatchId!=NC_BLOCK_DISPATCH_ID_INVALID&&source&&
-            source->sourceLineNumber==line&&ManualGapZAssertion382(source->parsedBlock,block);
-        if(!sourceValid||!EDM382::AssertionReady(config,m_recipe.Current().eCode,axes)){
-            int alarm;
-            if (!sourceValid) alarm = AlarmManager::EDM_CFG_ASSERT_SOURCE;
-            else if (config.configurationInvalid || config.requiredECode != 210U) alarm = EDM382::FileAlarm(config,AlarmManager::EDM_CFG_ASSERT_CONFIG);
-            else if (!config.enabled) alarm = AlarmManager::EDM_CFG_ASSERT_DISABLED;
-            else if (!config.manualExternalPower) alarm = AlarmManager::EDM_CFG_ASSERT_POWER;
-            else if (m_recipe.Current().eCode != config.requiredECode) alarm = AlarmManager::EDM_CFG_ASSERT_E;
-            else if ((axes & 7U) != 7U) alarm = AlarmManager::EDM_CFG_ASSERT_XYZ;
-            else if (axes & ~0x3fU) alarm = AlarmManager::EDM_CFG_ASSERT_AXIS_MASK;
-            else alarm = AlarmManager::EDM_PROCESS_CONFIG_INVALID;
-            RtPrintf("[EDM382] event=ASSERT_REJECT alarm=%d pc=%d line=%d source=%u enabled=%u invalid=%u manualExternalPower=%u E=%u requiredE=%u axisMask=%u motionSubmitted=0 generatorAuthority=NONE\n",
-                alarm,pc,line,sourceValid?1U:0U,config.enabled?1U:0U,config.configurationInvalid?1U:0U,
-                config.manualExternalPower?1U:0U,static_cast<unsigned>(m_recipe.Current().eCode),
-                config.requiredECode,axes);
-            AlarmManager::GetInstance().Trigger(alarm,line);
-            ChangeState(NCState::HOLD);return false;
-        }
-        RtPrintf("[EDM382] event=ASSERT_ACCEPT pc=%d line=%d E=%u axisMask=%u feeds=NORMAL_PARAMETER_E_ROW motionSubmitted=0 sourceGrant=UNCHANGED generatorAuthority=NONE externalPowerOff=UNCONFIRMED\n",
-            pc,line,static_cast<unsigned>(m_recipe.Current().eCode),axes);
-        return true;
-    }
     if(!ValidateHoldPolicyBlockSameThread(block,pc,line))return false;
     std::uint32_t count=0U;
-    if(!NCHoldPolicy::Decode(block,count)||!m_holdPolicy.Commit(count))return false;
+    if(!NCHoldPolicy::Decode(block,count))return false;
+    m_holdPolicy.Commit(count);
     // Pure executed NC setting: no Motion frame, feed, source or output change.
     // M30 retains the last declaration for observation; RESET or base-source
     // replacement clears it. G76's complete NC command counts as one parent.
-    RtPrintf("[HOLD] build=EDM332 event=DECLARATION_COMMITTED pc=%d line=%d previousParents=%u currentParentStart=1 g76Parent=WHOLE_NC_COMMAND motionSubmitted=0\n",pc,line,count);
+    RtPrintf("[HOLD] build=EDM332 event=DECLARATION_COMMITTED pc=%d line=%d previousParents=%u requestedPreviousParents=%u retainedLimit=%u currentParentStart=1 g76Parent=WHOLE_NC_COMMAND motionSubmitted=0\n",
+        pc,line,GetHoldRetreatSegmentsSameThread(),count,NCHoldPolicy::MaximumPreviousParents);
     return true;
 }
 
@@ -7855,6 +8204,21 @@ bool NCManager::IsG80GrooveFrameCurrentSameThread(NCProgramFrameId frameId,
     return frame.grooveG65 && frame.grooveIssued && frame.frameId == frameId &&
         cycle && IsMeasurementMacroFile(frame.programName,cycle) && frame.program &&
         frame.program->GetGeneration() == cache && frame.currentPC == pc;
+}
+
+int NCManager::HmiMeasureCodeForBlockSameThread(const NCBlock& block, int pc) const noexcept
+{
+    if (m_mode != NCOperationMode::MDI || m_state != NCState::RUN || !m_macroStack.empty() ||
+        m_isG66Active || pc != GetActiveDispatchPC() || !HmiMeasure::IsCode(block.gCode) ||
+        !block.hasG || block.isBlockSkip || block.isGoto || block.gCount != 1 || block.mCount != 0 ||
+        block.gCodes[0] != block.gCode)
+        return 0;
+    const auto* row = GetBaseProgramCache().TryGetLine(pc);
+    if (!row || row->parsedBlock.gCount != 1 || row->parsedBlock.mCount != 0 ||
+        !NCMachiningTimePolicy::ExactIntegerLiteral(row->parsedBlock.gExpressions[0],
+            static_cast<unsigned>(block.gCode)))
+        return 0;
+    return block.gCode;
 }
 
 bool NCManager::CheckGrooveRowSameThread(const NCBlock& block, int pc, int line)
@@ -7900,6 +8264,15 @@ bool NCManager::CheckGrooveRowSameThread(const NCBlock& block, int pc, int line)
         }
     }
     if (valid) return true;
+    const int hmiCode = direct ? HmiMeasureCodeForBlockSameThread(block, pc) : 0;
+    if (hmiCode && !m_g80.active && !m_g80.staged)
+    {
+        // Preserve the typed MDI syntax failure without altering the active cycle image.
+        m_hmiMeasureAdmissionFailure.cache = GetBaseProgramCache().GetGeneration();
+        m_hmiMeasureAdmissionFailure.run = m_pathCoreLiveBookkeeping.currentRunToken;
+        m_hmiMeasureAdmissionFailure.code = hmiCode;
+        m_hmiMeasureAdmissionFailure.alarm = AlarmManager::G80_GROOVE_CALL;
+    }
     AlarmManager::GetInstance().Trigger(AlarmManager::G80_GROOVE_CALL,line);
     ChangeState(NCState::HOLD);
     return false;
@@ -8470,6 +8843,9 @@ void NCManager::ExecuteBlock(
     // EDM331 is a standalone pure NC setting. Reject its entire authored row
     // before spindle/tool/recipe/frame effects; do not route P through any
     // coordinate parameter-owner guard or capture a Motion frame for it.
+    if(NCGCodeSemantics::Contains(inputBlock,NCGCodeSemantics::ManualGapAssertionCode)){
+        (void)CommitManualGapAssertionSameThread(inputBlock,sourcePC,sourceLineNumber);return;
+    }
     if(NCGCodeSemantics::Contains(inputBlock,NCHoldPolicy::DeclarationCode)){
         (void)CommitHoldPolicySameThread(inputBlock,sourcePC,sourceLineNumber);return;
     }
@@ -8586,7 +8962,7 @@ void NCManager::ExecuteBlock(
         const bool polarR = IsNCPolarRadiusArcNotationAllowed(CoordSys.activePlane, CoordSys.isAbsoluteMode,
             CoordSys.isPolarCoordinateActive, CoordSys.toolRadiusMode);
         arcShapeAlarm = NCOrdinaryBlockAlarm::Arc(block, true, CoordSys.isInchMode ? 20 : 21,
-            CoordSys.isPolarCoordinateActive, CoordSys.activePlane, polarR, polarR);
+            CoordSys.isPolarCoordinateActive, CoordSys.activePlane, polarR, polarR, true);
     }
     if (!edmProcessPath &&
         ((explicitArc && (arcShapeAlarm || m_pathFeed.pending)) ||
@@ -9182,8 +9558,24 @@ bool NCManager::LoadManualAuto(const std::string& manualContent)
 // ==========================================
 // 🌟 整合版：動態載入短程式碼 (自動判斷 MDI 還是 MANUAL)
 // ==========================================
-bool NCManager::LoadDynamicCode(const std::string& content)
+bool NCManager::LoadDynamicCode(const std::string& content, const HmiMeasure::Request* measurement)
 {
+    return LoadDynamicCodeSameThread(content, measurement, false);
+}
+
+bool NCManager::LoadHmiManualMotionSameThread(const std::string& content)
+{
+    return LoadDynamicCodeSameThread(content, nullptr, true);
+}
+
+bool NCManager::LoadDynamicCodeSameThread(const std::string& content,
+    const HmiMeasure::Request* measurement, bool hmiManualMotion)
+{
+    if (hmiManualMotion && (m_mode != NCOperationMode::MANUAL ||
+        (m_state != NCState::READY && m_state != NCState::P_END) || m_programRunStartPending ||
+        m_isG66Active || !m_macroStack.empty()))
+        return false;
+
     if (m_state == NCState::RESET_STATE)
     {
         return false;
@@ -9231,24 +9623,57 @@ bool NCManager::LoadDynamicCode(const std::string& content)
         return false;
     }
 
+    if (hmiManualMotion &&
+        (!HmiManualMotion::IsValidSource(newProgramCache,
+             CoordSys.isG68Active || CoordSys.isWorkpieceRotationActive) ||
+         (newProgramCache.Size() > 1U &&
+             (CoordSys.isPolarCoordinateActive || CoordSys.IsManualFrameEnabled()))))
+        return false;
+
+    if (measurement)
+    {
+        // A reviewed measurement has exactly one source block. A preceding
+        // modal, motion, or macro block could otherwise run before the
+        // measurement's native admission check.
+        const auto* row = newProgramCache.TryGetLine(0);
+        if (m_mode != NCOperationMode::MDI || newProgramCache.Size() != 1U || !row ||
+            !IsNCWorkCoordinateCode(static_cast<int>(measurement->wcsCode)) ||
+            !HmiMeasure::MatchesModal(*measurement, CoordSys.GetCoordinateRevisionSameThread(),
+                static_cast<std::uint32_t>(CoordSys.GetCurrentWCSGCode()),
+                static_cast<std::uint32_t>(CoordSys.activePlane), CoordSys.isInchMode))
+            return false;
+        const auto& block = row->parsedBlock;
+        if (block.isEmpty || block.error != NCParseError::NONE || block.isBlockSkip ||
+            block.hasPlcSyntax || block.dependsOnMacroState || block.duplicateAddressMask ||
+            block.controlType != NCParsedControlType::NONE || block.gCount != 1 || block.mCount != 0 ||
+            !NCMachiningTimePolicy::ExactIntegerLiteral(block.gExpressions[0], measurement->gCode))
+            return false;
+    }
+
+    // A guarded manual load only stages the next image. The previous move
+    // can still hold position under IDLE_HOLD; only the bound START may take
+    // over from that owner and publish the next execution epoch.
     BeginLifecycleInterruptionShadow(
         NCLifecycleInterruptionCause::DYNAMIC_CODE_REPLACED,
-        true);
+        !hmiManualMotion);
     CancelProgramEndBoundary();
     ClearCompletionWaitBoundary(true);
     CancelGMBlockTransaction(true);
     CancelSingleBlockShadow(true);
     CancelFeedHoldBoundaryShadow(true);
     m_waitCallback = nullptr;
-    ReleaseProgramMotionOwner();
-    const MotionExecutionEpoch replacementEpoch =
-        m_motion.BeginNewExecutionEpoch(
-            GetMotionCommandSourceForMode(m_mode));
-    if (replacementEpoch == MOTION_EXECUTION_EPOCH_INVALID)
+    if (!hmiManualMotion)
     {
-        return false;
+        ReleaseProgramMotionOwner();
+        const MotionExecutionEpoch replacementEpoch =
+            m_motion.BeginNewExecutionEpoch(
+                GetMotionCommandSourceForMode(m_mode));
+        if (replacementEpoch == MOTION_EXECUTION_EPOCH_INVALID)
+        {
+            return false;
+        }
+        RecordLifecycleInterruptionEpochPublished(replacementEpoch);
     }
-    RecordLifecycleInterruptionEpochPublished(replacementEpoch);
 
     // Dynamic Code 也是新的 Base Program Source；先摧毀所有指向 Macro
     // Cache 的 Frame，再清除 Cache，避免保留舊檔案或懸空指標。
@@ -9259,6 +9684,21 @@ bool NCManager::LoadDynamicCode(const std::string& content)
     m_macroProgramPC = -1;
 
     *targetProgram = std::move(newProgramCache);
+    if (hmiManualMotion)
+    {
+        m_hmiManualMotion = HmiManualMotionRun{};
+        m_hmiManualMotion.cache = targetProgram->GetGeneration();
+        m_hmiManualMotion.coordinateRevision = CoordSys.GetCoordinateRevisionSameThread();
+    }
+    if (m_mode == NCOperationMode::MDI)
+    {
+        m_hmiMeasureAdmission = HmiMeasure::Admission{};
+        if (measurement)
+        {
+            m_hmiMeasureAdmission.request = *measurement;
+            m_hmiMeasureAdmission.generation = m_mdiProgramCache.GetGeneration();
+        }
+    }
     *targetPC = 0;
     *targetCommittedPC = -1;
     m_lastProgramCommit = NCProgramCommitSnapshot{};
@@ -9527,7 +9967,10 @@ bool NCManager::IsPendingProgramRunStartIdentityCurrent() const noexcept
         GetBaseProgramScope() == m_pendingProgramRunScope &&
         GetBaseProgramCache().GetGeneration() ==
         m_pendingProgramRunCacheGeneration;
-    if (!sourceIdentityCurrent)
+    if (!sourceIdentityCurrent ||
+        (m_pendingProgramRunMode == NCOperationMode::MANUAL &&
+            IsHmiManualMotionImageSameThread(m_pendingProgramRunCacheGeneration) &&
+            !IsHmiManualMotionStartContextCurrentSameThread()))
     {
         return false;
     }
@@ -9757,9 +10200,9 @@ bool NCManager::ProcessPendingProgramRunStart() noexcept
     }
     m_startDiagnosticEvent = "CHECK_LOAD_AND_REPLACEMENT";
     const auto replacement = m_lifecycleInterruptionShadow.GetSnapshot();
-    if (replacement.active &&
-        replacement.cause == NCLifecycleInterruptionCause::PROGRAM_REPLACED &&
-        !replacement.expectsEpochChange)
+    if (replacement.active && !replacement.expectsEpochChange &&
+        (replacement.cause == NCLifecycleInterruptionCause::PROGRAM_REPLACED ||
+            replacement.cause == NCLifecycleInterruptionCause::DYNAMIC_CODE_REPLACED))
     {
         // Ordinary NC observations close the inert replacement before START
         // can publish an epoch. Never count two observations inside LOAD.
@@ -10077,7 +10520,16 @@ bool NCManager::ProcessPendingProgramRunStart() noexcept
 
     // BN: this is the completed fresh-start admission, never a provisional RUN.
     m_startDiagnosticEvent = "ARM_RUN_SOURCE";
+    if (m_pendingProgramRunMode == NCOperationMode::MANUAL &&
+        IsHmiManualMotionImageSameThread(m_pendingProgramRunCacheGeneration))
+        m_hmiManualMotion.run = m_programEndBoundary.GetSnapshot().run.runId;
+
+    const auto previousRun = m_pathCoreLiveBookkeeping.currentRunToken;
     ArmPathCoreLiveRetentionSameThread();
+    if (m_mode == NCOperationMode::MDI &&
+        m_hmiMeasureAdmission.Owns(m_pendingProgramRunCacheGeneration) &&
+        previousRun != m_pathCoreLiveBookkeeping.currentRunToken)
+        m_hmiMeasureAdmission.execution = m_pathCoreLiveBookkeeping.currentRunToken;
     // The fresh Start has already proved quiescence and committed ownership.
     // Reserve the run identity now; the values freeze at its first motion.
     RetireFixedTranslationSameThread();
@@ -10363,6 +10815,12 @@ void NCManager::FinalizeProgramEnd()
     if (m_state.compare_exchange_strong(expectedState, endState,
         std::memory_order_acq_rel, std::memory_order_acquire))
     {
+        if (m_mode == NCOperationMode::MANUAL &&
+            IsHmiManualMotionImageSameThread(edmEnd.run.cacheGeneration) &&
+            m_hmiManualMotion.run != NC_PROGRAM_RUN_ID_INVALID &&
+            m_hmiManualMotion.run == edmEnd.run.runId)
+            m_hmiManualMotion.completedRun = edmEnd.run.runId;
+
         m_positioningDryRun = false;
         EndExecutionRecordRunSameThread(NCExecutionRecordWire::Completed);
         CommitEDMPhysicalSequenceEndSameThread();

@@ -46,7 +46,7 @@ EDM_ALARM(EDM_CFG_DISCHARGE_GAIN, 4448, 4020, "該軸的加工增益無法解析
 EDM_ALARM(EDM_CFG_FLUSH_GAIN, 4449, 4020, "該軸的排渣增益無法解析", "Flushing servo gains could not be resolved for the indicated axis")
 EDM_ALARM(EDM_CFG_INSTALL_GAIN_BANK, 4450, 4020, "核心未接受實體放電軸增益表", "Motion rejected the physical EDM axis gain banks at startup")
 EDM_ALARM(EDM_CFG_INSTALL_COLLISION, 4451, 4020, "核心未接受定位防撞參數", "Motion rejected collision protection configuration at startup")
-EDM_ALARM(EDM_CFG_ASSERT_SOURCE, 4452, 4020, "G181 放電宣告須來自 MEMORY 中正在執行的原始程式行", "G181 EDM declaration lacks its original running MEMORY program line")
+EDM_ALARM(EDM_CFG_ASSERT_SOURCE, 4452, 4020, "G189 放電檢查須在 MEMORY 以獨立一行下達，P 可用 382、384、385、386", "Use G189 on its own line in the running MEMORY program with P382, P384, P385 or P386.")
 EDM_ALARM(EDM_CFG_ASSERT_CONFIG, 4453, 4020, "實體放電設定檔無效，請檢查 EDMManualGapZConfig.txt", "Invalid physical EDM configuration in EDMManualGapZConfig.txt")
 EDM_ALARM(EDM_CFG_ASSERT_DISABLED, 4454, 4020, "實體放電模式尚未啟用", "Physical EDM mode is disabled")
 EDM_ALARM(EDM_CFG_ASSERT_POWER, 4455, 4020, "實體放電未設定為外部手動電源模式", "External manual discharge power mode is not configured")

@@ -1,6 +1,7 @@
 #pragma once
 #include "NCPLCMap.h"
 #include "MotionExecutionContract.h"
+#include "HmiHandJogWire.h"
 #include <cstdint>
 
 class NCManager;
@@ -37,6 +38,9 @@ private:
     void ProcessSafetyInputs();       // 處理 Emergency / Protection / Hard Limit
     void ProcessManualInputs();       // 處理 JOG / Fine JOG / INCH / MPG
     bool ProcessG213ManualInputs(bool safetyBlocked) noexcept;
+    void ProcessHmiHandJog(bool safetyBlocked) noexcept;
+    void ServiceHmiHandJogStop() noexcept;
+    bool HmiHandJogAxisAllowed(int index, int direction, bool starting) noexcept;
     void ProcessHomeInputs();         // 處理 HOME Sensor / HOME Request
     void ProcessAuxiliaryHandshake(); // 處理 M / S / T Auxiliary Handshake
 
@@ -147,6 +151,15 @@ private:
     bool m_jogActive[NCPLC::AXIS_COUNT] = { false, false, false, false, false, false, false, false }; // 各軸 Manual Motion Ownership
 
     int m_lastMPGCount = 0;             // 上一個 Scan 的 DR200 累積 Count (用來取得本 Scan 的 MPG Delta Count)
+
+    HmiHandJog::Lease m_hmiHandJog{};
+    MotionOwnerLease m_hmiHandJogOwner{};
+    MotionExecutionEpoch m_hmiHandJogEpoch = MOTION_EXECUTION_EPOCH_INVALID;
+    std::uint64_t m_hmiHandJogBoot = 0U, m_hmiHandJogLastClockMs = 0U, m_hmiHandJogStopSequence = 0U;
+    unsigned m_hmiHandJogStopScans = 0U;
+    int m_hmiHandJogNcMode = -1, m_hmiHandJogSpeedSetting = 0;
+    bool m_hmiHandJogContinuous = false;
+    double m_hmiHandJogDeceleration = 0.0;
 
     std::uint64_t m_g213ManualSession = 0U;
     ManualMoveMode m_g213ManualInputMode = ManualMoveMode::NONE;

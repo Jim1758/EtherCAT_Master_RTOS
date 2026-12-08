@@ -18,6 +18,53 @@ namespace
     // Published during PLC startup. The NC and PLC callbacks must not enter
     // the CRT's thread-safe local static initialization path in RTSS.
     std::atomic<std::uint64_t> g_ncPlcQpcFrequency{ 0 };
+
+    std::vector<std::int32_t> BuildMonitorVariableIndex(
+        const std::unordered_map<int32_t, PLCCustomVar>& vars)
+    {
+        std::vector<std::int32_t> hashes;
+        hashes.reserve(vars.size());
+        for (const auto& entry : vars)
+            hashes.push_back(entry.first);
+        std::sort(hashes.begin(), hashes.end(), [](std::int32_t left, std::int32_t right) {
+            return static_cast<std::uint32_t>(left) < static_cast<std::uint32_t>(right);
+        });
+        return hashes;
+    }
+
+    bool HasPlcAlarmPrefix(const std::string& name) noexcept
+    {
+        return name.size() >= 2 && (name[0] == 'A' || name[0] == 'a') &&
+            (name[1] == 'L' || name[1] == 'l');
+    }
+
+    bool HasAlarmBits(const PlcExtensionPage::AlarmBits& bits) noexcept
+    {
+        for (const auto word : bits)
+            if (word != 0U)
+                return true;
+        return false;
+    }
+
+    // AL may be used by a normal contact or OUT, without admitting it as
+    // a numeric operand or through the external SetMemory interface.
+    bool AllowsPlcAlarmOperands(const PLCInstruction& instruction) noexcept
+    {
+        if (instruction.op2.region == PLC_AL_OPERAND_REGION)
+            return false;
+        if (instruction.op1.region != PLC_AL_OPERAND_REGION)
+            return true;
+        if (instruction.op1.dataType != 1 || instruction.op1.payload.address < 0 ||
+            instruction.op1.payload.address >= MAX_PLC_AL)
+            return false;
+        switch (instruction.opCode)
+        {
+        case 1: case 2: case 5: case 6: case 7: case 74: case 75:
+            return true;
+        default:
+            return false;
+        }
+    }
 }
 
 std::uint64_t NCPlcTimeFromCounter(std::int64_t ticks) noexcept
@@ -256,6 +303,7 @@ void PLCManager::RecordRuntimeFault(
     int32_t operandRegion,
     int32_t operandAddress)
 {
+    m_plcAlarmScanFault = true;
     const bool duplicateSameInstruction =
         m_runtimeDiagnostics.faultActive &&
         m_runtimeDiagnostics.lastFaultRunCount == PLC_RunCount &&
@@ -579,7 +627,10 @@ bool PLCManager::ParseLogicProgramFile(
     if (!readExact(header, 8))
         return false;
 
-    if (std::memcmp(header, "RTOS_PLC", 8) != 0)
+    // An AL-bearing program must fail load on legacy cores, before any
+    // ladder can run with its user-alarm outputs silently unsupported.
+    const bool allowsAlarmOperands = std::memcmp(header, "RTOS_AL1", 8) == 0;
+    if (!allowsAlarmOperands && std::memcmp(header, "RTOS_PLC", 8) != 0)
         return false;
 
     bool sawEndTag = false;
@@ -680,9 +731,18 @@ bool PLCManager::ParseLogicProgramFile(
             if (!readExact(&inst, sizeof(PLCInstruction)))
                 return false;
 
-            if (!IsSupportedOpcode(inst.opCode))
+            if (!IsSupportedOpcode(inst.opCode) || !AllowsPlcAlarmOperands(inst))
+                return false;
+            if (!allowsAlarmOperands && inst.op1.region == PLC_AL_OPERAND_REGION)
                 return false;
 
+            if (inst.opCode == 7 && inst.op1.region == PLC_AL_OPERAND_REGION)
+            {
+                // The legacy scheduler executes cyclic tasks only.
+                if (newTask.type != 1)
+                    return false;
+                newTask.alarmOutputsNeedObservation = true;
+            }
             newTask.instructions.push_back(inst);
         }
 
@@ -792,6 +852,14 @@ void PLCManager::Init()
     std::memset(m_DR, 0, sizeof(m_DR));
     std::memset(m_F, 0, sizeof(m_F));
     std::memset(m_L, 0, sizeof(m_L));
+    m_pendingPlcAlarms.fill(0);
+    m_programPlcAlarms.fill(0);
+    m_activePlcAlarms.fill(0);
+    m_latchedPlcAlarms.fill(0);
+    m_hasLatchedPlcAlarm.store(0U, std::memory_order_release);
+    m_plcAlarmChangeSequence = 0;
+    m_lastValidPlcAlarmScanMs = 0;
+    m_newPlcAlarmProgram = true;
 
     ApplyNCRuntimeFeedback(NCPlcRuntimeFeedback{});
 
@@ -839,6 +907,7 @@ void PLCManager::Close_PLC()
     std::memset(m_DR, 0, sizeof(m_DR));
     std::memset(m_F, 0, sizeof(m_F));
     std::memset(m_L, 0, sizeof(m_L));
+    m_lastValidPlcAlarmScanMs = 0;
     std::memset(m_CNT, 0, sizeof(m_CNT));
     ApplyNCRuntimeFeedback(NCPlcRuntimeFeedback{});
 
@@ -868,6 +937,7 @@ bool PLCManager::LoadLogicProgram(const std::string& filepath)
         return false;
     }
 
+    auto monitorVariableHashes = BuildMonitorVariableIndex(tempVars);
     // Atomic ownership handoff. Existing memory points are not changed.
     {
         AutoLockCS lock(&m_logicCS);
@@ -879,6 +949,10 @@ bool PLCManager::LoadLogicProgram(const std::string& filepath)
         Set_C(NCPLC::C::SPARK_EDGE_POWER_OFF, false);
         m_tasks.swap(tempTasks);
         m_customVars.swap(tempVars);
+        m_monitorVariableHashes.swap(monitorVariableHashes);
+        m_newPlcAlarmProgram = true;
+        m_programPlcAlarms.fill(0);
+        m_lastValidPlcAlarmScanMs = 0;
         ResetAllStatefulDevices();
         ResetRuntimeDiagnosticsUnsafe();
         ResetScanHealthUnsafe();
@@ -979,6 +1053,7 @@ bool PLCManager::IsValidOperandAddress(const PLCOperand& op) const {
     case 9: return addr >= 0 && addr < MAX_PLC_F;
     case 10: return addr >= 0 && addr < MAX_PLC_L;
     case 12: return addr >= 0 && addr < MAX_PLC_CNT;
+    case PLC_AL_OPERAND_REGION: return op.dataType == 1 && addr >= 0 && addr < MAX_PLC_AL;
     default: return false;
     }
 }
@@ -1033,6 +1108,14 @@ int32_t PLCManager::GetOperandAsInt(const PLCOperand& op) {
 }
 
 bool PLCManager::GetOperandAsBool(const PLCOperand& op) {
+    if (op.region == PLC_AL_OPERAND_REGION) {
+        if (!IsValidOperandAddress(op)) {
+            RecordRuntimeFault(PLCRuntimeFaultCode::InvalidOperand, op.region, op.payload.address);
+            return false;
+        }
+        const auto address = static_cast<unsigned>(op.payload.address);
+        return (m_pendingPlcAlarms[address / 64U] & (std::uint64_t{1} << (address % 64U))) != 0;
+    }
     if (op.region == 5) {
         const int index = op.payload.address;
         if (!IsValidTimerIndex(index)) {
@@ -1123,6 +1206,20 @@ void PLCManager::SetOperandFromInt(const PLCOperand& op, int32_t val) {
 }
 
 void PLCManager::SetOperandFromBool(const PLCOperand& op, bool val) {
+    if (op.region == PLC_AL_OPERAND_REGION) {
+        if (m_activeOpcode != 7 || !IsValidOperandAddress(op)) {
+            RecordRuntimeFault(PLCRuntimeFaultCode::InvalidOperand, op.region, op.payload.address);
+            return;
+        }
+        const auto address = static_cast<unsigned>(op.payload.address);
+        const auto mask = std::uint64_t{1} << (address % 64U);
+        auto& word = m_pendingPlcAlarms[address / 64U];
+        if (val)
+            word |= mask;
+        else
+            word &= ~mask;
+        return;
+    }
     SetOperandFromDouble(op, val ? 1.0 : 0.0);
 }
 
@@ -1132,17 +1229,17 @@ void PLCManager::SetOperandFromBool(const PLCOperand& op, bool val) {
 void PLCManager::RunCycle(int delta_ms)
 {
     AutoLockCS lock(&m_logicCS);
-    RunCycleLocked(delta_ms, 0);
+    RunCycleLocked(delta_ms, 0, false);
 }
 void PLCManager::RunHardwareScan(int delta_ms, PlcCore& io)
 {
     AutoLockCS lock(&m_logicCS);
     std::uint64_t receivedMs = 0;
     const bool valid = io.SyncPhysicalToVirtual(receivedMs);
-    RunCycleLocked(delta_ms, valid ? receivedMs : 0);
+    RunCycleLocked(delta_ms, valid ? receivedMs : 0, true);
     io.SyncVirtualToPhysical(); // Stage the same command image before external HMI writes can intervene.
 }
-void PLCManager::RunCycleLocked(int delta_ms, std::uint64_t ioStampMs)
+void PLCManager::RunCycleLocked(int delta_ms, std::uint64_t ioStampMs, bool hardwareScan)
 {
     if (delta_ms <= 0) {
         RecordRuntimeFault(PLCRuntimeFaultCode::InvalidTaskConfig);
@@ -1163,6 +1260,8 @@ void PLCManager::RunCycleLocked(int delta_ms, std::uint64_t ioStampMs)
         ReadScanCounter(cycleStartCounter);
 
     PLC_RunCount += 1;
+    m_plcAlarmScanFault = false;
+    m_pendingPlcAlarms = m_programPlcAlarms;
 
     // 🌟 使用我們自己寫的 AutoLockCS，傳入 m_logicCS 的記憶體位址
     auto& ncExchange = NCPlcExchange::Instance();
@@ -1279,6 +1378,7 @@ void PLCManager::RunCycleLocked(int delta_ms, std::uint64_t ioStampMs)
     // RTOS Task Scheduler based on Cycle Time
     for (size_t taskIndex = 0; taskIndex < m_tasks.size(); ++taskIndex) {
         PLCTask& task = m_tasks[taskIndex];
+        task.alarmOutputsExecutedThisScan = false;
         if (task.type == 1) {
             if (task.cycleTimeMs < 1) {
                 m_activeTaskIndex = static_cast<int32_t>(taskIndex);
@@ -1304,6 +1404,7 @@ void PLCManager::RunCycleLocked(int delta_ms, std::uint64_t ioStampMs)
                     ReadScanCounter(taskStartCounter);
 
                 ExecuteTask(task, static_cast<int32_t>(taskIndex));
+                task.alarmOutputsExecutedThisScan = task.alarmOutputsNeedObservation;
 
                 int64_t taskEndCounter = 0;
 
@@ -1331,6 +1432,8 @@ void PLCManager::RunCycleLocked(int delta_ms, std::uint64_t ioStampMs)
             }
         }
     }
+
+    CommitPlcAlarmScan(ioStampMs, hardwareScan);
 
     bool sparkSafetyReady = Get_C(NCPLC::C::SERVO_READY) &&
         !Get_C(NCPLC::C::EMERGENCY_STOP) && !Get_C(NCPLC::C::CONTROLLED_STOP) &&
@@ -2827,6 +2930,11 @@ double PLCManager::GetVar(const std::string& name) const {
         return var.value.iVal;
     }
 
+    // The typed extension owns AL observations. A preexisting custom VAR
+    // with this spelling still resolves above to its own independent value.
+    if (HasPlcAlarmPrefix(name))
+        return 0.0;
+
     // 2. 嘗試解析標準硬體點位格式 (例如 "R10", "I2", "DR50")
     std::string prefix = "";
     int index = 0;
@@ -2873,6 +2981,10 @@ void PLCManager::SetVar(const std::string& name, double value) {
         return;
     }
 
+    // A native AL point can be set only by executing an OUT instruction.
+    if (HasPlcAlarmPrefix(name))
+        return;
+
     // 2. 嘗試解析標準硬體點位格式寫入
     std::string prefix = "";
     int index = 0;
@@ -2905,6 +3017,181 @@ int32_t PLCManager::GetStableHashCpp(const std::string& str) const {
 // =========================================================
 // 🌟 匯出全域狀態給 HMI (極速記憶體拷貝)
 // =========================================================
+void PLCManager::ExportPlcExtension(PlcExtensionPage::Page& page) const
+{
+    AutoLockCS lock(&m_logicCS);
+    page.plcRunCount = PLC_RunCount.load(std::memory_order_relaxed);
+    page.alarmChangeSequence = m_plcAlarmChangeSequence;
+    page.status = IsPlcAlarmScanCurrent(NCPlcClockMs()) ? PlcExtensionPage::ScanCurrentFlag : 0;
+    page.activeAlarms = m_activePlcAlarms;
+    page.latchedAlarms = m_latchedPlcAlarms;
+    std::copy_n(m_L, MAX_PLC_L, page.doubleRegisters.begin());
+}
+
+void PLCManager::ExportPlcMonitorPage(PlcMonitorPage::Page& page, std::uint32_t requestedStart) const
+{
+    static_assert(PlcMonitorPage::FloatCount == MAX_PLC_F, "PLC monitor F bank and runtime capacity differ");
+    AutoLockCS lock(&m_logicCS);
+    page.plcRunCount = PLC_RunCount.load(std::memory_order_relaxed);
+    page.logicGeneration = m_logicLoadGeneration;
+    page.logicCrc32 = m_loadedLogicCrc32;
+    page.logicSize = m_loadedLogicSize;
+    page.flags = (m_loadedLogicSize != 0U ? PlcMonitorPage::LogicLoaded : 0U) |
+        (m_runtimeDiagnostics.faultActive ? PlcMonitorPage::RuntimeFault : 0U) |
+        (m_lastLogicLoadResult == static_cast<std::uint32_t>(PLCLogicLoadResult::Failed)
+            ? PlcMonitorPage::LogicLoadFailed : 0U);
+    std::copy_n(m_F, MAX_PLC_F, page.floatRegisters.begin());
+
+    const auto total = static_cast<std::uint32_t>(m_monitorVariableHashes.size());
+    constexpr auto pageSize = static_cast<std::uint32_t>(PlcMonitorPage::VariablePageSize);
+    const auto start = requestedStart < total ? requestedStart :
+        (total == 0U ? 0U : (total - 1U) / pageSize * pageSize);
+    const auto count = (std::min)(pageSize, total - start);
+    page.varTotal = total;
+    page.varStart = start;
+    page.varCount = count;
+    for (std::uint32_t index = 0; index < count; ++index)
+    {
+        const auto hash = m_monitorVariableHashes[start + index];
+        // Both containers were swapped under this same lock, during the logic load.
+        const auto found = m_customVars.find(hash);
+        if (found == m_customVars.end())
+        {
+            page.variables[index] = {};
+            continue;
+        }
+
+        const auto& var = found->second;
+        double value;
+        switch (var.dataType)
+        {
+        case 1: value = var.value.iVal != 0 ? 1.0 : 0.0; break;
+        case 4: value = static_cast<double>(var.value.fVal); break;
+        case 5: value = var.value.dVal; break;
+        default: value = static_cast<double>(var.value.iVal); break;
+        }
+        page.variables[index] = { static_cast<std::uint32_t>(hash), var.dataType, value };
+    }
+    std::fill(page.variables.begin() + count, page.variables.end(), PlcMonitorPage::Variable{});
+}
+
+std::uint32_t PLCManager::CompareAndSetHmiMonitorValue(std::uint32_t bank, std::uint32_t index,
+    std::int32_t expected, std::int32_t desired, std::uint32_t crc, std::uint32_t generation)
+{
+    constexpr std::uint32_t Applied = 1U, Rejected = 2U, Changed = 4U;
+    constexpr std::uint32_t AuxiliaryBit = 1U, Register = 2U, RetainedRegister = 3U;
+    if ((bank != AuxiliaryBit && bank != Register && bank != RetainedRegister) ||
+        (bank == AuxiliaryBit && (index >= MAX_PLC_A || expected < 0 || expected > 1 || desired < 0 || desired > 1)) ||
+        (bank == Register && index >= MAX_PLC_R) || (bank == RetainedRegister && index >= MAX_PLC_DR))
+        return Rejected;
+
+    AutoLockCS lock(&m_logicCS);
+    if (generation != m_logicLoadGeneration || crc != m_loadedLogicCrc32)
+        return Changed;
+    if (Init_flag != 1 || Close_flag != 0 || m_loadedLogicSize == 0U || generation == 0U ||
+        m_lastLogicLoadResult != static_cast<std::uint32_t>(PLCLogicLoadResult::Success) ||
+        m_runtimeDiagnostics.faultActive || HasLatchedPlcAlarm() || !IsPlcAlarmScanCurrent(NCPlcClockMs()))
+        return Rejected;
+
+    if (bank == AuxiliaryBit)
+    {
+        if ((m_A[index] != 0U ? 1 : 0) != expected)
+            return Changed;
+        m_A[index] = static_cast<std::uint8_t>(desired);
+        return Applied;
+    }
+
+    const auto address = NCPlcAddress{
+        bank == Register ? NCPlcBank::R : NCPlcBank::DR, static_cast<std::uint16_t>(index)};
+    if (!NCPlcExchange::Instance().AllowsHmiSoftwareRegister(address))
+        return Rejected;
+    auto& value = bank == Register ? m_R[index] : m_DR[index];
+    if (value != expected)
+        return Changed;
+    value = desired;
+    return Applied;
+}
+
+bool PLCManager::HasLatchedPlcAlarm() const noexcept
+{
+    return m_hasLatchedPlcAlarm.load(std::memory_order_acquire) != 0U;
+}
+
+bool PLCManager::IsPlcAlarmScanCurrent(std::uint64_t now) const noexcept
+{
+    // Match the scheduler age limit of the existing NC/PLC scan lease.
+    return !m_newPlcAlarmProgram && !m_plcAlarmScanFault && m_lastValidPlcAlarmScanMs &&
+        now >= m_lastValidPlcAlarmScanMs && now - m_lastValidPlcAlarmScanMs <= 50;
+}
+
+void PLCManager::CommitPlcAlarmScan(std::uint64_t ioStampMs, bool hardwareScan)
+{
+    const auto now = NCPlcClockMs();
+    // Match the freshness criterion of the existing PLC/NC physical input image.
+    const bool freshInput = !hardwareScan || (ioStampMs && now >= ioStampMs && now - ioStampMs <= 5);
+    if (m_plcAlarmScanFault || !freshInput)
+    {
+        m_lastValidPlcAlarmScanMs = 0;
+        return;
+    }
+
+    m_lastValidPlcAlarmScanMs = now;
+    m_programPlcAlarms = m_pendingPlcAlarms;
+    if (m_newPlcAlarmProgram)
+    {
+        m_newPlcAlarmProgram = false;
+        for (auto& task : m_tasks)
+        {
+            if (task.alarmOutputsExecutedThisScan)
+                task.alarmOutputsNeedObservation = false;
+            m_newPlcAlarmProgram |= task.alarmOutputsNeedObservation;
+        }
+    }
+
+    // Until every new AL writer has completed on valid input, an old ON
+    // source cannot be assumed OFF. New verified assertions still latch now.
+    bool changed = false;
+    for (std::size_t i = 0; i < m_activePlcAlarms.size(); ++i)
+    {
+        const auto word = m_newPlcAlarmProgram
+            ? m_activePlcAlarms[i] | m_programPlcAlarms[i]
+            : m_programPlcAlarms[i];
+        changed |= word != m_activePlcAlarms[i];
+        m_activePlcAlarms[i] = word;
+        m_latchedPlcAlarms[i] |= word;
+    }
+    if (changed)
+        ++m_plcAlarmChangeSequence;
+
+    if (!HasLatchedPlcAlarm() && HasAlarmBits(m_latchedPlcAlarms))
+    {
+        m_hasLatchedPlcAlarm.store(1U, std::memory_order_release);
+        AlarmManager::GetInstance().Trigger(AlarmManager::PLC_USER_ALARM);
+    }
+}
+
+bool PLCManager::ClearAlarmsUnderReset(AlarmManager& alarms,
+    AlarmManager::MotionAdmissionReservation& reservation)
+{
+    AutoLockCS lock(&m_logicCS);
+    const bool hadPlcAlarms = HasLatchedPlcAlarm();
+    // A paused, faulted or replaced ladder cannot establish that a
+    // latched source is OFF. Keep all latches until the reset commits.
+    if (hadPlcAlarms && (!IsPlcAlarmScanCurrent(NCPlcClockMs()) || HasAlarmBits(m_activePlcAlarms)))
+        return false;
+
+    if (!alarms.ClearUnderMotionAdmission(reservation))
+        return false;
+
+    if (hadPlcAlarms)
+    {
+        m_latchedPlcAlarms.fill(0);
+        ++m_plcAlarmChangeSequence;
+        m_hasLatchedPlcAlarm.store(0U, std::memory_order_release);
+    }
+    return true;
+}
+
 void PLCManager::ExportPLCStatus(SHM_PLC_Status* pStatus) const
 {
     if (!pStatus) return;
@@ -2981,6 +3268,7 @@ bool PLCManager::ReloadLogicProgram()
         return false;
     }
 
+    auto monitorVariableHashes = BuildMonitorVariableIndex(tempVars);
     {
         AutoLockCS lock(&m_logicCS);
 
@@ -2988,6 +3276,10 @@ bool PLCManager::ReloadLogicProgram()
         // O(1)-style ownership swap; old containers are released after lock exit.
         m_tasks.swap(tempTasks);
         m_customVars.swap(tempVars);
+        m_monitorVariableHashes.swap(monitorVariableHashes);
+        m_newPlcAlarmProgram = true;
+        m_programPlcAlarms.fill(0);
+        m_lastValidPlcAlarmScanMs = 0;
 
         // A new program must not inherit half-completed stateful devices.
         ResetAllStatefulDevices();

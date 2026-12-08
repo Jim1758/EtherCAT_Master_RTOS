@@ -62,6 +62,7 @@ EDM_ALARM(NCP_G92_WORK_ROTATION, 2660, 2009, "G92 設原點時，工件補償表
 EDM_ALARM(NCP_G92_NUMERIC, 2661, 2009, "G92 原點偏移或機械座標回算超出數值範圍", "G92 origin offset or machine-coordinate readback exceeds the numeric range")
 EDM_ALARM(NCP_G92_PRECISION, 2662, 2009, "G92 原點變更小於可存入及回讀的座標精度", "G92 origin change does not survive coordinate storage and readback")
 EDM_ALARM(NCP_G92_REVISION, 2663, 2009, "G92 原點更新已無可用座標版本號", "G92 origin update exhausted the coordinate revision counter")
+EDM_ALARM(NCP_PLANE_ECCENTRIC, 2664, 2009, "G18／G19 前請先執行 G163 取消偏心補償", "Use G163 to cancel eccentric compensation before selecting G18 or G19.")
 EDM_ALARM(NC_PLC_UNMAPPED, 2700, 2014, "此 PLC 位址沒有對應到已配置的點位", "PLC address has no configured mapping")
 EDM_ALARM(NC_PLC_UNAVAILABLE, 2701, 2014, "PLC 掃描或 I/O 資料尚未就緒", "PLC scan or I/O data is unavailable")
 EDM_ALARM(NC_PLC_STALE, 2702, 2014, "PLC 資料已逾期，無法判斷本節條件", "PLC data is stale for this block")

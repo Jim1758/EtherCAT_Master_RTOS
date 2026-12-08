@@ -459,6 +459,85 @@ enum class MotionG76TransportMissDisposition : std::uint8_t {
     None, Paused, Resumed, LimitExceeded, StateNotEligible, RequalificationFailed
 };
 
+enum class MotionG76RecoveryQualification : std::uint8_t {
+    None, AwaitingSource, AwaitingSafeGap, AwaitingZero, InputRejected,
+    AxisMoving, Settling, PositionMismatch, PathInterlock, AwaitingSpindle,
+    OutputHandoff, Ready
+};
+
+// Called only with fresh, scoped feedback while the group's zero image is
+// fenced. A five-frame range bounds motion over four intervals without
+// making one encoder-count difference on one interval the release decision.
+struct MotionG76DropoutPulseWindow
+{
+    enum class Result { Awaiting, Stable, Moving, Invalid };
+
+    void Reset() noexcept
+    {
+        lastTick_ = 0ULL;
+        mask_ = 0U;
+        count_ = next_ = 0U;
+        axis_ = -1;
+        spanPulses_ = 0.0;
+    }
+
+    Result Observe(std::uint64_t tick, const NCG76SphereCycle::Point8& pulseFeedback, std::uint32_t mask) noexcept
+    {
+        if (!tick || !mask || (mask & ~0xffU) || (lastTick_ && tick <= lastTick_)) {
+            Reset();
+            return Result::Invalid;
+        }
+        if (mask != mask_ || (lastTick_ && tick - lastTick_ != 1ULL)) Reset();
+        for (unsigned i = 0U; i < pulseFeedback.size(); ++i) {
+            if ((mask & (1U << i)) && !std::isfinite(pulseFeedback[i])) {
+                Reset();
+                return Result::Invalid;
+            }
+        }
+        lastTick_ = tick;
+        mask_ = mask;
+        history_[next_] = pulseFeedback;
+        if (++next_ == SampleLimit) next_ = 0U;
+        if (count_ < SampleLimit) ++count_;
+        if (count_ < SampleLimit) return Result::Awaiting;
+
+        axis_ = -1;
+        spanPulses_ = 0.0;
+        for (unsigned i = 0U; i < pulseFeedback.size(); ++i) {
+            if (!(mask & (1U << i))) continue;
+            double low = pulseFeedback[i], high = pulseFeedback[i];
+            for (const auto& sample : history_) {
+                if (sample[i] < low) low = sample[i];
+                if (sample[i] > high) high = sample[i];
+            }
+            const double span = high - low;
+            if (!std::isfinite(span)) {
+                Reset();
+                return Result::Invalid;
+            }
+            if (axis_ < 0 || span > spanPulses_) {
+                axis_ = static_cast<int>(i);
+                spanPulses_ = span;
+            }
+        }
+        return spanPulses_ > MaximumSpanPulses ? Result::Moving : Result::Stable;
+    }
+
+    std::uint8_t Count() const noexcept { return count_; }
+    int Axis() const noexcept { return axis_; }
+    double SpanPulses() const noexcept { return spanPulses_; }
+
+private:
+    static constexpr std::uint8_t SampleLimit = 5U;
+    static constexpr double MaximumSpanPulses = 4.0;
+    std::array<NCG76SphereCycle::Point8, SampleLimit> history_{};
+    std::uint64_t lastTick_ = 0ULL;
+    std::uint32_t mask_ = 0U;
+    std::uint8_t count_ = 0U, next_ = 0U;
+    int axis_ = -1;
+    double spanPulses_ = 0.0;
+};
+
 // EDM286: one custom AIR parent. Internal layers/HOLD legs never enter the
 // NC ledger. All feedback is published by the RT owner as a bounded value.
 struct MotionG76SphereFeedback
@@ -473,6 +552,7 @@ struct MotionG76SphereFeedback
     std::array<double,8U> timedCompletionEndpoint{};
     std::array<double,8U> holdRetreatAnchorMCS{},holdProcessPointMCS{};
     bool holdInspectionJogReady=false,holdRecoveryResumeReady=false;
+    std::uint16_t transportStandstillSamples=0U; // Saturated observation in the existing alignment gap.
     std::uint32_t holdInspectionAxisMask=0U;
     // Diagnostic copy of the producer's installed-window-clamped tolerances;
     // feedback never grants start authority or changes the frozen request.
@@ -504,6 +584,7 @@ struct MotionG76SphereFeedback
     bool shortRetreatBoundaryStopped=false,shortRetreatBoundaryWaiting=false;
     bool shortRetreatBoundaryShortValid=false,shortRetreatBoundaryShortActive=false;
     std::uint8_t shortRetreatBoundaryPhase=0U;
+    std::uint8_t transportStopSpanQuarterPulses=0U; // Existing pad. 255 indicates saturation.
     std::uint32_t shortRetreatBoundaryElapsedUs=0U,shortRetreatBoundaryTimeoutUs=0U;
     double shortRetreatBoundaryVoltageV=0.0,shortRetreatBoundaryDemandMmMin=0.0;
     std::uint64_t transportPauseTick=0ULL,transportResumeTick=0ULL;
@@ -517,6 +598,8 @@ struct MotionG76SphereFeedback
     bool transportShortBlocked=false,transportBudgetExpired=false;
     bool transportPaused=false;
     bool runtimeAlarmReported=false; // This RT terminal fault called AlarmManager::Trigger.
+    MotionG76RecoveryQualification transportQualification=MotionG76RecoveryQualification::None;
+    bool transportMechanicalStopped=false;
     // Two existing 32-bit alignment slots carry an exact RT station without
     // moving the fields consumed by the other feedback readers.
     std::uint32_t layeredWashFloorHigh=0xbff00000U; // -1.0 means absent.
@@ -531,6 +614,7 @@ struct MotionG76SphereFeedback
     // Persistent auxiliary-work context, also retained as a successful D
     // endpoint receipt. The canonical cursor remains in cycle.nominal*.
     bool returnGapMachiningActive=false;
+    std::int8_t transportStopPulseAxis=-1; // Existing pad. No full short window when negative.
     std::uint32_t layeredWashFloorLow=0U;
     double returnGapMachiningTopZ=0.0;
     double returnGapMachiningLengthMm=0.0;

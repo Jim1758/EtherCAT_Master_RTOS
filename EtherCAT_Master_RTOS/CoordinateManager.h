@@ -3,6 +3,8 @@
 #include "NCTranslationSnapshot.h"
 #include "G80Coordinates.h"
 #include "G80MeasureTypes.h"
+#include "HmiElectrodeWire.h"
+#include "NCWorkCoordinateCode.h"
 #include <array>
 #include <atomic>
 #include <vector>
@@ -131,6 +133,26 @@ public:
         bool* fields, double* values) const noexcept;
     bool ApplyCoordinateOrigin(int axis, double desiredWCS, NCManager* nc,
         bool reportAlarm = false);
+    bool ApplyCoordinateOrigins(std::uint32_t axisMask, const double* desiredWCS,
+        NCManager* nc, bool reportAlarm = false);
+    bool IsHmiWcsRowAvailable(int gCode) const noexcept;
+    std::uint64_t GetCoordinateRevisionSameThread() const noexcept { return m_translationRevision; }
+    bool TryReadHmiElectrodeReferenceSameThread(G80::Point6& datumMCS, double& diameterMm) const noexcept
+    {
+        // The deposited datum is meaningful even while NC is idle and does
+        // not have a translation-run descriptor. Admission still checks its frame.
+        int index = -1;
+        if (!TryDecodeNCWorkCoordinateCode(954, index) ||
+            static_cast<std::size_t>(index) >= m_WCSTable.size()) return false;
+        const auto& row = m_WCSTable[static_cast<std::size_t>(index)];
+        const auto& witness = m_g80ReferenceWitness;
+        if (!HmiElectrode::MatchesReferenceWitness(witness.valid, row.size(), row.data(),
+            witness.rowOffset.data(), witness.datumMCS.data(), witness.diameterMm)) return false;
+        datumMCS = {};
+        for (unsigned axis = 0U; axis < 3U; ++axis) datumMCS[axis] = witness.datumMCS[axis];
+        diameterMm = witness.diameterMm;
+        return true;
+    }
     bool SetCAxisOffsetRotationEnabled(bool enabled, NCManager* nc);
 
     // ==========================================

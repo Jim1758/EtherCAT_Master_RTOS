@@ -47,11 +47,13 @@ inline int Line(const NCBlock& b, bool allowMissing, int units, bool polar, int 
 }
 
 inline int Arc(const NCBlock& b, bool allowMissing, int units, bool polar, int plane,
-    bool allowPolarR, bool allowSparsePolarR) noexcept
+    bool allowPolarR, bool allowSparsePolarR, bool allowHelix = false) noexcept
 {
     NCArcPlaneAxes axes{};
     if (!TryGetNCArcPlaneAxes(plane, axes)) return AlarmManager::NC_FEED_PLANE_INVALID;
     if (plane != 17 && b.has('P')) return AlarmManager::NC_ARC_P_NOT_G17;
+    const char normal = "XYZ"[axes.normal];
+    const bool allowNormal = allowHelix && !polar && !b.has('P');
     if (units != 20 && units != 21) return AlarmManager::NC_FEED_UNITS_INVALID;
     if (b.isEmpty || b.isGoto || !b.hasG || (b.gCode != 2 && b.gCode != 3) ||
         b.gCount != 1 || b.gCodes[0] != b.gCode || b.mCount) return AlarmManager::NC_BLOCK_MIXED_MOTION;
@@ -71,11 +73,12 @@ inline int Arc(const NCBlock& b, bool allowMissing, int units, bool polar, int p
     for (char address = 'A'; address <= 'Z'; ++address) {
         if (!b.has(address)) continue;
         if (address != 'N' && address != 'F' && address != axes.uAddress && address != axes.vAddress &&
-            address != axes.uCenter && address != axes.vCenter && address != 'P' && address != 'R')
+            address != axes.uCenter && address != axes.vCenter && address != 'P' && address != 'R' &&
+            !(allowNormal && address == normal))
             return AlarmManager::NC_ARC_WORD_INVALID;
         if (!std::isfinite(b.val(address))) return AlarmManager::NC_WORD_NOT_FINITE;
         if ((address == axes.uAddress || (!polar && address == axes.vAddress) ||
-            address == axes.uCenter || address == axes.vCenter || address == 'R') &&
+            address == axes.uCenter || address == axes.vCenter || address == 'R' || address == normal) &&
             !std::isfinite(NCTranslationLengthToMM(b.val(address), units))) return AlarmManager::NC_LENGTH_CONVERSION_RANGE;
     }
     if (polar && b.has(axes.uAddress) && b.val(axes.uAddress) < 0.0)

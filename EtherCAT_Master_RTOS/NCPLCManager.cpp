@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <limits>
 #include "EDMShortCircuitProtection.h"
 #include <windows.h> // Explicit Windows SDK types before RTX SDK declarations.
 #include <rtapi.h> // BASE65 START_DIAG1: supervisory diagnostics only.
@@ -163,6 +164,7 @@ void NCPLCManager::Process()
     {
         m_prevCycleStart = diagnosticStartLevel;
         m_cycleStartRearmRequired = true;
+        ProcessHmiHandJog(true);
         if (!ProcessG213ManualInputs(true))
         {
             // The normal manual input handler is skipped by the safety gate.
@@ -175,6 +177,7 @@ void NCPLCManager::Process()
     // 3. PLC -> NC
     ProcessGlobalInputs();
     ProcessHomeInputs();
+    ProcessHmiHandJog(false);
     ProcessManualInputs();
     ProcessAuxiliaryHandshake();
 
@@ -842,9 +845,237 @@ bool NCPLCManager::ProcessG213ManualInputs(bool safetyBlocked) noexcept
     return true;
 }
 
+bool NCPLCManager::HmiHandJogAxisAllowed(int index, int direction, bool starting) noexcept
+{
+    if (index < 0 || index >= NCPLC::AXIS_COUNT || (direction != -1 && direction != 1))
+        return false;
+    const auto& axis = m_motion.GetAxisContext(index);
+    if (!axis.isExist || !axis.isServoOn || axis.isFault || axis.isLagAlarm ||
+        (axis.state != MotionState::MotionState_IDLE &&
+         (starting || axis.state != MotionState::MotionState_VELOCITY)) ||
+        m_nc.GetCoordSys().GetInvalidSoftwareTravelLimitMask(axis) != 0U)
+        return false;
+    if (axis.hardLimitPositive && axis.hardLimitNegative) return false;
+    return !(direction > 0 ? axis.positiveTravelBlocked : axis.negativeTravelBlocked) &&
+        std::isfinite(axis.JOG_acc_time) && axis.JOG_acc_time > 0.0 &&
+        std::isfinite(axis.JOG_dec_time) && axis.JOG_dec_time > 0.0;
+}
+
+void NCPLCManager::ServiceHmiHandJogStop() noexcept
+{
+    if (!m_hmiHandJog.IsStopping()) return;
+    // Discard physical handwheel counts collected during virtual deceleration.
+    m_lastMPGCount = static_cast<std::int32_t>(m_plc.GetMemory("DR", NCPLC::DR::MPG_ENCODER_COUNT));
+    const int index = m_hmiHandJog.Axis();
+    const auto state = m_motion.GetAxisContext(index).state;
+    if (!m_motion.IsMotionOwnerLeaseCurrent(m_hmiHandJogOwner))
+    {
+        // A reset/alarm or a different native owner has taken authority.
+        // The virtual input is neutral. Do not send STOP under the new owner.
+        if (state != MotionState::MotionState_IDLE && state != MotionState::MotionState_ERROR &&
+            state != MotionState::MotionState_ESTOP)
+            return;
+    }
+    else
+    {
+        if (m_hmiHandJogStopSequence != MOTION_AXIS_COMMAND_SEQUENCE_INVALID)
+        {
+            MotionAxisCommandResult result{};
+            if (!m_motion.TryGetAxisCommandResult(m_hmiHandJogStopSequence, result))
+            {
+                // A lost result (for example a full result mailbox) cannot
+                // unfreeze the source. Retry the owned stop after the command
+                // queue drains and the prior receipt has had time to arrive.
+                if (++m_hmiHandJogStopScans < 8U || m_motion.GetAxisCommandMailboxDepth() != 0U)
+                    return;
+                m_hmiHandJogStopSequence = MOTION_AXIS_COMMAND_SEQUENCE_INVALID;
+            }
+            else if (result.resultType != MotionAxisCommandResultType::APPLIED ||
+                     result.owner != m_hmiHandJogOwner.owner ||
+                     result.ownerGeneration != m_hmiHandJogOwner.generation)
+            {
+                m_hmiHandJogStopSequence = MOTION_AXIS_COMMAND_SEQUENCE_INVALID;
+            }
+            else if (state != MotionState::MotionState_IDLE)
+            {
+                return;
+            }
+            else if (!m_motion.ReleaseMotionOwner(m_hmiHandJogOwner))
+            {
+                return;
+            }
+        }
+
+        if (m_hmiHandJogStopSequence == MOTION_AXIS_COMMAND_SEQUENCE_INVALID)
+        {
+            const double deceleration = m_hmiHandJogDeceleration;
+            if (m_motion.SubmitAxisStopMove(index, deceleration, MotionCommandSource::JOG,
+                m_hmiHandJogOwner, &m_hmiHandJogStopSequence))
+                m_hmiHandJogStopScans = 0U;
+            return;
+        }
+    }
+
+    m_hmiHandJog.CompleteStop();
+    if (m_manualMotionLease.Matches(m_hmiHandJogOwner)) m_manualMotionLease = MotionOwnerLease{};
+    m_hmiHandJogOwner = MotionOwnerLease{};
+    m_hmiHandJogStopSequence = MOTION_AXIS_COMMAND_SEQUENCE_INVALID;
+}
+
+void NCPLCManager::ProcessHmiHandJog(bool safetyBlocked) noexcept
+{
+    using namespace HmiHandJog;
+    const bool priorityBlocked = TakePriorityBlock();
+    auto* page = Get();
+    if (!page)
+    {
+        m_hmiHandJog.Revoke();
+        ServiceHmiHandJogStop();
+        return;
+    }
+
+    static std::uint64_t frequency = 0U;
+    if (!frequency)
+    {
+        LARGE_INTEGER hz{};
+        if (RtQueryPerformanceFrequency(&hz) && hz.QuadPart > 0 &&
+            static_cast<std::uint64_t>(hz.QuadPart) <= (std::numeric_limits<std::uint64_t>::max)() / 1000U)
+            frequency = static_cast<std::uint64_t>(hz.QuadPart);
+    }
+    LARGE_INTEGER counter{};
+    std::uint64_t now = 0U;
+    if (frequency && RtQueryPerformanceCounter(&counter) && counter.QuadPart > 0)
+    {
+        const auto ticks = static_cast<std::uint64_t>(counter.QuadPart);
+        if (ticks <= (std::numeric_limits<std::uint64_t>::max)() / 1000U)
+            now = ticks * 1000U / frequency;
+    }
+    if (now < m_hmiHandJogLastClockMs) now = 0U;
+    if (now) m_hmiHandJogLastClockMs = now;
+
+    const auto mode = m_nc.GetMode();
+    const auto state = m_nc.GetState();
+    const auto epoch = m_motion.GetCurrentExecutionEpoch();
+    const bool jog = m_plc.Get_C(NCPLC::C::JOG_MODE);
+    const bool fine = m_plc.Get_C(NCPLC::C::FINE_JOG_MODE);
+    const double speed = m_plc.GetMemory("R", NCPLC::R::JOG_SPEED_PERCENT);
+    constexpr int fineSpeed[] = { NCPLC::C::FINE_JOG_SPEED_0001, NCPLC::C::FINE_JOG_SPEED_0010,
+        NCPLC::C::FINE_JOG_SPEED_0100, NCPLC::C::FINE_JOG_SPEED_1000 };
+    unsigned fineMask = 0U;
+    for (unsigned n = 0U; n < 4U; ++n)
+        if (m_plc.Get_C(fineSpeed[n])) fineMask |= 1U << n;
+    const int speedSetting = jog && std::isfinite(speed) && speed >= 1.0 && speed <= 100.0
+        ? static_cast<int>(speed) : fine && fineMask && !(fineMask & (fineMask - 1U)) ? 100 + static_cast<int>(fineMask) : 0;
+
+    bool ready = now && !priorityBlocked && !safetyBlocked && !m_nc.Close_System_Com_flag &&
+        (mode == NCOperationMode::MANUAL || mode == NCOperationMode::MDI) &&
+        (state == NCState::IDLE || state == NCState::READY) &&
+        epoch != MOTION_EXECUTION_EPOCH_INVALID && m_servoReady && !m_nc.Homing.IsActive() &&
+        !AlarmManager::GetInstance().HasAlarm() && !m_motion.HasPendingSafetyOrRecoveryRequests() &&
+        m_collisionValid && !m_collisionShortActive && !m_edmProtectionBypass &&
+        !m_manualShortGateActive && !m_motion.HmiManualShortReleaseActive() &&
+        !m_nc.GetCoordSys().IsManualFrameEnabled() && jog != fine && speedSetting &&
+        !m_plc.Get_C(NCPLC::C::INCH_JOG_MODE) && !m_plc.Get_C(NCPLC::C::MPG_MODE) &&
+        !m_plc.Get_C(NCPLC::C::CONTROLLED_STOP) && !m_plc.Get_C(NCPLC::C::EMERGENCY_STOP) &&
+        !m_plc.Get_C(NCPLC::C::RESET) && !m_plc.Get_C(NCPLC::C::CYCLE_START) &&
+        !m_plc.Get_C(NCPLC::C::HOME_ALL);
+    bool axesIdle = true;
+    bool hasEligibleAxis = false;
+    for (int i = 0; ready && i < NCPLC::AXIS_COUNT; ++i)
+    {
+        if (m_plc.Get_C(NCPLC::C::AxisPoint(NCPLC::C::JOG_POSITIVE_BASE, i)) ||
+            m_plc.Get_C(NCPLC::C::AxisPoint(NCPLC::C::JOG_NEGATIVE_BASE, i)) ||
+            m_plc.Get_C(NCPLC::C::AxisPoint(NCPLC::C::HOME_REQUEST_BASE, i)))
+        {
+            ready = false;
+            break;
+        }
+        const auto& axis = m_motion.GetAxisContext(i);
+        if (!axis.isExist) continue;
+        axesIdle = axesIdle && !m_jogActive[i] && !m_prevJogPositive[i] && !m_prevJogNegative[i] &&
+            axis.state == MotionState::MotionState_IDLE;
+        hasEligibleAxis = hasEligibleAxis ||
+            HmiHandJogAxisAllowed(i, -1, true) || HmiHandJogAxisAllowed(i, 1, true);
+        if (!axis.isServoOn || axis.isFault || axis.isLagAlarm) ready = false;
+    }
+
+    const bool stillInScope = ready && page->boot == m_hmiHandJogBoot && epoch == m_hmiHandJogEpoch &&
+        static_cast<int>(mode) == m_hmiHandJogNcMode && speedSetting == m_hmiHandJogSpeedSetting &&
+        jog == m_hmiHandJogContinuous && m_motion.IsMotionOwnerLeaseCurrent(m_hmiHandJogOwner) &&
+        HmiHandJogAxisAllowed(m_hmiHandJog.Axis(), m_hmiHandJog.Direction(), false);
+    m_hmiHandJog.Tick(now, stillInScope);
+    ServiceHmiHandJogStop();
+
+    const auto owner = m_motion.GetMotionOwnerLease();
+    const bool canBegin = ready && axesIdle && hasEligibleAxis && !m_hmiHandJog.IsActive() &&
+        !m_hmiHandJog.IsStopping() && m_motion.GetAxisCommandMailboxDepth() == 0U &&
+        (owner.owner == MotionOwner::NONE || owner.owner == MotionOwner::IDLE_HOLD ||
+         (owner.owner == MotionOwner::JOG && owner.Matches(m_manualMotionLease)));
+
+    auto* const commandState = reinterpret_cast<volatile LONG*>(&page->commandState);
+    const bool pending = InterlockedCompareExchange(commandState, 0, 0) == static_cast<LONG>(Ready);
+    Request request{};
+    auto result = Result::Rejected;
+    if (pending)
+    {
+        // A single client publishes state last. A native receipt and clearing
+        // the mailbox never attest that a drive is moving or stationary.
+        request = page->command;
+        const Kind kind = page->commandKind;
+        if (m_hmiHandJog.Fresh(now, page->boot, request))
+        {
+            if (kind == Kind::Begin && canBegin && m_hmiHandJog.CanStart(request) &&
+                HmiHandJogAxisAllowed(request.axis, request.direction, true) &&
+                m_motion.TryAcquireMotionOwner(MotionOwner::JOG, m_hmiHandJogOwner))
+            {
+                m_manualMotionLease = m_hmiHandJogOwner;
+                m_hmiHandJogBoot = request.boot;
+                m_hmiHandJogEpoch = epoch;
+                m_hmiHandJogNcMode = static_cast<int>(mode);
+                m_hmiHandJogSpeedSetting = speedSetting;
+                m_hmiHandJogContinuous = jog;
+                m_hmiHandJogDeceleration = m_motion.GetAxisContext(request.axis).JOG_dec_time;
+                m_hmiHandJog.Start(request);
+                result = Result::Accepted;
+            }
+            else if (kind == Kind::Renew && stillInScope && m_hmiHandJog.Renew(request))
+                result = Result::Accepted;
+            else if (kind == Kind::Stop && m_hmiHandJog.Stop(request))
+            {
+                ServiceHmiHandJogStop();
+                result = Result::Accepted;
+            }
+        }
+
+    }
+
+    const auto capability = m_hmiHandJog.IsActive() ? Active : m_hmiHandJog.IsStopping() ? Stopping
+        : canBegin ? CanBegin : 0U;
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->capabilities), static_cast<LONG>(capability));
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&page->clockMs), static_cast<LONG64>(now));
+    if (now && page->boot)
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), static_cast<LONG>(Magic));
+    if (pending)
+    {
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&page->acknowledgementToken),
+            static_cast<LONG64>(request.token));
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->disposition), static_cast<LONG>(result));
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&page->acknowledgementSequence),
+            static_cast<LONG64>(request.sequence));
+        InterlockedExchange(commandState, 0);
+    }
+}
+
 void NCPLCManager::ProcessManualInputs()
 {
-    if (ProcessG213ManualInputs(false)) return;
+    if (ProcessG213ManualInputs(false))
+    {
+        m_hmiHandJog.Revoke();
+        ServiceHmiHandJogStop();
+        return;
+    }
+    if (m_hmiHandJog.IsStopping()) return;
+    const bool virtualDirection = m_hmiHandJog.IsActive();
 
     // =========================================================
     // Manual Move Mode (四種模式必須 One-Hot)
@@ -884,6 +1115,14 @@ void NCPLCManager::ProcessManualInputs()
     }
 
 
+
+    if (virtualDirection && m_manualMoveMode != (m_hmiHandJogContinuous
+        ? ManualMoveMode::CONTINUOUS_JOG : ManualMoveMode::FINE_JOG))
+    {
+        m_hmiHandJog.Revoke();
+        ServiceHmiHandJogStop();
+        return;
+    }
 
     if (m_manualMotionLease.IsValid() &&
         !m_motion.IsMotionOwnerLeaseCurrent(m_manualMotionLease))
@@ -931,6 +1170,19 @@ void NCPLCManager::ProcessManualInputs()
     const bool fineJog0100 = m_plc.Get_C(NCPLC::C::FINE_JOG_SPEED_0100);
     const bool fineJog1000 = m_plc.Get_C(NCPLC::C::FINE_JOG_SPEED_1000);
     const int fineJogSpeedSelectCount = (fineJog0001 ? 1 : 0) + (fineJog0010 ? 1 : 0) + (fineJog0100 ? 1 : 0) + (fineJog1000 ? 1 : 0);
+    if (virtualDirection)
+    {
+        const int observedSetting = m_hmiHandJogContinuous ? jogSpeedPercent
+            : 100 + (fineJog0001 ? 1 : 0) + (fineJog0010 ? 2 : 0) +
+              (fineJog0100 ? 4 : 0) + (fineJog1000 ? 8 : 0);
+        if (observedSetting != m_hmiHandJogSpeedSetting)
+        {
+            m_hmiHandJog.Revoke();
+            ServiceHmiHandJogStop();
+            return;
+        }
+    }
+
 
     int inchLevel = static_cast<int>(m_plc.GetMemory("R", NCPLC::R::INCH_DISTANCE_LEVEL)); // R201 INCH Distance Level (0~3)
     if (inchLevel < 0) inchLevel = 0;
@@ -1243,8 +1495,12 @@ void NCPLCManager::ProcessManualInputs()
     {
         AxisContext& axis = m_motion.GetAxisContext(i);
 
-        const bool rawPositive = m_plc.Get_C(NCPLC::C::AxisPoint(NCPLC::C::JOG_POSITIVE_BASE, i)); // Raw Direction: + : C120 ~ C127
-        const bool rawNegative = m_plc.Get_C(NCPLC::C::AxisPoint(NCPLC::C::JOG_NEGATIVE_BASE, i)); // Raw Direction: - : C130 ~ C137
+        const bool rawPositive = virtualDirection
+            ? (m_hmiHandJog.Axis() == i && m_hmiHandJog.Direction() > 0)
+            : m_plc.Get_C(NCPLC::C::AxisPoint(NCPLC::C::JOG_POSITIVE_BASE, i));
+        const bool rawNegative = virtualDirection
+            ? (m_hmiHandJog.Axis() == i && m_hmiHandJog.Direction() < 0)
+            : m_plc.Get_C(NCPLC::C::AxisPoint(NCPLC::C::JOG_NEGATIVE_BASE, i)); // Raw Direction: - : C130 ~ C137
 
         const bool positiveRising = rawPositive && !m_prevJogPositive[i]; // Rising Edge (INCH 使用)
         const bool negativeRising = rawNegative && !m_prevJogNegative[i];

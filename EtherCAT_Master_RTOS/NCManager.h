@@ -85,6 +85,9 @@ struct NCMacroAssignmentCommit;
 #include "EDMSixAxisModeInterruption.h" // EDM118/119 requested B2 return/retreat HOLD evidence; no resume authority.
 #include "EDMSixAxisCurveB2Excursion.h" // EDM114 actual LINEAR6/ARC2 execution proof.
 #include "HomingManager.h"
+#include "HmiCoordinateSetupWire.h"
+#include "HmiMeasureWire.h"
+#include "HmiWcsWire.h"
 #include "CoordinateManager.h"
 #include "MacroEngine.h"       // 必須要有
 #include "MacroParser.h"       // 必須要有
@@ -443,6 +446,10 @@ public:
         bool manualValid,bool neutral) noexcept;
     bool StageG213OriginSameThread(int axis,double desiredWCS,bool save,bool& handled) noexcept;
     bool StageG213OriginSaveSameThread(bool& handled) noexcept;
+    HmiCoordinateSetup::Result ApplyHmiCoordinateSetupSameThread(const HmiCoordinateSetup::Page& request);
+    bool IsHmiWcsWriteReadySameThread() noexcept;
+    HmiWcs::Result ApplyHmiWcsSameThread(const HmiWcs::Request& request,
+        HmiWcs::SaveRetry& retry, std::uint32_t& flags);
     // Called exactly once during boot, including an empty invalid catalog when
     // the optional file is unavailable. No runtime reload or shared ABI.
     bool InstallEDMToolHeadCatalogBeforeStart(const EDM87::Catalog& catalog) noexcept;
@@ -579,6 +586,7 @@ public:
 
     // 🌟 新增功能：載入 NC 程式檔
     bool LoadProgram(const std::string& filepath);
+    std::uint64_t MainProgramGenerationSameThread() const noexcept { return m_programCache.GetGeneration(); }
     bool RejectProgramLoad(const char* reason, const std::string& filepath, bool blockStart = true) noexcept;
 
     // 🌟 新增：呼叫與返回副程式的介面
@@ -587,8 +595,29 @@ public:
 
     // 2. 指令交握介面 (給 HMI 人機介面呼叫的)
     void CycleStart();  // 按下啟動鍵
+    void CycleStartHmiMeasureSameThread();
+    bool LoadHmiManualMotionSameThread(const std::string& content);
+    void CycleStartHmiManualMotionSameThread(std::uint64_t generation);
+    bool CancelPendingHmiManualMotionStartSameThread(std::uint64_t generation) noexcept;
+    std::uint64_t ManualProgramGenerationSameThread() const noexcept { return m_manualProgramCache.GetGeneration(); }
+    bool DidHmiManualMotionCompleteSameThread(std::uint64_t generation) const noexcept;
     // BASE65 START_DIAG1: supervisory-thread observation only; no admission.
     void PrintProgramStartDiagnostic() const noexcept;
+    // NC owner thread only. HMI MDI observes the existing START and cache scopes.
+    bool HasPendingProgramRunStartSameThread() const noexcept { return m_programRunStartPending; }
+    std::uint64_t MdiProgramGenerationSameThread() const noexcept { return m_mdiProgramCache.GetGeneration(); }
+    std::uint64_t HmiElectrodeExecutionRunSameThread() const noexcept
+    { return m_pathCoreLiveBookkeeping.currentRunToken; }
+    bool CancelPendingMdiStartSameThread(std::uint64_t generation) noexcept
+    {
+        if (!m_programRunStartPending || m_pendingProgramRunMode != NCOperationMode::MDI ||
+            m_pendingProgramRunCacheGeneration != generation) return false;
+        ReleasePendingProgramRunMotionOwner();
+        ClearPendingProgramRunStart(true);
+        m_programEndBoundary.Cancel();
+        m_programEndAlarmRaised = false;
+        return true;
+    }
     void FeedHold();    // 按下暫停鍵
     void Reset();       // 按下重置鍵
     // =========================================================
@@ -612,8 +641,8 @@ public:
     }
 
     void Reset_Gode();       // 重置G碼相關
-    // EDM331 NC-owner observation only; this declaration submits no motion.
-    std::uint32_t GetHoldRetreatSegmentsSameThread() const noexcept {return m_holdPolicy.previousSegments;}
+    // EDM331 retained HOLD budget for motion and the legacy observation page.
+    std::uint32_t GetHoldRetreatSegmentsSameThread() const noexcept {return m_holdPolicy.RetainedPreviousSegments();}
     bool IsHoldRetreatDeclarationActiveSameThread() const noexcept {return m_holdPolicy.declared;}
     const NCHoldRecovery::Config& GetHoldRecoveryConfigSameThread() const noexcept;
     void ExportHoldRecoveryTelemetrySameThread(NCHoldTelemetry::Image&) const noexcept;
@@ -626,6 +655,7 @@ public:
     bool IsDeclaredHoldRecoveryPathSupportedSameThread(const NCBlock&) const noexcept;
     bool ValidateHoldPolicyBlockSameThread(const NCBlock&,int pc,int line,bool report=true);
     bool CommitHoldPolicySameThread(const NCBlock&,int pc,int line);
+    bool CommitManualGapAssertionSameThread(const NCBlock&,int pc,int line);
     bool IsFeedHoldActive() const {
         return m_state == NCState::HOLD;
     }
@@ -638,6 +668,7 @@ public:
     // 4. 核心執行緒 (放在 Main Loop 執行)
     // G80 owns direction and F-percent words before general modal handling.
     bool ValidateG80BlockSameThread(const NCBlock& block,int pc,int line,bool report=true);
+    int HmiMeasureCodeForBlockSameThread(const NCBlock& block, int pc) const noexcept;
     bool PrepareG80TranslationSameThread(const NCBlock& block);
     WaitConditionFunc StartG80GrooveSameThread(const NCBlock& block);
     bool IsG80GrooveFrameCurrentSameThread(NCProgramFrameId frameId, NCProgramCacheGeneration cache, int pc) const noexcept;
@@ -1408,6 +1439,9 @@ public:
     bool AdoptProgramMotionLease(
         const MotionOwnerLease& lease) noexcept;
 private:
+    HmiCoordinateSetup::Result CheckHmiCoordinateMutationSameThread(NCState state,
+        std::uint32_t axisMask, std::uint32_t rotaryMask,
+        AlarmManager::MotionAdmissionReservation* admission);
     void SyncEDMPLCOutputsSameThread() noexcept;
     void ForceEDMPLCOutputsOffSameThread(const char* reason) noexcept;
     EDM137PLC::State m_edm137PLC{};
@@ -2066,6 +2100,9 @@ public:
     struct G80NCSession {
         NCProgramFrameId grooveFrameId=NC_PROGRAM_FRAME_ID_INVALID;
         int directGCode=0;
+        int hmiMeasurementCode=0;
+        bool hmiWorkAngleSaved=false;
+        std::uint8_t hmiMeasurementPlane=0U;
         NCG80::Program program{};
         G80::Request request{};
         G80::Feedback feedback{};
@@ -2098,6 +2135,12 @@ public:
         bool endpointCommitted=false,originPrepared=false,originCommitted=false,success=false;
     } m_g80{};
     std::uint64_t m_g80NextSession=1ULL,m_g80Publication=0ULL;
+    struct HmiMeasureAdmissionFailure {
+        std::uint64_t cache=0ULL, run=0ULL;
+        int code=0;
+        std::uint32_t alarm=0U;
+    } m_hmiMeasureAdmissionFailure{};
+    HmiMeasure::Admission m_hmiMeasureAdmission{};
 
     int m_simulatedTicks = 0; // (測試用) 模擬馬達跑了多久
     double m_G04_TimeMs = 0.0;
@@ -2122,7 +2165,7 @@ public:
     // 動態獲取目前模式的 Base Dispatch PC。
     int& GetBasePC();
 
-    bool LoadDynamicCode(const std::string& content);
+    bool LoadDynamicCode(const std::string& content, const HmiMeasure::Request* measurement = nullptr);
 
     // 🌟 新增：提供給 HMI 狀態廣播用的動態指標
     int GetActivePC() {
@@ -2148,6 +2191,19 @@ public:
     NCBlock m_g66Block;         // 記住 G66 當下夾帶的所有變數 (A, B, C...)
 
 private:
+    struct HmiManualMotionRun
+    {
+        NCProgramCacheGeneration cache = NC_PROGRAM_CACHE_GENERATION_INVALID;
+        NCProgramRunId run = NC_PROGRAM_RUN_ID_INVALID;
+        NCProgramRunId completedRun = NC_PROGRAM_RUN_ID_INVALID;
+        std::uint64_t coordinateRevision = 0ULL;
+        bool startConsumed = false;
+    } m_hmiManualMotion{};
+    bool IsHmiManualMotionImageSameThread(std::uint64_t generation) const noexcept;
+    bool IsHmiManualMotionStartContextCurrentSameThread() const noexcept;
+    bool LoadDynamicCodeSameThread(const std::string& content,
+        const HmiMeasure::Request* measurement, bool hmiManualMotion);
+    void CycleStartSameThread(bool hmiMeasure, std::uint64_t hmiManualGeneration = 0ULL);
     // EDM289: startup-loaded parameters and NC-owned committed spindle session.
     RotarySpindleFile::Settings m_rotarySpindleParameters{};
     RotarySpindleFile::Error m_rotarySpindleParameterError{};
@@ -3060,7 +3116,7 @@ private:
     NCProgramCacheGeneration m_controlProofCache = NC_PROGRAM_CACHE_GENERATION_INVALID;
     bool m_controlsOnlyProgram = false;
     void RetireNCPlcRowSameThread() noexcept;
-    bool IsEDM171AirProgramSameThread(int firstPC, int* terminalPC = nullptr) const noexcept;
+    bool IsEDM171AirProgramSameThread(int firstPC, int* terminalPC = nullptr, int* rejectedLine = nullptr) const noexcept;
     unsigned CapturePhysicalBranchRecipeSameThread(int pc,int targetPC,MotionExecutionEpoch previousEpoch) noexcept;
     void CarryPhysicalBranchRecipeSameThread(unsigned receipts,MotionExecutionEpoch previousEpoch,MotionExecutionEpoch nextEpoch) noexcept;
     bool IsSinglePhysicalG76GrantSourceSameThread(int pc) const noexcept;

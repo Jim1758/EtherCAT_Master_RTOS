@@ -167,8 +167,15 @@ bool NCManager::ValidateG80BlockSameThread(const NCBlock& block,int pc,int line,
     if(!alarm)return true;
     if(report){
         // Diagnostic failure publication is the only admission-side mutation.
-        if(!m_g80.active){m_g80=G80NCSession{};m_g80.program=decoded;m_g80.ncFault=NCAdmission;
-            m_g80.alarmCode=alarm;PublishG80SameThread();}
+        if(!m_g80.active){
+            m_g80=G80NCSession{};m_g80.program=decoded;m_g80.ncFault=NCAdmission;
+            m_g80.hmiMeasurementCode=HmiMeasureCodeForBlockSameThread(block,pc);
+            if(m_g80.hmiMeasurementCode){
+                m_g80.cache=GetBaseProgramCache().GetGeneration();
+                m_g80.run=m_pathCoreLiveBookkeeping.currentRunToken;
+            }
+            m_g80.alarmCode=alarm;PublishG80SameThread();
+        }
         PrintG80DiagnosticLine("[G80] build=EDM279 event=REJECT pc=%d line=%d syntax=%u alarm=%d motion=0 coordinateWrite=0\n",pc,line,static_cast<unsigned>(error),alarm);
         AlarmManager::GetInstance().Trigger(alarm,line);
         m_state=NCState::ALARM;
@@ -215,7 +222,38 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
         candidate.program,syntax))return reject("SYNTAX",G80AlarmDetail::Syntax(syntax));
     // Retire the previous report immediately; a later admission failure cannot
     // expose an older successful measurement as the new request's result.
+    // Keep the read-only diagnostic attributed to its originating execution,
+    // including admission failures before an RT measurement session exists.
+    candidate.run=m_pathCoreLiveBookkeeping.currentRunToken;
+    if(!approachEnd) candidate.hmiMeasurementCode=HmiMeasureCodeForBlockSameThread(block,pc);
+    if(candidate.hmiMeasurementCode && !grooveProgram)
+        candidate.cache=GetBaseProgramCache().GetGeneration();
     m_g80=candidate;
+    if(m_mode==NCOperationMode::MDI && m_hmiMeasureAdmission.Owns(GetBaseProgramCache().GetGeneration())){
+        const auto& approval=m_hmiMeasureAdmission.request;
+        const auto targetW=candidate.hmiMeasurementCode==207?candidate.request.measure.destination:0U;
+        // Recheck after queued START and legacy coordinate commands. From
+        // here, the native probe lifecycle freezes the validated frame.
+        if(!m_hmiMeasureAdmission.Consume(candidate.run) ||
+           !HmiMeasure::MatchesModal(approval,CoordSys.GetCoordinateRevisionSameThread(),
+               static_cast<std::uint32_t>(CoordSys.GetCurrentWCSGCode()),
+               static_cast<std::uint32_t>(CoordSys.activePlane),CoordSys.isInchMode) ||
+           approval.gCode!=static_cast<std::uint32_t>(candidate.hmiMeasurementCode) ||
+           approval.action!=static_cast<std::uint32_t>(candidate.program.a) ||
+           approval.targetW!=targetW || candidate.program.simulation)
+            return reject("HMI_MEASURE_CONFIRMATION_CHANGED",AlarmManager::G80_FRAME_CHANGED);
+        if(approval.measurementPlane){
+            NCArcPlaneAxes selected{};
+            if(!TryGetNCArcPlaneAxes(static_cast<int>(approval.measurementPlane),selected))
+                return reject("HMI_MEASURE_PLANE",AlarmManager::G80_DIRECTION_FRAME);
+            const auto& groove=candidate.request.groove;
+            if(groove.enabled && (groove.axis>=3U || !(selected.mask&(1U<<groove.axis))))
+                return reject("HMI_GROOVE_AXIS_PLANE",AlarmManager::G80_GROOVE_CALL);
+            // Preserve the bound coordinate frame. Only the probe geometry
+            // and readback adopt the explicitly chosen plane.
+            candidate.hmiMeasurementPlane=static_cast<std::uint8_t>(approval.measurementPlane);
+        }
+    }
     std::string configError;
     try {
         const char* file=candidate.program.simulation?"EdgeFindSimulationConfig.txt":"EdgeFindConfig.txt";
@@ -297,7 +335,8 @@ bool NCManager::StageG80SameThread(const NCBlock& block,int pc,int line,
         if(candidate.program.simulation&&(candidate.request.config.simulationScenario!=0U||
            (measure.kind>=Kind::Angle&&measure.action==G80::SetOriginValue)))
             return reject("MEASURE_SIMULATION_WRITE_OR_SCENE",AlarmManager::G80_MEASURE_SIMULATION);
-        measure.plane=static_cast<unsigned>(CoordSys.activePlane);
+        measure.plane=candidate.hmiMeasurementPlane
+            ? candidate.hmiMeasurementPlane : static_cast<unsigned>(CoordSys.activePlane);
         NCArcPlaneAxes plane{};
         if(!TryGetNCArcPlaneAxes(static_cast<int>(measure.plane),plane))
             return reject("MEASURE_PLANE",AlarmManager::G80_DIRECTION_FRAME);
@@ -979,6 +1018,7 @@ bool NCManager::PollG80SameThread()
                     s.measureEdit.rowCode);
                 return fail(AlarmManager::G80_MEASURE_SAVE);
             }
+            s.hmiWorkAngleSaved=s.hmiMeasurementCode==207;
         }
     }
     if(!m_motion.ReleaseG80Barrier(s.session,s.identity,s.owner))return false;

@@ -1149,22 +1149,40 @@ inline bool IsMotionFixedTranslationCutterSourceAllowed(const MotionCommand& com
 
 // Canonical circle coordinates are packet slots 0/1; physical axes depend
 // on the frozen plane. Keep the RT endpoint/drain proof tied to both maps.
+inline bool IsMotionOrdinaryNativeHelix(const MotionCommand& command) noexcept
+{
+    const NCTranslationSnapshot& source = command.sourceTranslation;
+    return command.pathCorePlanarCircle && !command.pathCoreFeedExactStop && command.axisCount == 3 &&
+        source.rotationPlane == command.sourcePlaneMode && source.cutterMode == 40 &&
+        source.polarMode == 15 && source.axisIdentity.eccentricEnabled == 0U &&
+        !command.sourceG16Active && !command.sourceG162Active &&
+        command.execution.source == MotionCommandSource::NC_MEMORY &&
+        command.ownerLease.owner == MotionOwner::AUTO &&
+        command.commandPathMode == MotionCommandPathMode::EXACT_STOP &&
+        !command.cncFeedLookahead && !command.cncCornerBlend &&
+        !command.pathCoreRetainedTraversal && !command.pathCoreRetainedReverse &&
+        !command.replayTerminalAlreadyPublished && !command.mem_enableTransform;
+}
+
 inline bool IsMotionArcPlaneGroupMapping(const MotionCommand& command,
     int groupAxisCount, const int* groupAxes) noexcept
 {
     if(!IsMotionG76SphereMarkerClear(command))return false;
     if (command.pathCoreEccentricCFeedExactStop) return false;
+    if (groupAxes == nullptr || groupAxisCount != command.axisCount ||
+        (command.axisCount != 2 && !IsMotionOrdinaryNativeHelix(command))) return false;
     NCArcPlaneAxes plane{};
-    return groupAxes != nullptr && TryGetNCArcPlaneAxes(command.sourcePlaneMode, plane) &&
-        command.axisCount == 2 && groupAxisCount == 2 &&
+    return TryGetNCArcPlaneAxes(command.sourcePlaneMode, plane) &&
         command.axisIndices[0] == static_cast<int>(plane.u) &&
         command.axisIndices[1] == static_cast<int>(plane.v) &&
-        groupAxes[0] == command.axisIndices[0] && groupAxes[1] == command.axisIndices[1];
+        groupAxes[0] == command.axisIndices[0] && groupAxes[1] == command.axisIndices[1] &&
+        (command.axisCount == 2 || (command.axisIndices[2] == static_cast<int>(plane.normal) &&
+            groupAxes[2] == command.axisIndices[2]));
 }
 
 // BASE-PLANE-2: non-XY source authorizes one neutral stopped native XYZ
 // line or plane-mapped circle. Keep this existing helper name for callers.
-// Retained replay, queued blending, helix and legacy callers stay G17;
+// Retained replay, queued blending and legacy callers stay G17;
 // the cutter source gate independently checks literal-contour payload shape.
 inline bool IsMotionBaseArcPlaneSourceAllowed(const MotionCommand& command) noexcept
 {
@@ -1184,8 +1202,7 @@ inline bool IsMotionBaseArcPlaneSourceAllowed(const MotionCommand& command) noex
         !command.pathCoreRetainedTraversal && !command.pathCoreRetainedReverse &&
         !command.replayTerminalAlreadyPublished && !command.mem_enableTransform &&
         ((command.pathCorePlanarCircle && !command.pathCoreFeedExactStop &&
-            command.axisCount == 2 && command.axisIndices[0] == static_cast<int>(plane.u) &&
-            command.axisIndices[1] == static_cast<int>(plane.v) &&
+            IsMotionArcPlaneGroupMapping(command, command.axisCount, command.axisIndices) &&
             ((command.mode == InterpolationMode::CIRCULAR_CW && command.dir == -1) ||
                 (command.mode == InterpolationMode::CIRCULAR_CCW && command.dir == 1))) ||
          (command.mode == InterpolationMode::LINEAR && !command.pathCorePlanarCircle &&
@@ -2784,9 +2801,9 @@ public:
     bool ReadG76SphereFeedback(MotionG76SphereFeedback& out) const noexcept;
     template<class Consumer> void DrainNCExecutionFacts(Consumer&& consume) noexcept
     { m_ncExecutionFacts.Drain(consume); }
-    bool ReadG76B2HoldArc(std::uint64_t session,const MotionExecutionIdentity& identity,const MotionOwnerLease& owner,
+    bool ReadG76B2ArcTracking(std::uint64_t session,const MotionExecutionIdentity& identity,const MotionOwnerLease& owner,
         std::uint64_t& publication,MotionG76B2ArcTracking::Summary& out) const noexcept
-    {return m_g76B2HoldArc.Read(session,identity,owner,publication,out);}
+    {return m_g76B2ArcTracking.Read(session,identity,owner,publication,out);}
     bool ReadG76B3HoldLine(unsigned slot,std::uint64_t session,const MotionExecutionIdentity& identity,const MotionOwnerLease& owner,
         std::uint64_t& publication,MotionG76B3LineTracking::Summary& out) const noexcept
     {return m_g76B3HoldLine.Read(slot,session,identity,owner,publication,out);}
@@ -3137,6 +3154,29 @@ public:
                 return finish(P::ProgramRun,source);
             return finish(P::Waiting,source);
         }
+        // The PDO owner observes the command installed by the consumer. The
+        // rapid planner stamps this operation before enqueueing; queue tail,
+        // NC RUN and the current program cursor cannot establish positioning.
+        const auto& command = m_Group.currentCmd;
+        const auto& settle = m_ncSettlePublishedSnapshots[static_cast<std::size_t>(MotionNCSettleProfile::GROUP_COMPLETION)];
+        using Operation = EDMShortCircuitProtection::Operation;
+        const auto positioning = static_cast<Operation>(command.positioningOperation);
+        if ((positioning == Operation::G00 || positioning == Operation::G53) &&
+            m_Group.isActive && m_Group.virtualAxis.state == MotionState::MotionState_MOVING &&
+            settle.runtimeObserved && settle.runtimeCycleValid && settle.groupActive &&
+            settle.runtimeCycleTick == m_ncSettleRuntimeCycleTick && !settle.anyAxisFaultOrEstop &&
+            !settle.overrideZero && settle.feedrateOverride > 0.0 &&
+            (m_Group.pathMode == PathMode::EXACT_STOP || m_Group.pathMode == PathMode::CONTINUOUS) &&
+            m_Group.jumpManager.state == JumpState::IDLE && !m_pathHold.sourceSeen &&
+            !IsPathCoreHoldExcursionDriving() && !m_safetyControlledStopInProgress &&
+            !command.replayTerminalAlreadyPublished && !command.pathCoreRetainedTraversal &&
+            !command.g80EdgeFind && !command.g76SphereAir &&
+            (command.execution.source == MotionCommandSource::NC_MEMORY ||
+             command.execution.source == MotionCommandSource::NC_MDI ||
+             command.execution.source == MotionCommandSource::NC_MANUAL_AUTO) &&
+            IsCommandFromCurrentEpoch(command) && IsCommandOwnerLeaseCurrent(command) &&
+            !HasPendingSafetyOrRecoveryRequests())
+            return finish(P::Positioning, MachiningScope379::ProcessSourceRt);
         const auto owner=GetMotionOwnerLease().owner;
         if(owner==MotionOwner::JOG||owner==MotionOwner::MPG||owner==MotionOwner::HOME)
             return finish(P::RapidOrJog,MachiningScope379::ProcessSourceRt);
@@ -3924,6 +3964,41 @@ public:
     bool TryGetEmergencyStopEvidence(
         MotionEmergencyStopEvidence& evidence,
         MotionEmergencyStopCounters& counters) const noexcept;
+
+    bool HasAlarmCoreShutdownStopEvidence() const noexcept
+    {
+        // Read a single PDO-owner publication. An invalid PDO can publish
+        // new stop diagnostics, so the generation alone cannot admit close.
+        MotionStopSettlePublicationPayload payload{};
+        if (!TryReadStopSettlePublication(payload)) return false;
+        const auto& stop = payload.snapshot;
+        const auto& emergency = payload.emergencyStopEvidence;
+        const auto& source = payload.ncSettleSnapshots[static_cast<std::size_t>(MotionNCSettleProfile::GROUP_COMPLETION)];
+        const auto owner = GetMotionOwnerLease();
+        if (!stop.publicationGeneration || !stop.sampleSequence ||
+            source.publicationGeneration != stop.publicationGeneration ||
+            emergency.publicationGeneration != stop.publicationGeneration ||
+            !source.runtimeObserved || !source.runtimeCycleTick || !source.runtimeCycleValid ||
+            !source.runtimeCycleContiguous || !source.groupDrained || stop.groupActive ||
+            stop.commandQueueDepth || stop.commandIngressDepth || stop.commandReplayDepth ||
+            !stop.existingAxisCount || !emergency.existingAxisMask || stop.commandMovingAxisCount ||
+            stop.actualMovingAxisCount || !std::isfinite(stop.maxAxisActualVelocityAbsPps) ||
+            stop.pdoTargetVelocitySampledAxisCount != stop.existingAxisCount ||
+            stop.pdoTargetVelocityNonzeroAxisCount || !emergency.virtualCommandZero ||
+            !emergency.allExistingAxisCommandsZero || emergency.currentOwner != owner.owner ||
+            emergency.currentOwnerGeneration != owner.generation ||
+            emergency.currentExecutionEpoch != GetCurrentExecutionEpoch())
+            return false;
+
+        // The latched alarm keeps SAFETY as owner. Its existing RT stop
+        // acknowledgement accepts contained Error as well as E-Stop axes.
+        const bool stopped = owner.owner == MotionOwner::SAFETY
+            ? emergency.rtStopStateApplied
+            : owner.owner == MotionOwner::NONE && stop.nonIdleAxisCount == 0U;
+        return stopped && (owner.owner == MotionOwner::NONE || IsMotionOwnerLeaseCurrent(owner)) &&
+            GetMotionOwnerLease().Matches(owner) && !HasPendingExecutionEpochChange() &&
+            GetAxisCommandMailboxDepth() == 0U;
+    }
 
     MotionEmergencyStopEpochInvalidationEvidence
         GetEmergencyStopEpochInvalidationEvidence() const noexcept;
@@ -5960,7 +6035,17 @@ private:
     bool G76DropoutWithinDeadline(std::uint64_t nowUs) noexcept;
     EDM88::SpindleRecoveryDwell G76DropoutSpindleDwell() const noexcept;
     bool FreezeG76SphereMemberCommands() noexcept;
-    bool G76SphereDropoutStandstill(NCG76SphereCycle::Point8& reference) noexcept;
+    struct G76DropoutDwell {
+        std::uint64_t lastTick=0ULL,sinceUs=0ULL;
+        std::uint32_t samples=0U;
+        NCG76SphereCycle::Point8 anchor{};
+    };
+    void ResetG76DropoutQualification(MotionG76RecoveryQualification qualification,
+        bool resetPulseWindow=true) noexcept;
+    bool UpdateG76DropoutDwell(G76DropoutDwell& dwell,
+        const NCG76SphereCycle::Point8& maxDrift) const noexcept;
+    MotionG76RecoveryQualification CheckG76DropoutResumePath(NCG76SphereCycle::Point8& reference) noexcept;
+    bool CheckG76DropoutStopAndPath(NCG76SphereCycle::Point8& reference) noexcept;
     void ObserveG76SphereFinalVelocity(unsigned axis,double hardwareVelocity) noexcept;
     bool G76SphereNeedsFinalImage() const noexcept;
     bool G76SpindleWireScopeCurrent() const noexcept;
@@ -5977,7 +6062,7 @@ private:
     std::uint64_t m_g76SphereProcessSentTick=0ULL,m_g76SphereProcessSendSequence=0ULL,m_g76SphereProcessSendFrame=0ULL;
     EDM53::Channel<MotionG76SphereFeedback,2048U> m_g76SphereFeedback{};
     MotionG76OrbitSweepJournal m_g76OrbitSweeps{};
-    MotionG76B2ArcTracking m_g76B2HoldArc{};
+    MotionG76B2ArcTracking m_g76B2ArcTracking{};
     MotionG76B3LineTracking m_g76B3HoldLine{};
     MotionG76HoldMotionTrace m_g76HoldMotionTrace{};
     std::atomic<std::uint64_t> m_g76SphereClaim{0ULL},m_g76SphereEndpointCommitted{0ULL},m_g76SphereBarrier{0ULL};
@@ -6101,9 +6186,8 @@ private:
         std::uint64_t session=0,firstTick=0,lastTick=0,startedUs=0,lastUs=0,resumeTick=0,budgetUs=0;
         std::uint64_t lastSourceSequence=0,lastSourceUs=0,zeroPreparedTick=0,zeroSentTick=0,zeroFrame=0,zeroSequence=0;
         std::uint64_t wireZeroSequence=0,missingInputImageGeneration=0;
-        std::uint64_t lastStandstillTick=0,standstillSinceUs=0;
-        std::uint32_t standstillSamples=0;
-        std::array<double,8U> lastActualMCS{};
+        G76DropoutDwell measuredStandstill{},pathStandstill{};
+        MotionG76DropoutPulseWindow pulseWindow{};
     } m_g76Dropout{};
     struct G76LineTransportLastValid {
         std::uint64_t session=0ULL,tick=0ULL;

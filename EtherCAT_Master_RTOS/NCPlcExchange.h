@@ -80,6 +80,14 @@ public:
             (m_flags[static_cast<unsigned>(bank)][index].load(std::memory_order_relaxed)&NCPlcPolicy::Write)!=0;
     }
 
+    bool AllowsHmiSoftwareRegister(NCPlcAddress address) const noexcept {
+        if ((address.bank != NCPlcBank::R && address.bank != NCPlcBank::DR) ||
+            address.index >= 1000 || !m_online.load(std::memory_order_acquire) || NCPlcPolicy::Reserved(address))
+            return false;
+        const auto flags = m_flags[static_cast<unsigned>(address.bank)][address.index].load(std::memory_order_relaxed);
+        return (flags & (NCPlcPolicy::Physical | NCPlcPolicy::Write)) == 0;
+    }
+
     NCPlcResult Acquire(NCPlcLease& lease) noexcept {
         if(lease.slot>=0) return NCPlcResult::Busy;
         for(unsigned tries=0;tries<3;++tries) {

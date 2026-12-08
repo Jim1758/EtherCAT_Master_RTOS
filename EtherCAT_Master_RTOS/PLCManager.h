@@ -2,6 +2,9 @@
 #include <vector>
 #include <cstdint>
 #include <atomic>
+#include "AlarmManager.h"
+#include "PLCStatusExtension.h"
+#include "PlcMonitorWire.h"
 #include "EDMPLCOutputState.h"
 #include "EDMManualShortRelease.h"
 #include "NCPLCMap.h"
@@ -38,6 +41,9 @@ constexpr int MAX_PLC_R = 1000;
 constexpr int MAX_PLC_DR = 1000;
 constexpr int MAX_PLC_F = 1000;  // REAL (Float)
 constexpr int MAX_PLC_L = 1000;  // LREAL (Double)
+constexpr int MAX_PLC_AL = PlcExtensionPage::AlarmCount;
+constexpr uint8_t PLC_AL_OPERAND_REGION = 14;
+static_assert(MAX_PLC_L == PlcExtensionPage::DoubleCount, "PLC L bank and extension count differ");
 
 // ==========================================
 // Timer Structure
@@ -93,7 +99,7 @@ struct PLCCustomVar {
 
 // Operand Structure (10 Bytes)
 struct PLCOperand {
-    uint8_t region;   // 0=I,1=O,2=C,3=S,4=A,5=T,6=R,7=DR,8=#,9=F,10=L,11=VAR,12=CNT
+    uint8_t region;   // 0=I,1=O,2=C,3=S,4=A,5=T,6=R,7=DR,8=#,9=F,10=L,11=VAR,12=CNT,14=AL
     uint8_t dataType; // 1=BOOL, 2=INT, 3=DINT, 4=REAL, 5=LREAL
     union {
         int32_t address;
@@ -144,6 +150,8 @@ struct PLCTask {
     // V7.6.1 System Device: TRUE for exactly the first execution of THIS task
     // after a successful Load / Reload. Runtime-only; not serialized.
     bool firstScanPending = true;
+    bool alarmOutputsNeedObservation = false;
+    bool alarmOutputsExecutedThisScan = false;
 };
 
 
@@ -285,6 +293,13 @@ public:
     bool    Get_S(int index) const;
 
     void ExportPLCStatus(SHM_PLC_Status* pStatus) const;
+    void ExportPlcExtension(PlcExtensionPage::Page& page) const;
+    void ExportPlcMonitorPage(PlcMonitorPage::Page& page, std::uint32_t requestedStart) const;
+    std::uint32_t CompareAndSetHmiMonitorValue(std::uint32_t bank, std::uint32_t index,
+        std::int32_t expected, std::int32_t desired, std::uint32_t crc, std::uint32_t generation);
+    bool HasLatchedPlcAlarm() const noexcept;
+    bool ClearAlarmsUnderReset(AlarmManager& alarms,
+        AlarmManager::MotionAdmissionReservation& reservation);
     // 🌟 新增：DR 斷電保持暫存器的二進位讀取與儲存 API
     bool SaveDRValues(const std::string& filepath);
     bool LoadDRValues(const std::string& filepath);
@@ -309,7 +324,9 @@ public:
     PLCScanHealth GetScanHealth() const;
 
 private:
-    void RunCycleLocked(int delta_ms, std::uint64_t ioStampMs);
+    void RunCycleLocked(int delta_ms, std::uint64_t ioStampMs, bool hardwareScan);
+    void CommitPlcAlarmScan(std::uint64_t ioStampMs, bool hardwareScan);
+    bool IsPlcAlarmScanCurrent(std::uint64_t now) const noexcept;
     EDMManualShortRelease::Requests m_hmiShortRequests;
     friend class NCManager;
     // The normal EDM publisher cannot assert the spark-edge request.
@@ -362,11 +379,22 @@ private:
     float   m_F[MAX_PLC_F];
     double  m_L[MAX_PLC_L];
 
+    PlcExtensionPage::AlarmBits m_pendingPlcAlarms{};
+    PlcExtensionPage::AlarmBits m_programPlcAlarms{};
+    PlcExtensionPage::AlarmBits m_activePlcAlarms{};
+    PlcExtensionPage::AlarmBits m_latchedPlcAlarms{};
+    std::atomic<unsigned> m_hasLatchedPlcAlarm{0U};
+    std::uint64_t m_plcAlarmChangeSequence = 0;
+    std::uint64_t m_lastValidPlcAlarmScanMs = 0;
+    bool m_plcAlarmScanFault = false;
+    bool m_newPlcAlarmProgram = true;
+
     PLCTimer   m_T[MAX_PLC_T];
     PLCCounter m_CNT[MAX_PLC_CNT];
 
     // Static Allocation Table for VARs
     std::unordered_map<int32_t, PLCCustomVar> m_customVars;
+    std::vector<std::int32_t> m_monitorVariableHashes; // Sorted once with each accepted logic load.
 
     // Task List
     std::vector<PLCTask> m_tasks;

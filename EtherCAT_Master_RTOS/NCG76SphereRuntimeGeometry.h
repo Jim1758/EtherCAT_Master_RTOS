@@ -18,7 +18,8 @@
 // their work is bounded O(1), with no frame transforms, allocation, publication,
 // controller ownership or discharge authority. The original full frame and
 // descriptor remain attached for producer/consumer/hold identity comparisons.
-// Sphere/arc C/U/V remain fixed. Coordinated lines retain one metric progress
+// Sphere/arc C/U/V remain fixed. A native arc can include an axial advance,
+// sharing its one metric station with the plane rotation. Coordinated lines retain one metric progress
 // across optional linear/rotary C/U/V; absent slots retain their binary64 values.
 // Pitch/backlash remain exclusively with the existing final send correction.
 namespace NCG76SphereRuntimeGeometry
@@ -37,6 +38,7 @@ struct Geometry
     union { NCG76Sphere::Descriptor descriptor{}; NCG76OrbitContour::Descriptor orbit; NCG76P51::Curve sphericalSpiral; };
     Point8 startMCS{},endMCS{},boundsMinMCS{},boundsMaxMCS{};
     Point3 axis{},u{},v{},maxCircleTangentAbs{},maxCircleCurvatureAbs{};
+    // Kind::Arc uses the otherwise vacant layer step slot for signed axial travel.
     double radiusMm=0.0,layerStepMm=0.0,travelMm=0.0,feedMmMin=0.0;
     double minimumCircleRadiusMm=0.0,maximumCircleArcLengthMm=0.0;
     double arithmeticErrorBoundMm=0.0,coordinateErrorBoundMm=0.0;
@@ -50,6 +52,8 @@ struct Geometry
     bool valid=false;
     std::uint8_t quadrantMask=15U; // Occupies existing tail padding; J is block-local.
 };
+inline double ArcAxialTravelMm(const Geometry& g) noexcept
+{return g.kind==Kind::Arc?g.layerStepMm:0.0;}
 struct Layer
 {
     Point8 center{};
@@ -255,7 +259,7 @@ inline bool PrimitiveBudget(Geometry& g,double feature,double envelope) noexcept
     return true;
 }
 inline bool ArcMappingEnvelope(const NCG76SphereCoordinates::FrozenFrame& frame,
-    double radius,double& envelope) noexcept
+    double radius,double& envelope,double axialTravel=0.0) noexcept
 {
     // G90 endpoints pass through affine points, whereas IJK passes through
     // vectors. Small native endpoints therefore do not bound cancellation at
@@ -266,7 +270,7 @@ inline bool ArcMappingEnvelope(const NCG76SphereCoordinates::FrozenFrame& frame,
     // G91 uses start + a vector; its local native envelope already applies.
     if(frame.translation.distanceMode!=90)return true;
     const auto& s=frame.translation;
-    const double span=2.0*radius+MaximumArithmeticErrorMm+
+    const double span=2.0*radius+std::fabs(axialTravel)+MaximumArithmeticErrorMm+
         NCG76SphereCoordinates::MaximumMappingErrorMm;
     // An admitted endpoint is within a native diameter, plus the two existing
     // admission fences, of the accepted start. These fences bound the input
@@ -371,35 +375,62 @@ inline bool DeriveArc(const NCG76SphereCoordinates::FrozenFrame& frame,const Poi
     if(!Positive(normalLength)||std::fabs(normalLength-1.0)>OrthonormalTolerance)return false;
     Point3 radial{},endRadial{},unitNormal{};double envelope=0.0;
     for(unsigned a=0U;a<3U;++a){radial[a]=g.startMCS[a]-center[a];endRadial[a]=g.endMCS[a]-center[a];unitNormal[a]=normal[a]/normalLength;}
+    NCArcPlaneAxes plane{};
+    if(!TryGetNCArcPlaneAxes(frame.translation.rotationPlane,plane))return false;
+    const bool nativePlane=unitNormal[plane.u]==0.0&&unitNormal[plane.v]==0.0&&
+        std::fabs(unitNormal[plane.normal])==1.0;
+    if(nativePlane&&g.startMCS[plane.normal]!=g.endMCS[plane.normal]){
+        // Native G17/G18/G19 maps mix only u/v. The normal stays a single
+        // signed machine axis, including a mirror in or normal to the plane.
+        if(center[plane.normal]!=g.startMCS[plane.normal])return false;
+        g.layerStepMm=(g.endMCS[plane.normal]-g.startMCS[plane.normal])*unitNormal[plane.normal];
+        endRadial[plane.normal]=radial[plane.normal];
+        envelope=std::fabs(g.endMCS[plane.normal]);
+    }
     g.radiusMm=Norm(radial);
     if(!Finite(radial)||!Finite(endRadial)||!Positive(g.radiusMm)||g.radiusMm>10000.0||!Positive(1.0/g.radiusMm))return false;
     for(unsigned a=0U;a<3U;++a){g.u[a]=radial[a]/g.radiusMm;
         envelope=(std::max)(envelope,(std::max)(std::fabs(g.startMCS[a]),std::fabs(center[a])+g.radiusMm));}
-    if(!fullCircle&&!ArcMappingEnvelope(frame,g.radiusMm,envelope))return false;
+    const double axialTravel=ArcAxialTravelMm(g);
+    const bool helical=axialTravel!=0.0;
+    if((!fullCircle||helical)&&!ArcMappingEnvelope(frame,g.radiusMm,envelope,axialTravel))return false;
     if(!PrimitiveBudget(g,g.radiusMm,envelope))return false;
     if(std::fabs(Dot(radial,unitNormal))>g.arithmeticErrorBoundMm||
        std::fabs(Dot(endRadial,unitNormal))>g.arithmeticErrorBoundMm||
        std::fabs(Norm(endRadial)-g.radiusMm)>g.arithmeticErrorBoundMm)return false;
     g.v=Cross(unitNormal,g.u);for(double& x:g.v)x*=static_cast<double>(direction);
     if(std::fabs(Norm(g.v)-1.0)>OrthonormalTolerance||std::fabs(Dot(g.u,g.v))>OrthonormalTolerance)return false;
-    bool same=true;for(unsigned a=0U;a<3U;++a)same=same&&Bits(g.startMCS[a],g.endMCS[a]);
+    bool same=true;
+    for(unsigned a=0U;a<3U;++a)if(!helical||a!=plane.normal)
+        same=same&&Bits(g.startMCS[a],g.endMCS[a]);
     if(fullCircle!=same)return false;
     double angle=fullCircle?TwoPi:std::atan2(Dot(endRadial,g.v),Dot(endRadial,g.u));
     if(!fullCircle&&angle<=0.0)angle+=TwoPi;
-    if(!Positive(angle)||angle>TwoPi)return false;
+    if(!Positive(angle)||angle>TwoPi||(!fullCircle&&angle==TwoPi))return false;
     g.arcSweepRad=angle;g.arcCenterMCS=center;g.arcNormal=normal;g.arcDirection=direction;g.axis=g.v;
-    g.travelMm=g.radiusMm*angle;g.minimumCircleRadiusMm=g.radiusMm;g.maximumCircleArcLengthMm=g.travelMm;
+    const double planarLength=g.radiusMm*angle;
+    g.travelMm=helical?std::hypot(planarLength,axialTravel):planarLength;
+    g.minimumCircleRadiusMm=g.radiusMm;g.maximumCircleArcLengthMm=g.travelMm;
     if(!Positive(g.travelMm)||g.travelMm>10000.0||g.arithmeticErrorBoundMm>g.travelMm/64.0)return false;
+    const double planarRatio=helical?planarLength/g.travelMm:1.0;
+    const double axialRatio=helical?axialTravel/g.travelMm:0.0;
+    if(helical&&(!Positive(planarRatio)||axialRatio==0.0||
+        g.arithmeticErrorBoundMm>std::fabs(axialTravel)/64.0))return false;
+    if(helical)for(unsigned a=0U;a<3U;++a)g.axis[a]=g.v[a]*planarRatio+unitNormal[a]*axialRatio;
     g.boundsMinMCS=g.boundsMaxMCS=g.startMCS;
     for(unsigned a=0U;a<3U;++a){
         const double amplitude=std::hypot(g.u[a],g.v[a]);
-        g.maxCircleTangentAbs[a]=amplitude==0.0?0.0:std::nextafter(amplitude*(1.0+16.0*std::numeric_limits<double>::epsilon()),
+        const double tangent=helical?amplitude*planarRatio+std::fabs(unitNormal[a]*axialRatio):amplitude;
+        g.maxCircleTangentAbs[a]=tangent==0.0?0.0:std::nextafter(tangent*(1.0+16.0*std::numeric_limits<double>::epsilon()),
             std::numeric_limits<double>::infinity());
-        g.maxCircleCurvatureAbs[a]=amplitude==0.0?0.0:std::nextafter(g.maxCircleTangentAbs[a]/g.radiusMm,
+        const double curvature=helical?amplitude*planarRatio*planarRatio/g.radiusMm:g.maxCircleTangentAbs[a]/g.radiusMm;
+        g.maxCircleCurvatureAbs[a]=curvature==0.0?0.0:std::nextafter(curvature*(helical?1.0+16.0*std::numeric_limits<double>::epsilon():1.0),
             std::numeric_limits<double>::infinity());
         double low=(std::min)(g.startMCS[a],g.endMCS[a]),high=(std::max)(g.startMCS[a],g.endMCS[a]);
+        // The helical native normal is monotonic; its extrema are the two
+        // exact endpoints. The other axes retain the analytic arc extrema.
         double extreme=std::atan2(g.v[a],g.u[a]);if(extreme<0.0)extreme+=TwoPi;
-        for(unsigned k=0U;k<2U;++k){double q=extreme+static_cast<double>(k)*Pi;if(q>TwoPi)q-=TwoPi;
+        for(unsigned k=0U;k<2U&&(!helical||a!=plane.normal);++k){double q=extreme+static_cast<double>(k)*Pi;if(q>TwoPi)q-=TwoPi;
             if(q<=angle){const double value=center[a]+g.radiusMm*(g.u[a]*std::cos(q)+g.v[a]*std::sin(q));
                 low=(std::min)(low,value);high=(std::max)(high,value);}}
         g.boundsMinMCS[a]=std::nextafter(low-g.coordinateErrorBoundMm,-std::numeric_limits<double>::infinity());
@@ -634,7 +665,7 @@ inline bool Valid(const Geometry& g) noexcept
         Geometry expected{};
         if(g.kind==Kind::Line)return Detail::DeriveLine(g.frame,g.endMCS,g.feedMmMin,expected)&&SameGeometry(g,expected);
         if(g.kind!=Kind::Arc)return false;
-        bool full=true;for(unsigned a=0U;a<3U;++a)full=full&&Detail::Bits(g.startMCS[a],g.endMCS[a]);
+        const bool full=g.arcSweepRad==TwoPi;
         return Detail::DeriveArc(g.frame,g.endMCS,g.arcCenterMCS,g.arcNormal,g.arcDirection,g.feedMmMin,full,expected)&&SameGeometry(g,expected);
     }
     NCG76SphereCoordinates::NativePlan source{};Geometry expected{};
@@ -669,9 +700,20 @@ inline bool ArcAt(const Geometry& g,double angleRad,Point8& position,Point3& tan
     else if(angleRad==Pi*1.5){sine=-1.0;cosine=0.0;}
     else if(angleRad!=0.0&&angleRad!=TwoPi){sine=std::sin(angleRad);cosine=std::cos(angleRad);}
     position=g.startMCS;
+    const double axialTravel=ArcAxialTravelMm(g);
+    const bool helical=axialTravel!=0.0;
+    const double planarRatio=helical?g.radiusMm*g.arcSweepRad/g.travelMm:1.0;
+    const double axialRatio=helical?axialTravel/g.travelMm:0.0;
+    const double axialAdvance=helical?axialTravel*(angleRad/g.arcSweepRad):0.0;
     for(unsigned a=0U;a<3U;++a){const double radial=g.u[a]*cosine+g.v[a]*sine;
         position[a]=g.arcCenterMCS[a]+g.radiusMm*radial;
-        tangent[a]=-g.u[a]*sine+g.v[a]*cosine;curvature[a]=-radial/g.radiusMm;}
+        tangent[a]=-g.u[a]*sine+g.v[a]*cosine;curvature[a]=-radial/g.radiusMm;
+        if(helical){
+            position[a]+=g.arcNormal[a]*axialAdvance;
+            tangent[a]=tangent[a]*planarRatio+g.arcNormal[a]*axialRatio;
+            curvature[a]*=planarRatio*planarRatio;
+        }
+    }
     if(angleRad==0.0)position=g.startMCS;else if(angleRad==g.arcSweepRad)position=g.endMCS;
     if(!Detail::Finite(position)||!Detail::Finite(tangent)||!Detail::Finite(curvature))return false;
     for(unsigned a=0U;a<3U;++a)if(position[a]<g.boundsMinMCS[a]||position[a]>g.boundsMaxMCS[a])return false;

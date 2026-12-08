@@ -49,7 +49,8 @@ public:
         NONE = 0,
         EMG_STOP = SYS_BASE + 1, // 1001: 緊急停止觸發
         SHM_LINK_ERROR = SYS_BASE + 2, // 1002: RTX64 共享記憶體通訊異常
-        ETHERCAT_PDO_SAFETY_STOP = SYS_BASE + 3 // 1003: 連續 PDO 無效觸發安全停止
+        ETHERCAT_PDO_SAFETY_STOP = SYS_BASE + 3, // 1003: 連續 PDO 無效觸發安全停止
+        PLC_USER_ALARM = SYS_BASE + 4 // 1004: PLC AL 點位觸發，個別點號由 PLC 擴充狀態發布
     };
 
     // 🌟 3. NC 程式警報 (2000 ~ 2999)

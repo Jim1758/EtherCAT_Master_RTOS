@@ -45,7 +45,13 @@ namespace
             result.code = MotionFeedArcCode::INVALID_INPUT;
             return false;
         }
-        const unsigned planeSlots[2] = { plane.u, plane.v };
+        const unsigned planeSlots[3] = { plane.u, plane.v, plane.normal };
+        const bool helical = (endpointAxisMask & (1U << plane.normal)) != 0U;
+        if (helical && contexts->size() <= plane.normal)
+        {
+            result.code = MotionFeedArcCode::INVALID_INPUT;
+            return false;
+        }
         // Sample every existing native command baseline, exactly as BX/G00.
         // logicalCmdPos is already machine-referenced after HOME; do not apply
         // machineCoordinateOffsetPulse again. NC preview already applied WCS.
@@ -119,7 +125,7 @@ namespace
         workspace.input.endPulse = workspace.stagedPulse;
         workspace.accTime = 0.0;
         workspace.decTime = 0.0;
-        for (std::size_t component = 0U; component < 2U; ++component)
+        for (std::size_t component = 0U; component < (helical ? 3U : 2U); ++component)
         {
             const unsigned slot = planeSlots[component];
             const AxisContext& axis = (*contexts)[slot];
@@ -141,7 +147,7 @@ namespace
             // EF: an omitted endpoint axis keeps the sampled start bit for bit,
             // including buffered canonical-tail pulses. Full circles keep both.
             // Do not round-trip an unprogrammed axis through MCS conversion.
-            if (!workspace.input.fullCircle &&
+            if ((!workspace.input.fullCircle || component == 2U) &&
                 (endpointAxisMask & (1U << static_cast<unsigned>(slot))) != 0U)
             {
                 // BASE-PLANE-20: preserve an exactly unchanged native component
@@ -164,8 +170,16 @@ namespace
                 workspace.stagedMCS[slot] = targetMCS[slot];
                 workspace.stagedPulse[slot] = targetPulse;
             }
-            workspace.input.pulsePerMM[component] = pulsePerMM;
-            workspace.input.maxVelocityPPS[component] = axis.maxVel_PPS;
+            if (component == 2U)
+            {
+                workspace.input.normalPulsePerMM = pulsePerMM;
+                workspace.input.maxNormalVelocityPPS = axis.maxVel_PPS;
+            }
+            else
+            {
+                workspace.input.pulsePerMM[component] = pulsePerMM;
+                workspace.input.maxVelocityPPS[component] = axis.maxVel_PPS;
+            }
             workspace.accTime = (std::max)(workspace.accTime, axis.G00_acc_time);
             workspace.decTime = (std::max)(workspace.decTime, axis.G00_dec_time);
         }
@@ -330,12 +344,19 @@ bool MotionCore::TryG02G03MoveTransactionalCncTail(
     workspace.input.fullCircle = fullCircle;
     workspace.input.pulsePerMM.fill(0.0);
     workspace.input.maxVelocityPPS.fill(0.0);
+    workspace.input.normalPulsePerMM = 0.0;
+    workspace.input.maxNormalVelocityPPS = 0.0;
     const MotionExecutionEpoch plannedEpoch = GetCurrentExecutionEpoch();
     const MotionOwnerLease plannedOwner = GetMotionOwnerLease();
     const MotionCommandSource source =
         m_pendingCommandSource.load(std::memory_order_acquire);
     const bool cutterActive = m_pendingTranslation.cutterMode != 40;
+    const unsigned normalBit = 1U << plane.normal;
+    const bool helical = (endpointAxisMask & normalBit) != 0U;
+    const unsigned planarEndpointMask = endpointAxisMask & ~normalBit;
     if (!IsPendingFixedTranslationSourceAllowed() ||
+        (helical && (edm114Scoped || cutterActive || m_pendingG16Active ||
+            cncFeedLookahead || predecessor != nullptr || IsNCTranslationSnapshotEmpty(m_pendingTranslation))) ||
         (m_pendingPlaneMode != 17 && (IsNCTranslationSnapshotEmpty(m_pendingTranslation) ||
             !IsNCTranslationBaseArcPlaneFrame(m_pendingTranslation) ||
             cncFeedLookahead || predecessor != nullptr)) ||
@@ -353,8 +374,8 @@ bool MotionCore::TryG02G03MoveTransactionalCncTail(
         m_pContexts->size() > 8U || travelGuard.check == nullptr ||
         !std::isfinite(feedMMMin) || feedMMMin <= 0.0 || feedMMMin > 100.0 ||
         (direction != -1 && direction != 1) ||
-        (fullCircle ? (endpointAxisMask != 0U && endpointAxisMask != plane.mask) :
-            (endpointAxisMask == 0U || (endpointAxisMask & ~plane.mask) != 0U)) ||
+        (fullCircle ? (planarEndpointMask != 0U && planarEndpointMask != plane.mask) :
+            (planarEndpointMask == 0U || (planarEndpointMask & ~plane.mask) != 0U)) ||
         !std::isfinite(centerOffsetMM[0]) || !std::isfinite(centerOffsetMM[1]))
     {
         result.code = MotionFeedArcCode::INVALID_INPUT;
@@ -384,15 +405,21 @@ bool MotionCore::TryG02G03MoveTransactionalCncTail(
             }
         }
     }
+    if (helical && fullCircle && (targetMCS[plane.u] != commandedMCSTail[plane.u] ||
+        targetMCS[plane.v] != commandedMCSTail[plane.v]))
+    {
+        result.code = MotionFeedArcCode::INVALID_INPUT;
+        return false;
+    }
     // BASE-PLANE-34: G17/G90 as well as G91 cutter arcs preserve every unselected
     // native axis bit, including signed zero, just like the G18/G19 lanes.
     // This is a packet/start invariant, not an endpoint epsilon.
-    if (m_pendingPlaneMode != 17 || (m_pendingG16Active && !cncFeedLookahead) ||
+    if (helical || m_pendingPlaneMode != 17 || (m_pendingG16Active && !cncFeedLookahead) ||
         (cutterActive && (m_pendingTranslation.distanceMode == 90 || m_pendingTranslation.distanceMode == 91)))
     {
         for (unsigned slot = 0U; slot < 8U; ++slot)
         {
-            if (slot == plane.u || slot == plane.v) continue;
+            if (slot == plane.u || slot == plane.v || (helical && slot == plane.normal)) continue;
             if (!std::isfinite(targetMCS[slot]) ||
                 std::memcmp(&targetMCS[slot], &commandedMCSTail[slot], sizeof(double)) != 0)
             {
@@ -426,11 +453,11 @@ bool MotionCore::TryG02G03MoveTransactionalCncTail(
     // A buffered arc already proved its accepted predecessor tuple above;
     // PrepareFeedArcGeometry preserves that canonical MCS/pulse tail, while
     // live axes may still be moving on an earlier queued segment.
-    if ((m_pendingPlaneMode != 17 || requirePlanarBaselineMatch ||
+    if ((helical || m_pendingPlaneMode != 17 || requirePlanarBaselineMatch ||
             (cncFeedLookahead && NCTranslationHasPlanarRotation(m_pendingTranslation)) ||
             m_pendingTranslation.distanceMode == 91) && !buffered &&
         !IsPlanarEndpointBasisCurrent(commandedMCSTail,
-            workspace.input.startPulse, result.validAxisMask, (cutterActive || m_pendingPlaneMode != 17 || m_pendingG16Active) ? 7U : plane.mask))
+            workspace.input.startPulse, result.validAxisMask, (helical || cutterActive || m_pendingPlaneMode != 17 || m_pendingG16Active) ? 7U : plane.mask))
     {
         result.code = MotionFeedArcCode::NOT_READY;
         return false;
@@ -469,10 +496,11 @@ bool MotionCore::TryG02G03MoveTransactionalCncTail(
     // admitted G17/G90 Cartesian cutter full circle; it is not a moved axis.
     // BASE-PLANE-34 includes G17/G90 partial cutter arcs as well.
     // Retain the caller's existing HOME/Limit policy; do not bypass it.
-    if (((cutterActive && (m_pendingPlaneMode != 17 ||
+    if ((((cutterActive && (m_pendingPlaneMode != 17 ||
             m_pendingTranslation.distanceMode == 90 || m_pendingTranslation.distanceMode == 91 || fullCircle)) || m_pendingG16Active) &&
-        !travelGuard.check(travelGuard.context, static_cast<int>(plane.normal),
-            result.arc.startMCS[plane.normal]))
+        !travelGuard.check(travelGuard.context, static_cast<int>(plane.normal), result.arc.startMCS[plane.normal])) ||
+        (helical && (!travelGuard.check(travelGuard.context, static_cast<int>(plane.normal), result.arc.startMCS[plane.normal]) ||
+            !travelGuard.check(travelGuard.context, static_cast<int>(plane.normal), result.arc.endMCS[plane.normal]))))
     {
         result.travelLimitRejected = true;
         result.code = MotionFeedArcCode::GEOMETRY_REJECTED;
@@ -480,8 +508,8 @@ bool MotionCore::TryG02G03MoveTransactionalCncTail(
     }
 
     const unsigned xComponent = plane.u == 0U ? 0U : 1U;
-    const double xMinimum = plane.normal == 0U ? result.arc.startMCS[0] : result.arc.boundsMinMCS[xComponent];
-    const double xMaximum = plane.normal == 0U ? result.arc.startMCS[0] : result.arc.boundsMaxMCS[xComponent];
+    const double xMinimum = plane.normal == 0U ? (std::min)(result.arc.startMCS[0], result.arc.endMCS[0]) : result.arc.boundsMinMCS[xComponent];
+    const double xMaximum = plane.normal == 0U ? (std::max)(result.arc.startMCS[0], result.arc.endMCS[0]) : result.arc.boundsMaxMCS[xComponent];
     if (!IsOrdinaryCalibratedXTravelAllowed(xMinimum, xMaximum, m_pendingTranslation.storedStrokeMode))
     {
         result.travelLimitRejected = true;
@@ -492,11 +520,16 @@ bool MotionCore::TryG02G03MoveTransactionalCncTail(
     MotionCommand& cmd = commandWorkspace;
     ClearFeedArcCommand(cmd);
     cmd.mode = direction == 1 ? InterpolationMode::CIRCULAR_CCW : InterpolationMode::CIRCULAR_CW;
-    cmd.axisCount = 2;
+    cmd.axisCount = helical ? 3 : 2;
     cmd.axisIndices[0] = static_cast<int>(plane.u);
     cmd.axisIndices[1] = static_cast<int>(plane.v);
     cmd.targetPos[0] = result.arc.endPulse[plane.u];
     cmd.targetPos[1] = result.arc.endPulse[plane.v];
+    if (helical)
+    {
+        cmd.axisIndices[2] = static_cast<int>(plane.normal);
+        cmd.targetPos[2] = result.arc.endPulse[plane.normal];
+    }
     cmd.centerPos[0] = result.arc.centerPulse[0];
     cmd.centerPos[1] = result.arc.centerPulse[1];
     cmd.startRadius = result.arc.radiusPulse;
@@ -507,12 +540,12 @@ bool MotionCore::TryG02G03MoveTransactionalCncTail(
     cmd.decTime = workspace.decTime;
     cmd.commandPathMode = cncFeedLookahead ? MotionCommandPathMode::CONTINUOUS : MotionCommandPathMode::EXACT_STOP;
     cmd.cncFeedLookahead = cncFeedLookahead;
-    if (cncFeedLookahead || cutterActive || edm114Scoped)
+    if (cncFeedLookahead || cutterActive || edm114Scoped || helical)
     {
         // Prepared cutter circles freeze PHYSICAL XYZ start pulses as a
         // read-only proof. Targets/centres are canonical packet u/v slots;
         // the consumer must map between them before resolving/loading.
-        for (std::size_t i = 0U; i < (cutterActive ? 3U : 2U); ++i)
+        for (std::size_t i = 0U; i < ((cutterActive || helical) ? 3U : 2U); ++i)
             cmd.mem_startPos[i] = result.arc.startPulse[i];
         cmd.mem_radius = result.arc.radiusPulse;
         cmd.mem_startAngle = result.arc.startAngle;

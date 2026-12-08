@@ -3766,14 +3766,14 @@ void NCManager::CaptureG76OrbitConfirmationSameThread(int pc,NCBlockDispatchId d
                 next->sourceLineNumber);
         return;
     }
-    int terminalPC=-1;
-    const bool wholeProgram=IsEDM171AirProgramSameThread(pc+1,&terminalPC);
+    int terminalPC=-1,rejectedLine=0;
+    const bool wholeProgram=IsEDM171AirProgramSameThread(pc+1,&terminalPC,&rejectedLine);
     if(!wholeProgram && (!NCPhysicalProgramControl::SingleG76FollowsStop(program,pc+1,nextPC) ||
         !IsSinglePhysicalG76GrantSourceSameThread(nextPC)))
     {
-        if(orbit.hasG&&orbit.gCode==76)
-            RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=REJECT reason=PROGRAM_PREFLIGHT_AND_PHYSICAL_G76_SOURCE line=%d discharge=0\n",
-                next->sourceLineNumber);
+        if(orbit.hasG&&(orbit.gCode==76||NCFinishPolicy::IsProcessCode(orbit.gCode)))
+            RtPrintf("[EDM170] event=OPERATOR_CONFIRMATION result=REJECT reason=PROGRAM_PREFLIGHT line=%d firstLine=%d plane=G%d discharge=0\n",
+                rejectedLine?rejectedLine:next->sourceLineNumber,next->sourceLineNumber,CoordSys.activePlane);
         return;
     }
     auto& c=m_g76Confirmation;
@@ -4318,9 +4318,10 @@ bool NCManager::IsSinglePhysicalG76GrantSourceSameThread(int pc) const noexcept
 }
 
 NC_PATH_FEED_NOINLINE
-bool NCManager::IsEDM171AirProgramSameThread(int firstPC,int* terminalPC) const noexcept
+bool NCManager::IsEDM171AirProgramSameThread(int firstPC,int* terminalPC,int* rejectedLine) const noexcept
 {
     if(terminalPC)*terminalPC=-1;
+    if(rejectedLine)*rejectedLine=0;
     NCPhysicalProgramControl::Branches branches;
     const bool physicalInput=EDM382::Current().enabled;
     if(EDM382::Current().configurationInvalid)return false;
@@ -4333,6 +4334,7 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC,int* terminalPC) const 
         if (pc == (std::numeric_limits<int>::max)()) return false;
         const auto* row=GetBaseProgramCache().TryGetLine(pc);
         if (!row) return false;
+        if (rejectedLine) *rejectedLine=row->sourceLineNumber;
         if (pc!=nextPC) ++branches.group; // passive range begin/end is a branch boundary
         nextPC=pc+1;
         const auto& parsed=row->parsedBlock;
@@ -4348,6 +4350,7 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC,int* terminalPC) const 
             for (char word='A';word<='Z';++word) if (b.has(word) && word!='N') return false;
             if (offset==0U || !intent || !branches.CanFinish()) return false;
             if (terminalPC) *terminalPC=pc;
+            if (rejectedLine) *rejectedLine=0;
             return true;
         }
         // EDM309 FIX1: a later literal M00 pauses the already scoped main
@@ -4442,7 +4445,10 @@ bool NCManager::IsEDM171AirProgramSameThread(int firstPC,int* terminalPC) const 
         else if (b.gCode==1)
         { if (!NCEDMCoordinatedLine384::GeometryShape(b,true,CoordSys.isInchMode?20:21)) return false; }
         else if (b.gCode==2 || b.gCode==3)
-        { if (b.has('P') || !IsPathCoreArcBlockShapeValid(b,true,CoordSys.isInchMode?20:21,false,CoordSys.activePlane)) return false; }
+        {
+            if (b.has('P') || NCOrdinaryBlockAlarm::Arc(b,true,CoordSys.isInchMode?20:21,false,
+                CoordSys.activePlane,false,false,physicalInput)!=0) return false;
+        }
         else return false;
     }
     return false;

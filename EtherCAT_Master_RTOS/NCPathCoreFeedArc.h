@@ -11,8 +11,8 @@
 // pulse/mm on the selected plane, F in (0,100] mm/min, relative IJK center.
 // All storage is caller-owned. Input/output must not overlap or change while
 // borrowed. No allocation, RTOS call, I/O or floating-point environment change.
-// Every out-of-plane slot retains its original binary64 representation.
-// A full circle is explicit; coincident endpoints never imply one.
+// The plane normal may have a profiled linear displacement; every remaining
+// slot retains its original representation. The caller proves a full circle.
 #if defined(__FAST_MATH__) || defined(_M_FP_FAST)
 #error BY_feed_arc_requires_precise_floating_point_semantics
 #endif
@@ -55,6 +55,8 @@ struct NCPathCoreFeedArcInput
     int direction = 0; // -1 CW, +1 CCW
     bool fullCircle = false;
     std::uint8_t plane = 17U; // Canonical order from NCArcPlaneAxes; existing padding.
+    double normalPulsePerMM = 0.0; // Nonzero only for a changing linear normal.
+    double maxNormalVelocityPPS = 0.0;
 };
 
 struct NCPathCoreFeedArcV2
@@ -105,6 +107,11 @@ bool ResolveNCPathCorePlanarCirclePulse(double sx, double sy,
     int direction, bool fullCircle,
     NCPathCoreArcPulseGeometry& output, double additionalTolerance = 0.0) noexcept;
 
+// A common scalar uses the plane's pulse/mm. The normal may use a different
+// pulse/mm; convert it before forming the 3D scalar metric.
+bool ResolveNCPathCoreHelixLength(double arcLengthPulse, double normalDeltaPulse,
+    double planarPulsePerMM, double normalPulsePerMM, double& lengthPulse) noexcept;
+
 // Every rejection clears output. Only BUILT_ARC permits its use. Bounds cover
 // every cardinal extremum on the directed sweep, for whole-arc limit checks.
 NCPathCoreFeedArcCode BuildNCPathCoreFeedArc(
@@ -119,7 +126,7 @@ bool EvaluateNCPathCoreFeedArcAxis(const NCPathCoreFeedArcV2& arc,
 
 static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == 8U,
     "BY feed arc requires IEEE binary64 double.");
-static_assert(sizeof(NCPathCoreFeedArcInput) == 320U,
+static_assert(sizeof(NCPathCoreFeedArcInput) == 336U,
     "BY caller-owned arc input budget changed.");
 static_assert(offsetof(NCPathCoreFeedArcInput, plane) == 317U &&
     offsetof(NCPathCoreFeedArcV2, plane) == 394U,

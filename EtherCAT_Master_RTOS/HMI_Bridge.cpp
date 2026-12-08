@@ -1,5 +1,8 @@
 ﻿#include "HMI_Bridge.h"
 #include "SHMManager.h"
+#include "PLCStatusExtension.h"
+#include "HmiCoordinateSetupWire.h"
+#include "HmiWcsWire.h"
 #include "GlobalConfig.h" 
 #include "NCManager.h"
 #include "NCG80Results.h"
@@ -11,10 +14,18 @@
 #include "RotarySpindleTelemetry.h"
 #include "NCHoldTelemetry.h"
 #include "NCMacroView.h"
+#include "NCMacroWatchWire.h"
+#include "PlcMonitorWire.h"
+#include "HmiOperatorRequestWire.h"
 #include "NCMachiningTelemetry.h"
 #include "EDMRuntimeLogPolicy.h"
 #include "EDMAnalogInput.h"
 #include "NCHoldInspectionCommand.h"
+#include "HmiHandJogWire.h"
+#include "HmiMdiWire.h"
+#include "HmiNcLoadWire.h"
+#include "HmiElectrodeWire.h"
+#include "HmiMeasureWire.h"
 
 #include <cmath>
 #include <cstddef>
@@ -34,6 +45,943 @@ namespace HMI_Bridge
 {
     namespace
     {
+        bool HasCoordinateSetupPlcConflict()
+        {
+            if (!g_PLC) return false;
+            // The PLC input phase follows this HMI phase in the same NC scan.
+            // Check command levels here before writing a frame under a fresh START.
+            const int control[] = { NCPLC::C::CYCLE_START, NCPLC::C::CONTROLLED_STOP,
+                NCPLC::C::EMERGENCY_STOP, NCPLC::C::RESET, NCPLC::C::HOME_ALL };
+            for (int point : control)
+                if (g_PLC->Get_C(point)) return true;
+            for (int axis = 0; axis < NCPLC::AXIS_COUNT; ++axis)
+                if (g_PLC->Get_C(NCPLC::C::HOME_REQUEST_BASE + axis) ||
+                    g_PLC->Get_C(NCPLC::C::JOG_POSITIVE_BASE + axis) ||
+                    g_PLC->Get_C(NCPLC::C::JOG_NEGATIVE_BASE + axis)) return true;
+            return false;
+        }
+
+        std::uint64_t MdiClockMilliseconds() noexcept
+        {
+            static std::uint64_t frequency = 0U;
+            LARGE_INTEGER value{};
+            if (!frequency)
+            {
+                if (!RtQueryPerformanceFrequency(&value) || value.QuadPart <= 0) return 0U;
+                frequency = static_cast<std::uint64_t>(value.QuadPart);
+            }
+            if (!RtQueryPerformanceCounter(&value) || value.QuadPart <= 0) return 0U;
+            const auto ticks = static_cast<std::uint64_t>(value.QuadPart);
+            return ticks <= (std::numeric_limits<std::uint64_t>::max)() / 1000U
+                ? ticks * 1000U / frequency : 0U;
+        }
+
+        bool HmiNcLoadRequested() noexcept
+        {
+            auto* page = HmiNcLoad::Get();
+            return page && InterlockedCompareExchange(
+                reinterpret_cast<volatile LONG*>(&page->requestState), 0, 0) ==
+                static_cast<LONG>(HmiNcLoad::RequestPending);
+        }
+
+        bool HasHmiMdiPlcConflict()
+        {
+            if (!g_PLC || !g_PLC->Get_C(NCPLC::C::SERVO_READY) ||
+                g_PLC->HasLatchedPlcAlarm() || HasCoordinateSetupPlcConflict())
+                return true;
+            for (int axis = 0; axis < NCPLC::AXIS_COUNT; ++axis)
+            {
+                if (g_PLC->Get_C(NCPLC::C::AxisPoint(NCPLC::C::POSITIVE_LIMIT_BASE, axis)) ||
+                    g_PLC->Get_C(NCPLC::C::AxisPoint(NCPLC::C::NEGATIVE_LIMIT_BASE, axis)) ||
+                    g_PLC->Get_C(NCPLC::C::AxisPoint(NCPLC::C::AXIS_PROTECT_STOP_BASE, axis)))
+                    return true;
+            }
+            return false;
+        }
+
+        bool HmiMdiRequested() noexcept
+        {
+            const auto page = HmiMdi::Get();
+            return page && InterlockedCompareExchange(
+                reinterpret_cast<volatile LONG*>(&page->requestState), 0, 0) ==
+                static_cast<LONG>(HmiMdi::RequestPublished);
+        }
+
+        bool HmiMdiAwaitingStart() noexcept
+        {
+            const auto* page = HmiMdi::Get();
+            return page && page->runState == HmiMdi::RunState::AwaitingStart;
+        }
+
+        bool HasHmiMdiControlConflict(const SHM_Data& shared)
+        {
+            const auto& control = shared.NC_Command;
+            const auto& coordinates = shared.Coord_Command;
+            const auto& plc = shared.PLC_Command;
+            auto* setup = HmiCoordinateSetup::Get();
+            const bool coordinateSetupPending = setup &&
+                InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&setup->state), 0, 0) ==
+                static_cast<LONG>(HmiCoordinateSetup::State::Request);
+            return control.Close_System || control.cycleStart || control.reset || control.feedHold ||
+                control.reqChangeMode || control.loadProgramReq || shared.String_Command.reqLoadCode ||
+                coordinateSetupPending || control.Set_isSingleBlockEnabled_ON || control.Set_isSingleBlockEnabled_OFF ||
+                control.Set_isOptionalStopEnabled_ON || control.Set_isOptionalStopEnabled_OFF ||
+                control.Set_isBlockSkipEnabled_ON || control.Set_isBlockSkipEnabled_OFF ||
+                plc.writeReq || plc.writeByNameReq || coordinates.reqSwitchWCS ||
+                coordinates.reqWriteOffset || coordinates.reqSetManualFrame || coordinates.reqSave;
+        }
+
+        bool HmiMdiMotionIdle(NCManager& nc)
+        {
+            auto& motion = nc.GetMotion();
+            const auto owner = motion.GetMotionOwnerLease();
+            if ((owner.owner != MotionOwner::NONE && owner.owner != MotionOwner::IDLE_HOLD) ||
+                (owner.owner == MotionOwner::IDLE_HOLD && !motion.IsMotionOwnerLeaseCurrent(owner)) ||
+                nc.Homing.IsActive() || nc.IsG80ActiveSameThread() || motion.HasPendingSafetyOrRecoveryRequests() ||
+                !motion.IsGroupNCDrained() || motion.GetAxisCommandMailboxDepth() != 0U)
+                return false;
+            const auto settle = motion.GetStopSettleSnapshot();
+            if (settle.publicationGeneration == 0ULL || settle.sampleSequence == 0ULL ||
+                settle.existingAxisCount == 0U || settle.groupActive || settle.commandQueueDepth != 0U ||
+                settle.commandIngressDepth != 0U || settle.commandReplayDepth != 0U ||
+                settle.nonIdleAxisCount != 0U || settle.commandMovingAxisCount != 0U)
+                return false;
+            for (int axis = 0; axis < NCPLC::AXIS_COUNT; ++axis)
+            {
+                const auto& actual = motion.GetAxisContext(axis);
+                if (actual.isExist && (actual.isFault || actual.isLagAlarm || !actual.isServoOn ||
+                    actual.state != MotionState::MotionState_IDLE))
+                    return false;
+            }
+            return true;
+        }
+
+        template<class Page>
+        bool OperatorRequestPending(Page* page) noexcept
+        {
+            return page && InterlockedCompareExchange(
+                reinterpret_cast<volatile LONG*>(&page->requestState), 0, 0) == 1;
+        }
+
+        template<class Page, class Result, class Handle>
+        void ProcessOperatorRequest(Page* page, std::uint32_t magic, Result stale, bool requested, Handle handle)
+        {
+            if (!page) return;
+            static std::uint64_t boot = 0, lastIssued = 0;
+            if (boot != page->boot)
+            {
+                boot = page->boot;
+                lastIssued = 0;
+            }
+
+            const auto now = MdiClockMilliseconds();
+            auto result = page->result;
+            auto ack = page->ackToken;
+            if (requested)
+            {
+                ack = page->requestToken;
+                const auto issued = page->issuedMs;
+                result = stale;
+                if (page->magic == magic && HmiMdi::IsFresh(now, boot, page->requestBoot, issued, ack, lastIssued))
+                {
+                    lastIssued = issued;
+                    result = handle(*page);
+                }
+            }
+
+            auto* sequence = reinterpret_cast<volatile LONG*>(&page->sequence);
+            const auto writing = (page->sequence + 1U) | 1U;
+            InterlockedExchange(sequence, static_cast<LONG>(writing));
+            MemoryBarrier();
+            page->clockMs = now;
+            page->ackToken = ack;
+            page->result = result;
+            if (now) page->magic = magic;
+            MemoryBarrier();
+            const auto complete = writing + 1U;
+            InterlockedExchange(sequence, static_cast<LONG>(complete ? complete : 2U));
+            if (requested) InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->requestState), 0);
+        }
+
+        bool CanHandleIdleOperatorRequest(NCManager& nc, const SHM_Data& shared) noexcept
+        {
+            const auto state = nc.GetState();
+            const auto equipment = nc.GetCurrentEDMState();
+            return (state == NCState::IDLE || state == NCState::READY) &&
+                (equipment == EDMState::READY || equipment == EDMState::STOP) &&
+                !nc.Close_System_Com_flag && !nc.HasPendingProgramRunStartSameThread() &&
+                !shared.PLC_Command.ReloadLogicProgram &&
+                !HasHmiMdiControlConflict(shared) && !HasHmiMdiPlcConflict() &&
+                !AlarmManager::GetInstance().HasAlarm() && HmiMdiMotionIdle(nc);
+        }
+
+        void ProcessNavigationModeRequest(NCManager& nc, const SHM_Data& shared, bool requested, bool conflict)
+        {
+            using namespace HmiNavigationMode;
+            ProcessOperatorRequest(Get(), Magic, Result::Stale, requested, [&](const Page& request)
+            {
+                const auto target = static_cast<NCOperationMode>(request.target);
+                if ((target != NCOperationMode::MEMORY && target != NCOperationMode::MANUAL &&
+                     target != NCOperationMode::MDI) ||
+                    conflict || !CanHandleIdleOperatorRequest(nc, shared))
+                    return Result::Rejected;
+                if (request.originMode != static_cast<std::uint32_t>(nc.GetMode()) ||
+                    request.originState != static_cast<std::uint32_t>(nc.GetState()) ||
+                    request.originAlarmRevision != AlarmManager::GetInstance().GetUpdateCount())
+                    return Result::Stale;
+
+                if (target != nc.GetMode()) nc.ChangeMode(target);
+                return nc.GetMode() == target ? Result::Applied : Result::Rejected;
+            });
+        }
+
+        void ProcessPlcMonitorEdit(NCManager& nc, const SHM_Data& shared, bool requested, bool conflict)
+        {
+            using namespace HmiPlcEdit;
+            ProcessOperatorRequest(Get(), Magic, Result::Stale, requested, [&](const Page& request)
+            {
+                if (conflict || nc.GetMode() != NCOperationMode::MANUAL || !CanHandleIdleOperatorRequest(nc, shared))
+                    return Result::Rejected;
+                return static_cast<Result>(g_PLC->CompareAndSetHmiMonitorValue(request.bank, request.index,
+                    request.expected, request.desired, request.logicCrc, request.logicGeneration));
+            });
+        }
+
+        void ProcessMacroMonitorEdit(NCManager& nc, const SHM_Data& shared, bool requested, bool conflict)
+        {
+            using namespace HmiMacroEdit;
+            ProcessOperatorRequest(Get(), Magic, Result::Stale, requested, [&](const Page& request)
+            {
+                if (conflict || nc.GetMode() != NCOperationMode::MANUAL || !std::isfinite(request.expected) ||
+                    request.desired == nc.MacroSys.MACRO_NULL || !IsAllowed(request.index, request.desired) ||
+                    !CanHandleIdleOperatorRequest(nc, shared))
+                    return Result::Rejected;
+
+                const auto* monitor = NCMacroWatch::Get();
+                if (!monitor || monitor->magic != NCMacroWatch::Magic ||
+                    !request.monitorSession || request.monitorSession != monitor->session)
+                    return Result::Stale;
+
+                const auto index = static_cast<int>(request.index);
+                if (nc.MacroSys.GetVar('@', index) != request.expected)
+                    return Result::Changed;
+                nc.MacroSys.SetVar('@', index, request.desired);
+                return Result::Applied;
+            });
+        }
+
+        void PublishHmiElectrodeSameThread(const NCManager& nc, std::uint64_t boot, std::uint64_t now,
+            std::uint64_t runToken, std::uint64_t generation, std::uint64_t executionRun,
+            HmiMdi::RunState runState) noexcept
+        {
+            using namespace HmiElectrode;
+            auto* page = Get();
+            if (!page || !boot || !now) return;
+            Page sample{};
+            sample.boot = boot;
+            sample.clockMs = now;
+            sample.referenceRevision = nc.CoordSys.GetCoordinateRevisionSameThread();
+            G80::Point6 datum{};
+            if (nc.CoordSys.TryReadHmiElectrodeReferenceSameThread(datum, sample.referenceDiameter))
+            {
+                sample.flags |= ReferenceValid;
+                for (unsigned axis = 0; axis < 3U; ++axis) sample.reference[axis] = datum[axis];
+            }
+
+            const auto& report = nc.m_g80;
+            if (MatchesMdiMeasurement(runToken, generation, executionRun, report.cache,
+                report.run, report.directGCode, report.session, report.owner.owner == MotionOwner::MDI))
+            {
+                sample.runToken = runToken;
+                sample.programGeneration = generation;
+                sample.sessionId = report.session;
+                sample.gCode = static_cast<std::uint32_t>(report.directGCode);
+                sample.targetH = report.request.measure.destination;
+                sample.phase = static_cast<std::uint32_t>(report.feedback.phase);
+                sample.alarmCode = report.alarmCode;
+                sample.faultCode = report.feedback.fault != G80::Fault::None
+                    ? static_cast<std::uint32_t>(report.feedback.fault) : report.ncFault;
+                if (report.program.simulation) sample.flags |= Simulated;
+                const bool saveFailed = report.originCommitted && report.alarmCode == AlarmManager::G80_MEASURE_SAVE;
+                if (saveFailed) sample.saveState = SaveState::Failed;
+                else if (report.originCommitted && report.success) sample.saveState = SaveState::Persisted;
+
+                if (report.success) sample.state = State::Completed;
+                else if (sample.alarmCode) sample.state = State::Failed;
+                else if (runState == HmiMdi::RunState::Interrupted ||
+                    report.feedback.fault == G80::Fault::Cancelled) sample.state = State::Interrupted;
+                else if (runState == HmiMdi::RunState::Held || report.feedback.held) sample.state = State::Held;
+                else if (report.active || report.staged) sample.state = State::Running;
+                else if (sample.faultCode) sample.state = State::Failed;
+
+                const auto& measured = report.measureResult;
+                if (measured.valid && (report.success || saveFailed ||
+                    report.alarmCode == AlarmManager::G80_MEASURE_TOLERANCE))
+                {
+                    sample.flags |= ResultValid;
+                    if (measured.orientationValid) sample.flags |= OrientationValid;
+                    sample.hitCount = measured.touchCount;
+                    sample.axisMask = measured.mask;
+                    sample.toolMask = measured.toolMask;
+                    for (unsigned axis = 0; axis < 3U; ++axis)
+                    {
+                        sample.center[axis] = measured.centerMCS[axis];
+                        sample.offset[axis] = measured.offset[axis];
+                    }
+                    sample.sizeU = measured.sizeU;
+                    sample.sizeV = measured.sizeV;
+                    sample.errorMm = measured.errorMm;
+                    sample.angleDegrees = measured.angleDeg;
+                    sample.zDifference = measured.electrodeDeltaZ;
+                }
+            }
+
+            const auto writing = page->sequence == 0xFFFFFFFEU ? 1U : (page->sequence + 1U) | 1U;
+            auto* sequence = reinterpret_cast<volatile LONG*>(&page->sequence);
+            InterlockedExchange(sequence, static_cast<LONG>(writing));
+            MemoryBarrier();
+            constexpr auto offset = offsetof(Page, flags);
+            std::memcpy(reinterpret_cast<unsigned char*>(page) + offset,
+                reinterpret_cast<const unsigned char*>(&sample) + offset, sizeof(Page) - offset);
+            MemoryBarrier();
+            InterlockedExchange(sequence, static_cast<LONG>(writing + 1U));
+            if (page->magic != Magic)
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), static_cast<LONG>(Magic));
+        }
+
+        void PopulateHmiMeasureResultSameThread(HmiMeasure::Page& result, const NCManager& nc) noexcept
+        {
+            using namespace HmiMeasure;
+            const auto& report = nc.m_g80;
+            result.sessionId = report.session;
+            result.gCode = static_cast<std::uint32_t>(report.hmiMeasurementCode);
+            result.action = static_cast<std::uint32_t>(report.program.a);
+            result.phase = static_cast<std::uint32_t>(report.feedback.phase);
+            result.alarmCode = report.alarmCode;
+            result.faultCode = report.feedback.fault != G80::Fault::None
+                ? static_cast<std::uint32_t>(report.feedback.fault) : report.ncFault;
+            result.targetW = result.gCode == 207U ? report.request.measure.destination : 0U;
+            if (report.session)
+            {
+                result.plane = report.hmiMeasurementPlane
+                    ? report.hmiMeasurementPlane : static_cast<std::uint32_t>(report.measurementFrame.rotationPlane);
+                result.wcsCode = static_cast<std::uint32_t>(report.measurementFrame.wcsCode);
+            }
+            if (report.program.simulation) result.flags |= Simulated;
+            if (!report.program.simulation && report.originCommitted && !report.active && !report.staged)
+            {
+                if (result.gCode != 207U) result.writeState = WriteState::AppliedLive;
+                else if (report.hmiWorkAngleSaved) result.writeState = WriteState::Persisted;
+                else if (report.alarmCode == AlarmManager::G80_MEASURE_SAVE) result.writeState = WriteState::SaveFailed;
+            }
+            if (report.success) result.state = State::Completed;
+            else if (report.alarmCode) result.state = State::Failed;
+            else if (report.feedback.fault == G80::Fault::Cancelled) result.state = State::Interrupted;
+            else if (report.active || report.staged) result.state = State::Running;
+            else if (result.faultCode) result.state = State::Failed;
+
+            // Require the completed endpoint, even for a subsequent write or size-check failure.
+            // Intermediate probing reports may hold statistics from only one contact.
+            if (!report.endpointCommitted || (!report.success && !report.alarmCode)) return;
+            const auto copyPoint = [](const G80::Point6& source, double (&destination)[3]) noexcept {
+                for (unsigned axis = 0U; axis < 3U; ++axis)
+                    if (!std::isfinite(source[axis])) return false;
+                for (unsigned axis = 0U; axis < 3U; ++axis) destination[axis] = source[axis];
+                return true;
+            };
+            if (copyPoint(report.endpoint, result.park)) result.flags |= ParkValid;
+
+            G80::Point6 point{};
+            if (result.gCode == 80U || result.gCode == 200U)
+            {
+                if (!report.feedback.statisticsValid ||
+                    (result.gCode == 200U && !report.feedback.grooveMeasured)) return;
+                point = report.feedback.meanMCS;
+                result.errorMm = report.feedback.linearMeanError;
+                result.axisMask = report.program.authoredMask & 7U;
+                result.hitCount = result.gCode == 200U ? 2U : report.feedback.slowCount;
+                if (result.gCode == 200U) result.sizeU = report.feedback.grooveWidthMm;
+                if (report.feedback.grooveIndexed) result.flags |= Indexed;
+            }
+            else
+            {
+                const auto& measured = report.measureResult;
+                if (!measured.valid) return;
+                point = measured.centerMCS;
+                result.axisMask = measured.mask & 7U;
+                result.hitCount = measured.touchCount;
+                result.sizeU = measured.sizeU;
+                result.sizeV = measured.sizeV;
+                result.errorMm = measured.errorMm;
+                if (measured.indexed) result.flags |= Indexed;
+                if (measured.orientationValid && std::isfinite(measured.angleDeg))
+                {
+                    result.angleDegrees = measured.angleDeg;
+                    result.flags |= OrientationValid;
+                }
+            }
+            if (!std::isfinite(result.sizeU) || !std::isfinite(result.sizeV) ||
+                !std::isfinite(result.errorMm) || !copyPoint(point, result.machine))
+            {
+                result.sizeU = result.sizeV = result.errorMm = result.angleDegrees = 0.0;
+                result.flags &= ~(OrientationValid | Indexed);
+                return;
+            }
+            result.flags |= MeasurementValid;
+            G80::CoordinateError error{};
+            G80::Point6 work{};
+            if (G80::MachineToWork(report.measurementFrame, point, work, error) && copyPoint(work, result.work))
+                result.flags |= WorkValid;
+        }
+
+        void PublishHmiMeasureSameThread(const NCManager& nc, std::uint64_t boot, std::uint64_t now,
+            std::uint64_t runToken, std::uint64_t generation, std::uint64_t executionRun,
+            HmiMdi::RunState runState) noexcept
+        {
+            using namespace HmiMeasure;
+            auto* page = Get();
+            if (!page || !boot || !now) return;
+
+            // Reproject the completed contact only when the supervisory G80 image changes.
+            static Page retained{};
+            static std::uint64_t retainedPublication = 0U, retainedExecution = 0U;
+            Page sample{};
+            const auto& report = nc.m_g80;
+            const auto& early = nc.m_hmiMeasureAdmissionFailure;
+            if (MatchesSession(runToken, generation, executionRun, report.cache, report.run,
+                report.hmiMeasurementCode, report.session, report.owner.owner == MotionOwner::MDI,
+                report.alarmCode != 0U))
+            {
+                if (retained.boot != boot || retained.runToken != runToken ||
+                    retainedExecution != executionRun || retainedPublication != nc.m_g80Publication)
+                {
+                    retained = Page{};
+                    retained.boot = boot;
+                    retained.runToken = runToken;
+                    retained.programGeneration = generation;
+                    retainedPublication = nc.m_g80Publication;
+                    retainedExecution = executionRun;
+                    PopulateHmiMeasureResultSameThread(retained, nc);
+                }
+                sample = retained;
+                if (sample.state == State::Running)
+                {
+                    if (runState == HmiMdi::RunState::Interrupted) sample.state = State::Interrupted;
+                    else if (runState == HmiMdi::RunState::Held || report.feedback.held) sample.state = State::Held;
+                }
+            }
+            else if (early.alarm && MatchesRun(runToken, generation, executionRun,
+                early.cache, early.run, early.code))
+            {
+                sample.runToken = runToken;
+                sample.programGeneration = generation;
+                sample.gCode = static_cast<std::uint32_t>(early.code);
+                sample.alarmCode = early.alarm;
+                sample.state = State::Failed;
+            }
+            sample.flags |= PlaneSelectionSupported;
+            sample.boot = boot;
+            sample.clockMs = now;
+
+            const auto writing = page->sequence == 0xFFFFFFFEU ? 1U : (page->sequence + 1U) | 1U;
+            auto* sequence = reinterpret_cast<volatile LONG*>(&page->sequence);
+            InterlockedExchange(sequence, static_cast<LONG>(writing));
+            MemoryBarrier();
+            constexpr auto offset = offsetof(Page, flags);
+            std::memcpy(reinterpret_cast<unsigned char*>(page) + offset,
+                reinterpret_cast<const unsigned char*>(&sample) + offset, sizeof(Page) - offset);
+            MemoryBarrier();
+            InterlockedExchange(sequence, static_cast<LONG>(writing + 1U));
+            if (page->magic != Magic)
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), static_cast<LONG>(Magic));
+        }
+
+        HMI_DIAG_NOINLINE void ProcessHmiNcLoadSameThread(
+            NCManager& nc, const SHM_Data& shared, bool requested, bool priorityControl)
+        {
+            using namespace HmiNcLoad;
+            auto* page = Get();
+            if (!page) return;
+
+            const auto now = MdiClockMilliseconds();
+            auto token = page->ackToken;
+            auto generation = page->cacheGeneration;
+            auto result = page->result;
+            if (requested)
+            {
+                // The UI publishes the entire body before changing requestState.
+                MemoryBarrier();
+                const Request request = page->request;
+                if (request.token != 0U && request.token != token)
+                {
+                    token = request.token;
+                    generation = 0U;
+                    std::size_t length = 0U;
+                    if (page->magic != Magic || !IsFresh(request, page->boot, now)) result = Result::Stale;
+                    else if (!IsValidName(request, length)) result = Result::InvalidName;
+                    else if (priorityControl || nc.Close_System_Com_flag ||
+                        HasHmiMdiControlConflict(shared) || HasCoordinateSetupPlcConflict())
+                        result = Result::Conflict;
+                    else
+                    {
+                        const std::string requestedName(request.name, length);
+                        const std::string path = GlobalConfig::GetInstance().NCProgramDir + requestedName + ".nc";
+                        const bool loaded = nc.LoadProgram(path);
+                        if (loaded) generation = nc.MainProgramGenerationSameThread();
+                        result = loaded ? Result::Loaded : Result::Rejected;
+                        RtPrintf("[HMI-LOAD-CJ] result=%s requested=%s actual=%s transaction=1 cache=%llu\n",
+                            loaded ? "SUCCESS" : "REJECTED", requestedName.c_str(),
+                            nc.m_mainProgramName.c_str(), static_cast<unsigned long long>(generation));
+                    }
+                }
+            }
+
+            const auto writing = page->sequence == 0xFFFFFFFEU ? 1U : (page->sequence + 1U) | 1U;
+            auto* sequence = reinterpret_cast<volatile LONG*>(&page->sequence);
+            InterlockedExchange(sequence, static_cast<LONG>(writing));
+            MemoryBarrier();
+            page->clockMs = now;
+            page->ackToken = token;
+            page->cacheGeneration = generation;
+            page->result = result;
+            MemoryBarrier();
+            InterlockedExchange(sequence, static_cast<LONG>(writing + 1U));
+            if (requested)
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->requestState), 0);
+            if (now && page->magic != Magic)
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), static_cast<LONG>(Magic));
+        }
+
+        bool ReadHmiMeasureAdmissionSameThread(std::uint64_t boot, std::uint64_t token,
+            HmiMeasure::Request& request) noexcept
+        {
+            const auto* status = HmiMeasure::Get();
+            auto* shared = HmiMeasure::GetRequest();
+            if (!status || status->magic != HmiMeasure::Magic || status->boot != boot || !shared)
+                return false;
+            auto* state = reinterpret_cast<volatile LONG*>(&shared->state);
+            if (InterlockedCompareExchange(state, 0, 0) != HmiMeasure::RequestPublished) return false;
+            HmiMeasure::Request repeated{};
+            std::memcpy(&request, shared, sizeof(request));
+            MemoryBarrier();
+            std::memcpy(&repeated, shared, sizeof(repeated));
+            MemoryBarrier();
+            return InterlockedCompareExchange(state, 0, 0) == HmiMeasure::RequestPublished &&
+                std::memcmp(&request, &repeated, sizeof(request)) == 0 &&
+                HmiMeasure::MatchesRequest(request, boot, token);
+        }
+
+        HMI_DIAG_NOINLINE void ProcessHmiMdiSameThread(
+            NCManager& nc, const SHM_Data& shared, bool priorityControl, bool cancelPending)
+        {
+            using namespace HmiMdi;
+            Page* page = Get();
+            if (!page) return;
+
+            static std::uint64_t boot = 0U, lastIssued = 0U, generation = 0U, acceptedAt = 0U;
+            static std::uint64_t electrodeGeneration = 0U, electrodePreviousRun = 0U, electrodeRun = 0U;
+            static bool manualMotionRun = false;
+            if (boot != page->boot)
+            {
+                boot = page->boot;
+                lastIssued = generation = acceptedAt = 0U;
+                electrodeGeneration = electrodePreviousRun = electrodeRun = 0U;
+                manualMotionRun = false;
+            }
+
+            const auto now = MdiClockMilliseconds();
+            const auto state = nc.GetState();
+            const auto mode = nc.GetMode();
+            const bool mdiMode = mode == NCOperationMode::MDI;
+            auto result = page->result;
+            auto ackToken = page->ackToken;
+            auto runToken = page->runToken;
+            auto runState = page->runState;
+            if (runState == RunState::AwaitingStart && nc.HasPendingProgramRunStartSameThread() &&
+                (cancelPending || nc.Close_System_Com_flag || !now || now < acceptedAt ||
+                    now - acceptedAt >= PendingStartLifetimeMs || HasHmiMdiPlcConflict() ||
+                    AlarmManager::GetInstance().HasAlarm()))
+            {
+                if (manualMotionRun) (void)nc.CancelPendingHmiManualMotionStartSameThread(generation);
+                else (void)nc.CancelPendingMdiStartSameThread(generation);
+            }
+            if (runState == RunState::Running || runState == RunState::Held ||
+                runState == RunState::AwaitingStart)
+            {
+                const bool sameImage = manualMotionRun
+                    ? mode == NCOperationMode::MANUAL && nc.ManualProgramGenerationSameThread() == generation
+                    : mdiMode && nc.MdiProgramGenerationSameThread() == generation;
+                if (manualMotionRun && nc.DidHmiManualMotionCompleteSameThread(generation))
+                    runState = RunState::Completed;
+                else if (!sameImage) runState = RunState::Interrupted;
+                else if (state == NCState::RUN) runState = RunState::Running;
+                else if (state == NCState::HOLD) runState = RunState::Held;
+                else if (runState == RunState::AwaitingStart)
+                {
+                    if (!nc.HasPendingProgramRunStartSameThread())
+                    {
+                        runState = RunState::Interrupted;
+                        if (ackToken == runToken) result = Result::StartRejected;
+                    }
+                }
+                else runState = !manualMotionRun && state == NCState::P_END
+                    ? RunState::Completed : RunState::Interrupted;
+            }
+
+            const bool requested = HmiMdiRequested();
+            if (requested)
+            {
+                HmiHandJog::SetPriorityBlock(true);
+                ackToken = page->requestToken;
+                if (!IsFresh(now, boot, page->requestBoot, page->issuedMs, ackToken, lastIssued))
+                    result = Result::Stale;
+                else
+                {
+                    lastIssued = page->issuedMs;
+                    const auto length = static_cast<std::size_t>(page->textLength);
+                    const auto marker = page->reserved;
+                    const bool manualMotion = marker == ManualMotionRequestMarker;
+                    const bool workpiece = marker == HmiMeasure::MdiRequestMarker;
+                    const auto requiredMode = manualMotion ? NCOperationMode::MANUAL : NCOperationMode::MDI;
+                    HmiMeasure::Request measurement{};
+                    if (!IsValidText(page->text, length) || (marker != 0U && !manualMotion && !workpiece) ||
+                        (workpiece && !ReadHmiMeasureAdmissionSameThread(boot, ackToken, measurement)))
+                        result = Result::Invalid;
+                    else if (priorityControl || HasHmiMdiControlConflict(shared) ||
+                        mode != requiredMode || (state != NCState::READY && state != NCState::P_END) ||
+                        (nc.GetCurrentEDMState() != EDMState::READY && nc.GetCurrentEDMState() != EDMState::STOP) ||
+                        nc.Close_System_Com_flag || nc.HasPendingProgramRunStartSameThread() ||
+                        AlarmManager::GetInstance().HasAlarm() || HasHmiMdiPlcConflict() || !HmiMdiMotionIdle(nc))
+                        result = Result::Conflict;
+                    else
+                    {
+                        const std::string content(page->text, length);
+                        const bool loaded = manualMotion ? nc.LoadHmiManualMotionSameThread(content)
+                            : nc.LoadDynamicCode(content, workpiece ? &measurement : nullptr);
+                        if (!loaded) result = Result::LoadRejected;
+                        else if (nc.GetMode() != requiredMode || nc.GetState() != state ||
+                            nc.Close_System_Com_flag || AlarmManager::GetInstance().HasAlarm() ||
+                            HasHmiMdiControlConflict(shared) || HasHmiMdiPlcConflict())
+                            result = Result::StartRejected;
+                        else
+                        {
+                            // Bind the START to the image loaded during this NC scan.
+                            const auto loadedGeneration = manualMotion ? nc.ManualProgramGenerationSameThread()
+                                : nc.MdiProgramGenerationSameThread();
+                            const auto previousExecution = manualMotion ? 0U : nc.HmiElectrodeExecutionRunSameThread();
+                            if (manualMotion) nc.CycleStartHmiManualMotionSameThread(loadedGeneration);
+                            else if (workpiece) nc.CycleStartHmiMeasureSameThread();
+                            else nc.CycleStart();
+                            nc.PrintProgramStartDiagnostic();
+                            if (nc.GetState() == NCState::RUN || nc.HasPendingProgramRunStartSameThread())
+                            {
+                                generation = loadedGeneration;
+                                manualMotionRun = manualMotion;
+                                runToken = ackToken;
+                                electrodeGeneration = manualMotion ? 0U : generation;
+                                electrodePreviousRun = previousExecution;
+                                electrodeRun = 0U;
+                                acceptedAt = now;
+                                runState = nc.GetState() == NCState::RUN
+                                    ? RunState::Running : RunState::AwaitingStart;
+                                result = Result::StartAccepted;
+                            }
+                            else result = Result::StartRejected;
+                        }
+                    }
+                }
+            }
+
+            // The same MDI image can be started again through the standard
+            // control path. Bind the accepted HMI request to one execution only.
+            const auto execution = nc.HmiElectrodeExecutionRunSameThread();
+            if (!manualMotionRun && !electrodeRun && mdiMode && execution && execution != electrodePreviousRun &&
+                electrodeGeneration && nc.MdiProgramGenerationSameThread() == electrodeGeneration &&
+                (runState == RunState::Running || runState == RunState::Held ||
+                    (page->runState == RunState::AwaitingStart &&
+                        (((HmiElectrode::IsElectrodeCode(nc.m_g80.directGCode) ||
+                            HmiMeasure::IsCode(nc.m_g80.hmiMeasurementCode)) &&
+                            nc.m_g80.cache == electrodeGeneration && nc.m_g80.run == execution) ||
+                            (HmiMeasure::IsCode(nc.m_hmiMeasureAdmissionFailure.code) &&
+                             nc.m_hmiMeasureAdmissionFailure.cache == electrodeGeneration &&
+                             nc.m_hmiMeasureAdmissionFailure.run == execution)))))
+                electrodeRun = execution;
+
+            const auto writing = (page->statusSequence + 1U) | 1U;
+            auto* sequence = reinterpret_cast<volatile LONG*>(&page->statusSequence);
+            InterlockedExchange(sequence, static_cast<LONG>(writing));
+            MemoryBarrier();
+            page->clockMs = now;
+            page->result = result;
+            page->ackToken = ackToken;
+            page->runToken = runToken;
+            page->runState = runState;
+            page->mainPc = -1;
+            page->macroPc = ManualMotionCapability;
+            page->macroName[0] = '\0';
+            if (runState == RunState::Running || runState == RunState::Held)
+            {
+                int committedParentPc = -1;
+                const int basePc = nc.GetBasePC();
+                const bool groupIdle = nc.GetMotion().IsGroupDone();
+                const int physicalPc = nc.GetMotion().GetPhysicalExecutionPC();
+                if (nc.TryGetCommittedProcessParentDisplayPCSameThread(committedParentPc))
+                    page->mainPc = committedParentPc;
+                else if (!nc.m_macroStack.empty())
+                {
+                    page->mainPc = basePc;
+                    page->macroPc = groupIdle ? nc.m_macroProgramPC : physicalPc;
+                    std::strncpy(page->macroName, nc.m_macroProgramName.c_str(), sizeof(page->macroName) - 1U);
+                    page->macroName[sizeof(page->macroName) - 1U] = '\0';
+                }
+                else page->mainPc = groupIdle ? basePc : physicalPc;
+            }
+            MemoryBarrier();
+            InterlockedExchange(sequence, static_cast<LONG>(writing + 1U));
+            if (requested)
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->requestState), 0);
+            if (now && page->magic != Magic)
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), static_cast<LONG>(Magic));
+            PublishHmiElectrodeSameThread(nc, boot, now, runToken, electrodeGeneration, electrodeRun, runState);
+            PublishHmiMeasureSameThread(nc, boot, now, runToken, electrodeGeneration, electrodeRun, runState);
+        }
+
+        void ProcessHmiCoordinateSetupSameThread(NCManager& nc, const SHM_Data& shared,
+            bool priorityControl)
+        {
+            using namespace HmiCoordinateSetup;
+            Page* page = Get();
+            if (!page) return;
+
+            auto* state = reinterpret_cast<volatile LONG*>(&page->state);
+            const bool requested =
+                InterlockedCompareExchange(state, 0, 0) == static_cast<LONG>(State::Request);
+            if (requested)
+            {
+                HmiHandJog::SetPriorityBlock(true);
+                const Page request = *page;
+                const auto& control = shared.NC_Command;
+                const auto& legacy = shared.Coord_Command;
+                Result result;
+                if (request.expectedBoot != request.bootId || request.magic != Magic)
+                    result = Result::Stale;
+                else if (priorityControl || control.Close_System || control.cycleStart ||
+                    control.reset || control.feedHold || control.reqChangeMode ||
+                    control.loadProgramReq || shared.String_Command.reqLoadCode ||
+                    shared.PLC_Command.writeReq || shared.PLC_Command.writeByNameReq ||
+                    legacy.reqSwitchWCS || legacy.reqWriteOffset || legacy.reqSetManualFrame ||
+                    legacy.reqSave || HasCoordinateSetupPlcConflict())
+                    result = Result::Conflict;
+                else
+                    result = nc.ApplyHmiCoordinateSetupSameThread(request);
+                page->result = static_cast<std::uint32_t>(result);
+            }
+            InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&page->currentCoordinateRevision),
+                static_cast<LONG64>(nc.CoordSys.GetCoordinateRevisionSameThread()));
+            InterlockedIncrement(reinterpret_cast<volatile LONG*>(&page->publicationHeartbeat));
+            if (requested) InterlockedExchange(state, static_cast<LONG>(State::Completed));
+            if (page->magic != Magic)
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), static_cast<LONG>(Magic));
+        }
+
+        bool HmiWcsRequested() noexcept
+        {
+            auto* page = HmiWcs::Get();
+            return page && InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&page->requestState), 0, 0) ==
+                static_cast<LONG>(HmiWcs::State::Request);
+        }
+
+        bool HasHmiWcsControlConflict(const SHM_Data& shared)
+        {
+            const auto* handJog = HmiHandJog::Get();
+            return HasHmiMdiControlConflict(shared) || HmiMdiRequested() || HmiMdiAwaitingStart() ||
+                (handJog && (handJog->capabilities & (HmiHandJog::Active | HmiHandJog::Stopping))) ||
+                HasCoordinateSetupPlcConflict() || (g_PLC && g_PLC->HasLatchedPlcAlarm());
+        }
+
+        void PublishHmiWcsSameThread(NCManager& nc, const SHM_Data& shared,
+            std::uint64_t replyId = 0U, HmiWcs::Result result = HmiWcs::Result::None,
+            std::uint32_t resultFlags = 0U)
+        {
+            using namespace HmiWcs;
+            Page* page = Get();
+            if (!page) return;
+            auto* extended = GetExtended();
+            auto* companion = GetWorkpiece();
+            auto* electrodes = GetElectrodeOffsets();
+            const auto revision = nc.CoordSys.GetCoordinateRevisionSameThread();
+            const bool refreshRows = page->magic != Magic || page->currentRevision != revision;
+            const auto nowMs = MdiClockMilliseconds();
+            const bool writable = nowMs != 0U && !HasHmiWcsControlConflict(shared) &&
+                nc.IsHmiWcsWriteReadySameThread();
+            const double missing = (std::numeric_limits<double>::quiet_NaN)();
+
+            // This frame was captured by the PDO owner with coherent axis values
+            // and encoder qualification. Use unwrapped native units, not the HMI
+            // display's rounded 0–360 degree value for standard rotary axes.
+            NCMacroProcess::Axes axes{};
+            const bool haveSample = nc.GetMotion().ReadMacroAxesAndRequestNext(axes);
+            const auto sampleMs = axes.capturedUs / 1000U;
+            const bool fresh = haveSample && axes.tick != 0U && sampleMs != 0U && nowMs >= sampleMs &&
+                nowMs - sampleMs <= 50U;
+
+            auto* sequence = reinterpret_cast<volatile LONG*>(&page->sequence);
+            auto* workpieceSequence = companion ? reinterpret_cast<volatile LONG*>(&companion->sequence) : nullptr;
+            auto* electrodeSequence = electrodes ? reinterpret_cast<volatile LONG*>(&electrodes->sequence) : nullptr;
+            const auto writing = (page->sequence + 1U) | 1U;
+            InterlockedExchange(sequence, static_cast<LONG>(writing));
+            if (workpieceSequence) InterlockedExchange(workpieceSequence, static_cast<LONG>(writing));
+            if (electrodeSequence) InterlockedExchange(electrodeSequence, static_cast<LONG>(writing));
+            MemoryBarrier();
+            page->heartbeat = static_cast<std::uint32_t>(nowMs);
+            page->reserved = extended ? WorkpieceMagic : 0U;
+            page->currentRevision = revision;
+            page->mode = static_cast<std::int32_t>(nc.GetMode());
+            page->ncState = static_cast<std::int32_t>(nc.GetState());
+            page->currentWcs = nc.CoordSys.GetCurrentWCSGCode();
+            page->unit = nc.CoordSys.isInchMode ? 1 : 0;
+            if (result != Result::None)
+            {
+                page->replyId = replyId;
+                page->result = static_cast<std::uint32_t>(result);
+                page->statusFlags = resultFlags;
+            }
+            page->statusFlags = (page->statusFlags & (Applied | Saved)) | (writable ? Writable : 0U);
+            page->axisExists = 0U;
+            page->rotary = 0U;
+            page->captureMask = 0U;
+            for (unsigned i = 0U; i < AxisCount; ++i)
+            {
+                page->capture[i] = missing;
+                const auto& axis = nc.GetMotion().GetAxisContext(static_cast<int>(i));
+                if (!axis.isExist) continue;
+                const bool rotary = axis.axisType == AxisType::ROTARY || axis.axisType == AxisType::ROTARY_CONTINUOUS;
+                if (!rotary && axis.axisType != AxisType::LINEAR) continue;
+                const auto bit = 1U << i;
+                page->axisExists |= bit;
+                if (rotary) page->rotary |= bit;
+                if (!fresh || (axes.installed & axes.valid & bit) == 0U || !std::isfinite(axes.unwrapped[i])) continue;
+                page->capture[i] = axes.unwrapped[i];
+                if (writable && axis.isHomed && axis.isServoOn && !axis.isFault && !axis.isLagAlarm &&
+                    axis.state == MotionState::MotionState_IDLE) page->captureMask |= bit;
+            }
+            if (refreshRows)
+            {
+                for (std::size_t i = 0; i < AxisCount; ++i)
+                    page->ext[i] = nc.CoordSys.extOffset[i];
+                const auto& table = nc.CoordSys.m_WCSTable;
+                for (std::size_t row = 0; row < WcsCount; ++row)
+                {
+                    const bool rowValid = row < table.size() && table[row].size() == AxisCount;
+                    for (std::size_t axis = 0; axis < AxisCount; ++axis)
+                        page->wcs[row][axis] = rowValid ? table[row][axis] : missing;
+                }
+            }
+            if (extended || companion)
+            {
+                const int currentW = nc.CoordSys.currentWCode;
+                const int activeW = nc.CoordSys.isWorkpieceRotationActive && IsWorkpieceCode(currentW) ? currentW : 0;
+                if (extended) extended->workpiece.activeW = activeW;
+                if (companion)
+                {
+                    companion->boot = page->boot;
+                    companion->revision = revision;
+                    companion->activeW = activeW;
+                }
+                if (refreshRows)
+                {
+                    const auto& table = nc.CoordSys.m_WorkOffset;
+                    for (std::size_t row = 0; row < WorkpieceCount; ++row)
+                    {
+                        const bool rowValid = row < table.size() && table[row].size() == AxisCount;
+                        for (std::size_t field = 0; field < WorkpieceFieldCount; ++field)
+                        {
+                            const double value = rowValid ? table[row][field] : missing;
+                            if (extended) extended->workpiece.rows[row][field] = value;
+                            if (companion) companion->rows[row][field] = value;
+                        }
+                    }
+                    if (extended)
+                    {
+                        extended->workpiece.magic = WorkpieceMagic;
+                        extended->workpiece.bytes = static_cast<std::uint32_t>(sizeof(WorkpieceTail));
+                        extended->workpiece.reserved = 0U;
+                    }
+                }
+            }
+            if (electrodes)
+            {
+                electrodes->boot = page->boot;
+                electrodes->revision = revision;
+                electrodes->activeH = ActiveElectrodeOffset(nc.CoordSys.toolLengthMode, nc.CoordSys.currentHCode);
+                if (refreshRows || electrodes->magic != ElectrodeOffsetMagic)
+                {
+                    const auto& table = nc.CoordSys.m_ToolOffset;
+                    for (std::size_t row = 0; row < ElectrodeOffsetCount; ++row)
+                    {
+                        const bool rowValid = row < table.size() && table[row].size() == AxisCount;
+                        for (std::size_t axis = 0; axis < AxisCount; ++axis)
+                            electrodes->rows[row][axis] = rowValid ? table[row][axis] : missing;
+                    }
+                }
+            }
+            MemoryBarrier();
+            const auto published = static_cast<LONG>(writing + 1U);
+            if (companion)
+            {
+                InterlockedExchange(workpieceSequence, published);
+                if (companion->magic != WorkpieceMagic)
+                    InterlockedExchange(reinterpret_cast<volatile LONG*>(&companion->magic), static_cast<LONG>(WorkpieceMagic));
+            }
+            if (electrodes)
+            {
+                InterlockedExchange(electrodeSequence, published);
+                if (electrodes->magic != ElectrodeOffsetMagic)
+                    InterlockedExchange(reinterpret_cast<volatile LONG*>(&electrodes->magic),
+                        static_cast<LONG>(ElectrodeOffsetMagic));
+            }
+            InterlockedExchange(sequence, published);
+            if (page->magic != Magic)
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), static_cast<LONG>(Magic));
+        }
+
+        void CompleteHmiWcsSameThread(NCManager& nc, const SHM_Data& shared,
+            const HmiWcs::Request& request, HmiWcs::Result result, std::uint32_t flags)
+        {
+            PublishHmiWcsSameThread(nc, shared, request.requestId, result, flags);
+            auto* page = HmiWcs::Get();
+            if (page) InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->requestState),
+                static_cast<LONG>(HmiWcs::State::Completed));
+        }
+
+        HMI_DIAG_NOINLINE void ProcessHmiWcsSameThread(NCManager& nc, const SHM_Data& shared)
+        {
+            using namespace HmiWcs;
+            auto* page = Get();
+            if (!page || !HmiWcsRequested()) return;
+            static std::uint64_t previousBoot = 0U;
+            static SaveRetry retry{};
+            if (previousBoot != page->boot)
+            {
+                retry = SaveRetry{};
+                previousBoot = page->boot;
+            }
+            const Request request = page->request;
+            std::uint32_t flags = 0U;
+            Result result;
+            if (page->magic != Magic || request.expectedBoot != page->boot ||
+                !IsFreshRequest(MdiClockMilliseconds(), request.issuedAtMs))
+                result = Result::Stale;
+            else if (nc.Close_System_Com_flag || HasHmiWcsControlConflict(shared))
+                result = Result::Conflict;
+            else if ((IsWorkpieceTarget(request.targetCode) && !GetWorkpiece() && !GetExtended()) ||
+                (IsElectrodeOffsetTarget(request.targetCode) && !GetElectrodeOffsets()))
+                result = Result::Unsupported;
+            else
+                result = nc.ApplyHmiWcsSameThread(request, retry, flags);
+            CompleteHmiWcsSameThread(nc, shared, request, result, flags);
+        }
+
         // The command tail is distinct from NC_Status's occupied spindle page.
         static_assert(sizeof(((SHM_NC_Command*)nullptr)->reserved)==NCHoldInspectionCommand::Size,
             "HOLD inspection command must fit the unchanged NC command reserve");
@@ -79,6 +1027,46 @@ namespace HMI_Bridge
             std::memcpy(destination+offset+sizeof(previous),image.data()+offset+sizeof(previous),
                 image.size()-offset-sizeof(previous));
             MemoryBarrier();InterlockedExchange(sequence,static_cast<LONG>(writing+1U));
+        }
+
+        void PublishMacroWatchSameThread(const MacroEngine& macros) noexcept
+        {
+            using namespace NCMacroWatch;
+            static_assert(LocalCount == MAX_LOCAL_VARS + 1 && GlobalCount == MAX_GLOBAL_VARS + 1 &&
+                SystemCount == MAX_SYS_VARS + 1 && ExtendedCount == NCMacroProcess::Last - NCMacroProcess::First + 1,
+                "MACRO watch bank sizes must match the native variable ranges.");
+
+            auto* page = Get();
+            if (!page) return;
+            const int depth = macros.GetCurrentDepth();
+            const auto frame = macros.CurrentFrameRevision();
+            if (depth < 0 || depth > MAX_MACRO_DEPTH || !frame) return;
+            const double* local = macros.GetLocalVarsArray(depth);
+            if (!local) return;
+            const double* system = macros.GetSysVarsArray();
+            const bool firstPublication = page->magic != Magic;
+
+            auto* sequence = reinterpret_cast<volatile LONG*>(&page->sequence);
+            const auto writing = (page->sequence + 1U) | 1U;
+            InterlockedExchange(sequence, static_cast<LONG>(writing));
+            MemoryBarrier();
+            page->depth = depth;
+            page->frame = frame;
+            std::memcpy(page->local, local, sizeof(page->local));
+            std::memcpy(page->global, macros.GetGlobalVarsArray(), sizeof(page->global));
+            std::memcpy(page->system, system, sizeof(page->system));
+            for (unsigned i = 0; i < ExtendedCount; ++i)
+            {
+                const auto index = NCMacroProcess::First + static_cast<int>(i);
+                page->extended[i] = NCMacroProcess::IsMapped(index) ? system[index] : NCMacroProcess::Unavailable();
+            }
+            page->magic = Magic;
+            MemoryBarrier();
+            const auto completed = writing + 1U;
+            InterlockedExchange(sequence, static_cast<LONG>(completed ? completed : 2U));
+            if (firstPublication)
+                RtPrintf("[NC-MACRO-WATCH] status=READY page=NC_MACRO_WATCH_V1 bytes=%u\n",
+                    static_cast<unsigned>(sizeof(Page)));
         }
 
         // Same supervisory writer as NCManager::PublishG80SameThread. This
@@ -3121,13 +4109,40 @@ namespace HMI_Bridge
             nc->Close_System_Com_flag;
         const bool resetRequested = pShm->NC_Command.reset;
         const bool holdRequested = pShm->NC_Command.feedHold;
-        const bool modeRequested = pShm->NC_Command.reqChangeMode;
-        const bool loadRequested = pShm->NC_Command.loadProgramReq;
+        const bool legacyModeRequested = pShm->NC_Command.reqChangeMode;
+        const bool navModeRequested = OperatorRequestPending(HmiNavigationMode::Get());
+        const bool plcEditRequested = OperatorRequestPending(HmiPlcEdit::Get());
+        const bool macroEditRequested = OperatorRequestPending(HmiMacroEdit::Get());
+        const bool modeRequested = legacyModeRequested || navModeRequested;
+        const bool legacyLoadRequested = pShm->NC_Command.loadProgramReq;
+        const bool typedLoadRequested = HmiNcLoadRequested();
+        const bool loadRequested = legacyLoadRequested || typedLoadRequested;
         const bool startRequested = pShm->NC_Command.cycleStart;
+        const bool mdiRequested = HmiMdiRequested();
+        const bool mdiAwaitingStart = HmiMdiAwaitingStart();
+        const bool wcsRequested = HmiWcsRequested();
+        const bool mdiControlConflict = mdiRequested && (wcsRequested || HasHmiMdiControlConflict(*pShm));
         const auto& plcWrite = pShm->PLC_Command;
         const bool dryRunSelectionPending = plcWrite.writeReq &&
             plcWrite.regionPrefix[0] == 'C' && plcWrite.regionPrefix[1] == '\0' &&
             plcWrite.index == NCPLC::C::POSITIONING_DRY_RUN;
+        auto* handJog = HmiHandJog::Get();
+        const bool handJogOwnsDirection = handJog &&
+            (handJog->capabilities & (HmiHandJog::Active | HmiHandJog::Stopping));
+        // Keep WCS changes behind control requests, including an overlapping
+        // START, even when that command's own gate later declines it.
+        if (wcsRequested && (closeRequested || resetRequested || holdRequested || modeRequested ||
+            loadRequested || startRequested || HasHmiWcsControlConflict(*pShm)))
+        {
+            if (const auto* page = HmiWcs::Get())
+                CompleteHmiWcsSameThread(*nc, *pShm, page->request, HmiWcs::Result::Conflict, 0U);
+        }
+        HmiHandJog::SetPriorityBlock(closeRequested || resetRequested || holdRequested ||
+            modeRequested || loadRequested || startRequested || mdiRequested || mdiAwaitingStart || wcsRequested ||
+            plcEditRequested || plcWrite.writeReq || plcWrite.writeByNameReq ||
+            pShm->String_Command.reqLoadCode || pShm->Coord_Command.reqSetManualFrame ||
+            pShm->Coord_Command.reqSwitchWCS || pShm->Coord_Command.reqWriteOffset ||
+            pShm->Coord_Command.reqSave);
         if (startRequested) pShm->NC_Command.cycleStart = false;
         // BASE65 START_DIAG1: log the already-consumed request and its priority.
         if (startRequested)
@@ -3140,8 +4155,19 @@ namespace HMI_Bridge
 
         if (pShm->NC_Command.Close_System)
         {
-            nc->Close_System_Com_flag = true;
             pShm->NC_Command.Close_System = false;
+            const bool inAlarm = nc->GetState() == NCState::ALARM ||
+                nc->GetCurrentEDMState() == EDMState::ALARM || AlarmManager::GetInstance().HasAlarm();
+            const bool alarmCloseConflict = resetRequested || holdRequested || modeRequested || loadRequested ||
+                startRequested || mdiRequested || mdiAwaitingStart || wcsRequested || handJogOwnsDirection ||
+                plcEditRequested || macroEditRequested || variableWriteRequested || HasHmiMdiControlConflict(*pShm);
+            if (!inAlarm || (nc->GetState() == NCState::ALARM && !alarmCloseConflict &&
+                !nc->Homing.IsActive() && !nc->IsG80ActiveSameThread() &&
+                nc->GetMotion().HasAlarmCoreShutdownStopEvidence()))
+                nc->Close_System_Com_flag = true;
+            else
+                RtPrintf("[CORE-CLOSE1] REJECT alarm=1 reason=%s\n",
+                    alarmCloseConflict ? "COMMAND_CONFLICT" : "STOP_NOT_PROVEN");
         }
         if (resetRequested)
         {
@@ -3153,7 +4179,7 @@ namespace HMI_Bridge
             if (!resetRequested && !closeRequested) nc->FeedHold();
             pShm->NC_Command.feedHold = false;
         }
-        if (modeRequested)
+        if (legacyModeRequested)
         {
             if (!resetRequested && !holdRequested && !closeRequested)
             {
@@ -3162,6 +4188,15 @@ namespace HMI_Bridge
             }
             pShm->NC_Command.reqChangeMode = false;
         }
+
+        const bool plcOrModeConflict = closeRequested || resetRequested || holdRequested || loadRequested ||
+            startRequested || mdiRequested || mdiAwaitingStart || wcsRequested || handJogOwnsDirection;
+        ProcessNavigationModeRequest(*nc, *pShm, navModeRequested, plcOrModeConflict || legacyModeRequested || plcEditRequested);
+        ProcessPlcMonitorEdit(*nc, *pShm, plcEditRequested, plcOrModeConflict || modeRequested);
+        const bool handJogPending = macroEditRequested && handJog && InterlockedCompareExchange(
+            reinterpret_cast<volatile LONG*>(&handJog->commandState), 0, 0) == static_cast<LONG>(HmiHandJog::Ready);
+        ProcessMacroMonitorEdit(*nc, *pShm, macroEditRequested,
+            plcOrModeConflict || modeRequested || plcEditRequested || variableWriteRequested || handJogPending);
 
         ConsumeHoldInspectionCommandSameThread(*nc,*pShm,closeRequested||resetRequested||holdRequested||modeRequested||loadRequested||startRequested);
 
@@ -3206,7 +4241,11 @@ namespace HMI_Bridge
             pShm->NC_Command.Set_isBlockSkipEnabled_OFF = false;
         }
 
-        if (loadRequested)
+        ProcessHmiNcLoadSameThread(*nc, *pShm, typedLoadRequested,
+            closeRequested || resetRequested || holdRequested || modeRequested || legacyLoadRequested ||
+            mdiRequested || mdiAwaitingStart || wcsRequested || handJogOwnsDirection);
+
+        if (legacyLoadRequested)
         {
             const size_t safeLength = strnlen(
                 pShm->NC_Command.loadprogramName,
@@ -3233,15 +4272,25 @@ namespace HMI_Bridge
             // START published before LOAD finishes also needs a fresh press.
             pShm->NC_Command.cycleStart = false;
         }
-        else if (startRequested && !dryRunSelectionPending && !closeRequested && !resetRequested &&
+        else if (typedLoadRequested)
+        {
+            // A concurrent START cannot begin the old or freshly loaded image.
+            pShm->NC_Command.cycleStart = false;
+        }
+        else if (startRequested && !mdiRequested && !mdiAwaitingStart && !handJogOwnsDirection &&
+            !dryRunSelectionPending && !closeRequested && !resetRequested &&
             !holdRequested && !modeRequested &&
             !pShm->NC_Command.Close_System && !pShm->NC_Command.reset &&
             !pShm->NC_Command.feedHold && !pShm->NC_Command.reqChangeMode &&
-            !pShm->NC_Command.loadProgramReq)
+            !pShm->NC_Command.loadProgramReq && !HmiNcLoadRequested())
         {
             RtPrintf("[HMI-START-DIAG] DISPATCH\n");
             nc->CycleStart();
             nc->PrintProgramStartDiagnostic();
+        }
+        else if (startRequested && handJogOwnsDirection)
+        {
+            RtPrintf("[HMI-START-DIAG] DISCARDED reason=HAND_JOG_ACTIVE\n");
         }
         else if (startRequested && dryRunSelectionPending)
         {
@@ -3254,6 +4303,11 @@ namespace HMI_Bridge
                 pShm->NC_Command.feedHold ? 1U : 0U, pShm->NC_Command.reqChangeMode ? 1U : 0U,
                 pShm->NC_Command.loadProgramReq ? 1U : 0U);
         }
+        ProcessHmiMdiSameThread(*nc, *pShm, closeRequested || resetRequested || holdRequested ||
+            modeRequested || loadRequested || startRequested || handJogOwnsDirection ||
+            plcEditRequested || dryRunSelectionPending || mdiControlConflict,
+            closeRequested || resetRequested || holdRequested || modeRequested || loadRequested ||
+            pShm->String_Command.reqLoadCode || handJogOwnsDirection);
         // EDM169: consume only this fresh HMI write event. Lifecycle priority
         // discards its voltage meaning; the generic macro write above remains.
         if (variableWriteRequested && variableWritePrefix == '@' && variableWriteIndex == 990 &&
@@ -3263,6 +4317,8 @@ namespace HMI_Bridge
             (void)nc->SetEDM169ManualVoltageSameThread(variableWriteValue);
         // CJ LOAD FIX1: end of ordered control request dispatch.
 
+        ProcessHmiCoordinateSetupSameThread(*nc, *pShm,
+            closeRequested || resetRequested || holdRequested || modeRequested || loadRequested || startRequested || wcsRequested);
 
         if (pShm->Coord_Command.reqSwitchWCS)
         {
@@ -3409,6 +4465,7 @@ namespace HMI_Bridge
     {
         SHM_Data* pShm = SHMManager::GetInstance().GetData();
         if (pShm == nullptr || nc == nullptr) return;
+        PublishHmiWcsSameThread(*nc, *pShm);
 
         PublishG80ResultsSameThread(*nc,*pShm);
         ProcessEDMConditionServiceSameThread(*nc);
@@ -3419,6 +4476,11 @@ namespace HMI_Bridge
         NCMachiningTelemetry::Image machiningImage{};
         nc->ExportMachiningTelemetrySameThread(machiningImage);
         NCMachiningTelemetry::Publish(machiningImage);
+        if (g_PLC != nullptr)
+        {
+            PlcExtensionPage::Publish(*g_PLC);
+            PlcMonitorPage::Publish(*g_PLC);
+        }
 
 
         // --- 警報檢查 (自帶條件判斷，極快) ---
@@ -3791,6 +4853,7 @@ namespace HMI_Bridge
     {
         SHM_Data* pShm = SHMManager::GetInstance().GetData();
         if (pShm == nullptr || nc == nullptr) return;
+        ProcessHmiWcsSameThread(*nc, *pShm);
 
 
         // 🌟 [新增] 1. 取得當前的公英制倍率
@@ -3819,6 +4882,8 @@ namespace HMI_Bridge
             MemoryBarrier();
             InterlockedExchange(seq, static_cast<LONG>(writing + 1U));
         }
+
+        PublishMacroWatchSameThread(nc->MacroSys);
 
         if (pShm->varCmd.refresh_global)
         {

@@ -132,6 +132,21 @@ bool ResolveNCPathCorePlanarCirclePulse(const double sx, const double sy,
     return true;
 }
 
+bool ResolveNCPathCoreHelixLength(const double arcLengthPulse, const double normalDeltaPulse,
+    const double planarPulsePerMM, const double normalPulsePerMM, double& lengthPulse) noexcept
+{
+    lengthPulse = 0.0;
+    if (!std::isfinite(arcLengthPulse) || arcLengthPulse <= 0.0 ||
+        !std::isfinite(normalDeltaPulse) || normalDeltaPulse == 0.0 ||
+        !std::isfinite(planarPulsePerMM) || planarPulsePerMM <= 0.0 ||
+        !std::isfinite(normalPulsePerMM) || normalPulsePerMM <= 0.0) return false;
+    const double equivalentNormal = (normalDeltaPulse / normalPulsePerMM) * planarPulsePerMM;
+    const double combined = std::hypot(arcLengthPulse, equivalentNormal);
+    if (!std::isfinite(equivalentNormal) || equivalentNormal == 0.0 || !std::isfinite(combined)) return false;
+    lengthPulse = combined;
+    return true;
+}
+
 NCPathCoreFeedArcCode BuildNCPathCoreFeedArc(
     const NCPathCoreFeedArcInput& input, NCPathCoreFeedArcV2& output,
     const float sourceRoundoffMM) noexcept
@@ -141,6 +156,7 @@ NCPathCoreFeedArcCode BuildNCPathCoreFeedArc(
     NCArcPlaneAxes axes{};
     if (!TryGetNCArcPlaneAxes(input.plane, axes)) return Code::INVALID_PLANE;
     const unsigned slots[2] = { axes.u, axes.v };
+    const bool helical = input.normalPulsePerMM != 0.0;
     if (!std::isfinite(sourceRoundoffMM) || sourceRoundoffMM < 0.0f ||
         std::signbit(sourceRoundoffMM) || sourceRoundoffMM > MaximumBudgetMM)
         return Code::PRECISION_BUDGET;
@@ -152,7 +168,8 @@ NCPathCoreFeedArcCode BuildNCPathCoreFeedArc(
         if (!std::isfinite(input.startMCS[axis]) || !std::isfinite(input.endMCS[axis]) ||
             !std::isfinite(input.startPulse[axis]) || !std::isfinite(input.endPulse[axis]))
             return Code::NONFINITE_COORDINATE;
-        if (axis != axes.u && axis != axes.v && (!SameBits(input.startMCS[axis], input.endMCS[axis]) ||
+        if (axis != axes.u && axis != axes.v && !(helical && axis == axes.normal) &&
+            (!SameBits(input.startMCS[axis], input.endMCS[axis]) ||
             !SameBits(input.startPulse[axis], input.endPulse[axis])))
             return Code::OUTSIDE_AXIS_CHANGED;
     }
@@ -221,7 +238,23 @@ NCPathCoreFeedArcCode BuildNCPathCoreFeedArc(
         input.direction, input.fullCircle, pulseGeometry,
         static_cast<double>(sourceRoundoffMM) * scale)) return Code::RADIUS_MISMATCH;
     const double radiusMM = pulseGeometry.radius / scale;
-    const double lengthMM = pulseGeometry.lengthPulse / scale;
+    double lengthPulse = pulseGeometry.lengthPulse;
+    double normalDeltaPulse = 0.0;
+    if (helical)
+    {
+        if (!std::isfinite(input.maxNormalVelocityPPS) || input.maxNormalVelocityPPS <= 0.0)
+            return Code::INVALID_AXIS_CONFIGURATION;
+        const unsigned normal = axes.normal;
+        const double start = input.startMCS[normal], end = input.endMCS[normal];
+        normalDeltaPulse = input.endPulse[normal] - input.startPulse[normal];
+        if (!ResolveNCPathCoreHelixLength(pulseGeometry.lengthPulse, normalDeltaPulse,
+            scale, input.normalPulsePerMM, lengthPulse)) return Code::NONFINITE_GEOMETRY;
+        const double normalMm = normalDeltaPulse / input.normalPulsePerMM;
+        const double tolerance = RoundoffFactor * MaximumMagnitude(MaximumMagnitude(1.0, start), end);
+        if (start == end || tolerance > MaximumBudgetMM || !Near(normalMm, end - start, tolerance))
+            return Code::SPACE_MISMATCH;
+    }
+    const double lengthMM = lengthPulse / scale;
     // Resolve angle wrapping consistently across spaces, including branch cuts.
     const double sweepErrorMM = std::fabs(mmGeometry.sweepRadians - pulseGeometry.sweepRadians) * radiusMM;
     if (!std::isfinite(radiusMM) || !std::isfinite(lengthMM) || radiusMM <= 0.0 || lengthMM <= 0.0)
@@ -231,12 +264,14 @@ NCPathCoreFeedArcCode BuildNCPathCoreFeedArc(
     if (pulseGeometry.lengthPulse < 1.0e-5) return Code::DEGENERATE_ARC;
     // The legacy fixed-radius consumer squares path length. Reject if that
     // intermediate cannot be represented, even when the length alone fits.
-    const double squaredLength = pulseGeometry.lengthPulse * pulseGeometry.lengthPulse;
+    const double squaredLength = lengthPulse * lengthPulse;
     if (!std::isfinite(squaredLength) || squaredLength == 0.0)
         return Code::NONFINITE_GEOMETRY;
     const double velocity = FeedVelocity(input.feedMMMin, scale);
     if (!std::isfinite(velocity) || velocity < 1.0) return Code::INVALID_GROUP_VELOCITY;
-    if (velocity > input.maxVelocityPPS[0] || velocity > input.maxVelocityPPS[1])
+    const double tangential = helical ? velocity * (pulseGeometry.lengthPulse / lengthPulse) : velocity;
+    if (tangential > input.maxVelocityPPS[0] || tangential > input.maxVelocityPPS[1] ||
+        (helical && velocity * (std::fabs(normalDeltaPulse) / lengthPulse) > input.maxNormalVelocityPPS))
         return Code::AXIS_VELOCITY_LIMIT;
 
     double lower[2] = { 0.0, 0.0 }, upper[2] = { 0.0, 0.0 };
@@ -277,9 +312,9 @@ NCPathCoreFeedArcCode BuildNCPathCoreFeedArc(
     }
     output.radiusMM = radiusMM; output.radiusPulse = pulseGeometry.radius;
     output.startAngle = pulseGeometry.startAngle; output.sweepRadians = pulseGeometry.sweepRadians;
-    output.lengthMM = lengthMM; output.lengthPulse = pulseGeometry.lengthPulse;
+    output.lengthMM = lengthMM; output.lengthPulse = lengthPulse;
     output.feedMMMin = input.feedMMMin; output.velocityPPS = velocity;
-    output.direction = input.direction; output.axisMask = axes.mask;
+    output.direction = input.direction; output.axisMask = helical ? 7U : axes.mask;
     output.plane = input.plane;
     output.fullCircle = input.fullCircle; output.sourceRoundoffMM = sourceRoundoffMM;
     output.valid = true;
@@ -295,7 +330,7 @@ bool EvaluateNCPathCoreFeedArcAxis(const NCPathCoreFeedArcV2& arc,
     if (!TryGetNCArcPlaneAxes(arc.plane, axes)) return false;
     if (!arc.valid || !std::isfinite(arc.sourceRoundoffMM) ||
         arc.sourceRoundoffMM < 0.0f || std::signbit(arc.sourceRoundoffMM) ||
-        arc.sourceRoundoffMM > MaximumBudgetMM || arc.axisMask != axes.mask || axisIndex >= 8U ||
+        arc.sourceRoundoffMM > MaximumBudgetMM || (arc.axisMask != axes.mask && arc.axisMask != 7U) || axisIndex >= 8U ||
         (arc.direction != -1 && arc.direction != 1) ||
         !std::isfinite(unitParameter) || unitParameter < 0.0 || unitParameter > 1.0)
         return false;
@@ -305,6 +340,13 @@ bool EvaluateNCPathCoreFeedArcAxis(const NCPathCoreFeedArcV2& arc,
     if (unitParameter == 1.0) { outputMCS = end; return true; }
     if (axisIndex != axes.u && axisIndex != axes.v)
     {
+        if (axisIndex == axes.normal && arc.axisMask == 7U)
+        {
+            const double point = start + (end - start) * unitParameter;
+            if (!std::isfinite(point) || SameBits(start, end)) return false;
+            outputMCS = point;
+            return true;
+        }
         if (!SameBits(start, end)) return false;
         outputMCS = start; return true;
     }

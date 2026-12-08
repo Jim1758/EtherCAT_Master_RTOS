@@ -93,21 +93,24 @@ inline bool IsNCXYZFeedLineBlockAllowed(const NCBlock& block, int code) noexcept
 // BASE62: each plane uses its existing native millimetre arc geometry and
 // right-handed u/v address order: G17 X/Y I/J, G18 Z/X K/I, G19 Y/Z J/K.
 // IJK centers remain offsets from the accepted native start in both modes.
-// R selects a partial arc; full circles require an in-plane center word and
-// no endpoint words. The normal and all auxiliary axes remain stationary.
+// R selects a partial arc; full circles require an in-plane center word.
+// The ordinary helical lane also accepts a linear normal-axis endpoint.
 // Geometry, complete-sweep travel and source/owner proofs remain downstream.
-inline bool IsNCXYZFeedArcBlockAllowed(const NCBlock& block, int planeCode = 17) noexcept
+inline bool IsNCXYZFeedArcBlockAllowed(const NCBlock& block, int planeCode = 17,
+    bool allowHelix = false) noexcept
 {
     NCArcPlaneAxes plane{};
     if (!TryGetNCArcPlaneAxes(planeCode, plane) ||
-        (!IsNCXYZFeedSingleGBlock(block, 2) && !IsNCXYZFeedSingleGBlock(block, 3)) ||
-        !block.has('F')) return false;
+        (!IsNCXYZFeedSingleGBlock(block, 2) && !IsNCXYZFeedSingleGBlock(block, 3))) return false;
+    const char normal = "XYZ"[plane.normal];
+    const bool helixShape = allowHelix && block.has(normal);
+    if (!helixShape && !block.has('F')) return false;
     for (char word = 'A'; word <= 'Z'; ++word)
         if (block.has(word) && ((word != 'N' && word != 'F' && word != 'R' &&
             word != plane.uAddress && word != plane.vAddress &&
-            word != plane.uCenter && word != plane.vCenter) ||
+            word != plane.uCenter && word != plane.vCenter && !(helixShape && word == normal)) ||
             !std::isfinite(block.val(word)))) return false;
-    if (block.val('F') <= 0.0 || block.val('F') > 100.0) return false;
+    if (block.has('F') && (block.val('F') <= 0.0 || block.val('F') > 100.0)) return false;
     if (block.has('R'))
         return (block.has(plane.uAddress) || block.has(plane.vAddress)) &&
             block.val('R') != 0.0 && !block.has(plane.uCenter) && !block.has(plane.vCenter);
@@ -253,7 +256,7 @@ inline bool IsNCXYZFeedFrozenBlockAllowed(const NCBlock& block, int plane = 17,
 {
     if (IsNCXYZFeedLineBlockAllowed(block, 0) || IsNCXYZFeedLineBlockAllowed(block, 1))
         return true;
-    if (IsNCXYZFeedArcBlockAllowed(block, plane)) return true;
+    if (IsNCXYZFeedArcBlockAllowed(block, plane, true)) return true;
     if (IsNCXYZFeedDistanceBlockAllowed(block)) return true;
     if (IsNCXYZFeedPlaneBlockAllowed(block)) return true;
     if (IsNCXYZFeedWorkCoordinateBlockAllowed(block)) return true;
@@ -311,6 +314,6 @@ inline NCXYZFeedScopeDecision EvaluateNCXYZFeedScope(
         block.gCode != source.rotationPlane) return Decision::REJECTED;
     return (frozen ? IsNCXYZFeedFrozenBlockAllowed(block, source.rotationPlane, source.distanceMode) :
         (IsNCXYZFeedLineBlockAllowed(block, 1) ||
-            IsNCXYZFeedArcBlockAllowed(block, source.rotationPlane))) ?
+            IsNCXYZFeedArcBlockAllowed(block, source.rotationPlane, true))) ?
         Decision::ALLOWED : Decision::REJECTED;
 }

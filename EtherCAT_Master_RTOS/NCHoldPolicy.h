@@ -2,10 +2,12 @@
 #include "NC_Types.h"
 #include "GCodeParser.h"
 #include "HoldConfig.h"
+#include <algorithm>
 #include <cerrno>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 
 // EDM331 common declaration: zero means the current NC parent's start;
 // n>0 means n previous completed NC parents in addition to the current one.
@@ -13,22 +15,26 @@
 namespace NCHoldPolicy
 {
 constexpr int DeclarationCode=181;
+// Retained history and the existing RT/HMI contracts are bounded independently
+// of the requested count in the NC program.
 constexpr unsigned MaximumPreviousParents=15U;
+constexpr std::uint32_t MaximumRequestedPreviousParents=(std::numeric_limits<std::uint32_t>::max)();
 constexpr bool G76CommandIsOneParent=true;
 struct State
 {
     std::uint32_t previousSegments=0U;
     bool declared=false;
     void Clear() noexcept {previousSegments=0U;declared=false;}
-    bool Commit(std::uint32_t count) noexcept
-    {if(count>MaximumPreviousParents)return false;previousSegments=count;declared=true;return true;}
+    void Commit(std::uint32_t count) noexcept {previousSegments=count;declared=true;}
+    std::uint32_t RetainedPreviousSegments() const noexcept
+    {return (std::min)(previousSegments,static_cast<std::uint32_t>(MaximumPreviousParents));}
 };
 inline bool Decode(const NCBlock& b,std::uint32_t& output) noexcept
 {
     if(b.isEmpty||b.isBlockSkip||b.isGoto||!b.hasG||b.gCode!=DeclarationCode||b.gCount!=1||
        b.gCodes[0]!=DeclarationCode||b.mCount!=0||!b.has('P'))return false;
     const double value=b.val('P');
-    if(!std::isfinite(value)||value<0.0||value>MaximumPreviousParents||std::floor(value)!=value)return false;
+    if(!std::isfinite(value)||value<0.0||value>MaximumRequestedPreviousParents||std::floor(value)!=value)return false;
     for(char address='A';address<='Z';++address)if(b.has(address)){
         if(address!='P'&&address!='N')return false;
         if(!std::isfinite(b.val(address)))return false;

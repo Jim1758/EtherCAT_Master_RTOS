@@ -333,6 +333,15 @@ inline double HoldNominalFraction(const NCG76CenterB2Route::Route* centerRoute,
     return centerRoute?NCG76CenterB2Route::NominalFraction(*centerRoute,nominal,local,station):
         NCG76SphereRetreat::Fraction(local,station);
 }
+inline bool IsPhysicalB2PrimitiveArc(const Request& request,const Geometry& geometry) noexcept
+{
+    return request.physicalZManual&&request.retreatMode==2U&&
+        geometry.kind==NCG76SphereRuntimeGeometry::Kind::Arc;
+}
+inline double PhysicalB2ArcTrackingWindowMm(const NCHoldRecovery::Config& config,double positionTolerance) noexcept
+{
+    return (std::min)(NCHoldRecovery::EffectiveTrackingWindowMm(config,positionTolerance),positionTolerance);
+}
 inline bool Cycle::StartRecoveryPath(const NCG76SphereCycle::Geometry& g,double fromStation,double toStation,bool returning) noexcept
 {
     using namespace NCG76SphereRetreat;
@@ -390,7 +399,8 @@ inline bool Cycle::StartRecoveryPath(const NCG76SphereCycle::Geometry& g,double 
         next.circleEndAngle=angleStart+to*(angleEnd-angleStart);next.length=std::fabs(to-from)*span.length;
     }
     double budget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
-    if(IsPhysicalOrbit(request_)&&feedback_.holdRoute==HoldRoute::RetainedProcessPath){
+    if(feedback_.holdRoute==HoldRoute::RetainedProcessPath&&
+       (IsPhysicalOrbit(request_)||IsPhysicalB2PrimitiveArc(request_,g))){
         // On a small arc the configured HOLD ramps must accommodate both
         // the change in path speed and the change in tangent direction.
         const double configuredSpeed=(std::min)(feed/60.0,request_.velocityCapMmS);
@@ -404,7 +414,7 @@ inline bool Cycle::StartRecoveryPath(const NCG76SphereCycle::Geometry& g,double 
             Fail(Fault::Numeric);return false;
         }
         curvatureSpeed=curvature>0.0?std::sqrt(budget)/std::sqrt(curvature):request_.velocityCapMmS;
-    }else curvatureSpeed=std::sqrt(budget)*std::sqrt(radius);
+    }else curvatureSpeed=Detail::ArcCurvatureSpeed(g,radius,budget);
     next.speedLimit=(std::min)((std::min)(feed/60.0,request_.velocityCapMmS),curvatureSpeed);
     next.acceleration=(std::min)(budget,next.speedLimit/acc);next.deceleration=(std::min)(budget,next.speedLimit/dec);
     if(!InsideTravel(end)||!Detail::Positive(next.length)||!Detail::Positive(next.speedLimit)||!LimitNativeLine(next,&g)||!StartProfile(next)){Fail(Fault::Numeric);return false;}
@@ -1154,13 +1164,24 @@ inline void Cycle::StepRecoveryMove(const Input& input,double dt) noexcept
     const bool retainedPath=feedback_.holdRoute==HoldRoute::RetainedProcessPath&&
         (recovery_.evaluationGeometry||bridgeLines);
     const bool taperBridge=feedback_.holdRoute==HoldRoute::TaperCenterline&&bridgeLines;
-    const bool pace=feedback_.phase==Phase::RecoveryMove&&IsPhysicalOrbit(request_)&&(retainedPath||taperBridge);
+    const bool nativeArc=retainedPath&&leg_.circle&&recovery_.evaluationGeometry&&
+        IsPhysicalB2PrimitiveArc(request_,*recovery_.evaluationGeometry);
+    const bool pace=feedback_.phase==Phase::RecoveryMove&&
+        (nativeArc||(IsPhysicalOrbit(request_)&&(retainedPath||taperBridge)));
     bool finished=false;
     if(pace){
-        const double trackingWindow=NCHoldRecovery::EffectiveTrackingWindowMm(recovery_.config,request_.positionToleranceMm);
+        // A large general HOLD window can exceed the radius of a small arc.
+        const double trackingWindow=nativeArc?PhysicalB2ArcTrackingWindowMm(recovery_.config,request_.positionToleranceMm):
+            NCHoldRecovery::EffectiveTrackingWindowMm(recovery_.config,request_.positionToleranceMm);
         double maximumError=0.0;
-        for(unsigned axis=0U;axis<3U;++axis)
-            maximumError=(std::max)(maximumError,std::fabs(output_.commandMCS[axis]-input.actualMCS[axis]));
+        if(nativeArc){
+            Point3 error{};
+            for(unsigned axis=0U;axis<3U;++axis)error[axis]=output_.commandMCS[axis]-input.actualMCS[axis];
+            maximumError=Detail::Norm(error);
+        }else{
+            for(unsigned axis=0U;axis<3U;++axis)
+                maximumError=(std::max)(maximumError,std::fabs(output_.commandMCS[axis]-input.actualMCS[axis]));
+        }
         const double room=trackingWindow-maximumError;
         const double deceleration=leg_.deceleration;
         const double longestTick=static_cast<double>(request_.maximumTickUs)*1.e-6;
@@ -1195,7 +1216,7 @@ inline void Cycle::StepRecoveryMove(const Input& input,double dt) noexcept
         }else recovery_.trackingWaitSeconds=0.0;
         const double trackingLimit=target;
         double approachLimit=-1.0;
-        if(taperBridge||(retainedPath&&request_.retreatMode!=2U)){
+        if(nativeArc||taperBridge||(retainedPath&&request_.retreatMode!=2U)){
             // Approach a change in direction or the saved machining point at
             // a speed that covers the remaining distance in at least one
             // physical settle window. The finite final band lets the ordinary

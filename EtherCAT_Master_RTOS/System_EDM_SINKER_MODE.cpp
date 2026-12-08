@@ -5720,6 +5720,26 @@ namespace
         return "UNKNOWN";
     }
 
+    const char* PdoRecoveryQualificationName(MotionG76RecoveryQualification qualification) noexcept
+    {
+        switch (qualification)
+        {
+        case MotionG76RecoveryQualification::None: return "NONE";
+        case MotionG76RecoveryQualification::AwaitingSource: return "AWAITING_SOURCE";
+        case MotionG76RecoveryQualification::InputRejected: return "INPUT_REJECTED";
+        case MotionG76RecoveryQualification::AwaitingSafeGap: return "AWAITING_SAFE_GAP";
+        case MotionG76RecoveryQualification::AwaitingZero: return "AWAITING_ZERO";
+        case MotionG76RecoveryQualification::AxisMoving: return "AXIS_MOVING";
+        case MotionG76RecoveryQualification::Settling: return "SETTLING";
+        case MotionG76RecoveryQualification::PositionMismatch: return "POSITION_MISMATCH";
+        case MotionG76RecoveryQualification::PathInterlock: return "PATH_INTERLOCK";
+        case MotionG76RecoveryQualification::AwaitingSpindle: return "AWAITING_SPINDLE";
+        case MotionG76RecoveryQualification::OutputHandoff: return "OUTPUT_HANDOFF";
+        case MotionG76RecoveryQualification::Ready: return "READY";
+        }
+        return "UNKNOWN";
+    }
+
     // Format snapshots on the console task, outside the PDO callback.
     OSCARMAX_DIAG_NOINLINE void PrintEdmTransportPause(MotionCore& motion)
     {
@@ -5756,7 +5776,7 @@ namespace
             (!stateChanged && retryPolls < 100U)) return;
         // Retry-only summaries are limited to one per 100 P50 polls (~1 s).
         // A resume/stop always includes the latest cumulative retry count.
-        RtPrintf("[G01-PDO] session=%llu event=%s pauses=%u retries=%u consecutive=%u maxAllowed=%u peak=%u decision=%s pauseTick=%llu lastRetryTick=%llu resumeTick=%llu budgetUs=%llu preSource=COLLISION_PHYSICAL preValid=%u preTick=%llu preGapMv=%d preShort=%u shortWait=%u budgetExpired=%u runtimeFault=%u terminal=%u B=%u phase=%u auxWork=%u inputGate=%s\n",
+        RtPrintf("[G01-PDO] session=%llu event=%s pauses=%u retries=%u consecutive=%u maxAllowed=%u peak=%u decision=%s pauseTick=%llu lastRetryTick=%llu resumeTick=%llu budgetUs=%llu preSource=COLLISION_PHYSICAL preValid=%u preTick=%llu preGapMv=%d preShort=%u shortWait=%u budgetExpired=%u runtimeFault=%u terminal=%u B=%u phase=%u auxWork=%u inputGate=%s qualification=%s mechanicalStopped=%u standstillSamples=%u\n",
             static_cast<unsigned long long>(value.session),
             value.terminal ? (value.completed ? "COMPLETE" : "STOPPED") :
                 !stateChanged ? "RETRY_SUMMARY" : value.transportPaused ? "PAUSED" : "RESUMED",
@@ -5779,7 +5799,20 @@ namespace
             static_cast<unsigned>(value.runtimeFault), value.terminal ? 1U : 0U,
             value.cycle.retreatMode, static_cast<unsigned>(fault.valid ? fault.phaseBeforeFault : value.cycle.phase),
             static_cast<unsigned>(fault.valid ? fault.returnGapWorkBeforeFault : value.returnGapMachiningActive),
-            MotionG76SphereInputGateName(fault.gate));
+            MotionG76SphereInputGateName(fault.gate),
+            PdoRecoveryQualificationName(value.transportQualification),
+            value.transportMechanicalStopped ? 1U : 0U,
+            static_cast<unsigned>(value.transportStandstillSamples));
+        const bool stopProofFailed = value.terminal &&
+            value.transportMissDisposition == MotionG76TransportMissDisposition::RequalificationFailed;
+        const bool recoveryResumed = value.transportResumeTick != resumeTick;
+        if (value.transportStopPulseAxis >= 0 && (stopProofFailed || recoveryResumed)) {
+            RtPrintf("[G01-PDO-STOP-PROOF] session=%llu event=%s axis=%d spanQuarterPulses=%u limitQuarterPulses=16 windowFrames=5\n",
+                static_cast<unsigned long long>(value.session),
+                stopProofFailed ? "STOPPED" : "RESUMED",
+                static_cast<int>(value.transportStopPulseAxis),
+                static_cast<unsigned>(value.transportStopSpanQuarterPulses));
+        }
         if (value.transportPauseCount != pauses && value.transportPauseTick) {
             EtherCatPdoExchangeTrace exchange{};
             if (TryReadEtherCatPdoExchangeTrace(value.transportPauseTick, exchange)) {

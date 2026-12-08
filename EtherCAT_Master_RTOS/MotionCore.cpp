@@ -796,7 +796,7 @@ namespace
             command.mem_totalDist == circle.lengthPulse;
     }
 
-    bool CutterCircleStartMatches(const MotionCommand& command,
+    bool FixedNativeCircleStartMatches(const MotionCommand& command,
         const std::vector<AxisContext>* contexts) noexcept
     {
         if (contexts == nullptr || contexts->size() < 3U) return false;
@@ -809,6 +809,50 @@ namespace
                 std::memcmp(&actual, &command.mem_startPos[i], sizeof(double)) != 0) return false;
         }
         return true;
+    }
+
+    bool ResolveOrdinaryNativeHelix(const MotionCommand& command,
+        const std::vector<AxisContext>* contexts, NCPathCoreArcPulseGeometry& circle) noexcept
+    {
+        NCArcPlaneAxes plane{};
+        if (!IsMotionOrdinaryNativeHelix(command) || !IsNCTranslationSnapshotValid(command.sourceTranslation) ||
+            !IsMotionArcPlaneGroupMapping(command, command.axisCount, command.axisIndices) ||
+            !TryGetNCArcPlaneAxes(command.sourcePlaneMode, plane) || contexts == nullptr || contexts->size() < 3U ||
+            command.targetVel < 1.0 || command.accTime <= 0.0 || command.decTime <= 0.0 ||
+            command.mem_radius != command.startRadius) return false;
+        const double startU = command.mem_startPos[plane.u], startV = command.mem_startPos[plane.v];
+        double pulseRoundoff = 0.0, mmRoundoff = 0.0;
+        if (!TryGetMotionArcSourceRoundoffPulse(command, contexts, pulseRoundoff, mmRoundoff) ||
+            !IsMotionArcPulsePrecisionWithinBudget(contexts, startU, startV,
+                command.targetPos[0], command.targetPos[1], command.centerPos[0], command.centerPos[1],
+                command.startRadius, mmRoundoff, command.sourcePlaneMode) ||
+            !ResolveNCPathCorePlanarCirclePulse(startU, startV, command.targetPos[0], command.targetPos[1],
+                command.centerPos[0], command.centerPos[1], command.startRadius, command.dir,
+                command.pathCoreFullCircle, circle, pulseRoundoff) ||
+            command.mem_startAngle != circle.startAngle || command.mem_totalAngle != circle.sweepRadians) return false;
+        if (command.pathCoreFullCircle &&
+            (std::memcmp(&command.mem_startPos[plane.u], &command.targetPos[0], sizeof(double)) != 0 ||
+                std::memcmp(&command.mem_startPos[plane.v], &command.targetPos[1], sizeof(double)) != 0)) return false;
+
+        const AxisContext& u = (*contexts)[plane.u];
+        const AxisContext& v = (*contexts)[plane.v];
+        const AxisContext& normal = (*contexts)[plane.normal];
+        if (!normal.isExist || normal.axisType != AxisType::LINEAR ||
+            !std::isfinite(normal.resolution_PPR) || normal.resolution_PPR <= 0.0 ||
+            !std::isfinite(normal.finalLead) || normal.finalLead <= 0.0 ||
+            !std::isfinite(u.maxVel_PPS) || !std::isfinite(v.maxVel_PPS) ||
+            !std::isfinite(normal.maxVel_PPS)) return false;
+        const double planeScale = u.resolution_PPR / u.finalLead;
+        const double normalScale = normal.resolution_PPR / normal.finalLead;
+        const double normalDelta = command.targetPos[2] - command.mem_startPos[plane.normal];
+        double length = 0.0;
+        if (!ResolveNCPathCoreHelixLength(circle.lengthPulse, normalDelta, planeScale, normalScale, length) ||
+            command.mem_totalDist != length) return false;
+        const double tangentialVelocity = command.targetVel * (circle.lengthPulse / length);
+        const double normalVelocity = command.targetVel * (std::abs(normalDelta) / length);
+        return tangentialVelocity <= u.maxVel_PPS && tangentialVelocity <= v.maxVel_PPS &&
+            normalVelocity <= normal.maxVel_PPS &&
+            command.targetVel / planeScale <= (100.0 / 60.0) * (1.0 + 16.0 * std::numeric_limits<double>::epsilon());
     }
 
     bool CncCircleStartMatches(const MotionCommand& command,
@@ -1270,9 +1314,7 @@ namespace
             return false;
         }
         if (command.pathCorePlanarCircle &&
-            (command.axisCount != 2 ||
-                command.axisIndices[0] != static_cast<int>(arcPlane.u) ||
-                command.axisIndices[1] != static_cast<int>(arcPlane.v) ||
+            (!IsMotionArcPlaneGroupMapping(command, command.axisCount, command.axisIndices) ||
                 command.commandPathMode != (command.cncFeedLookahead ?
                     MotionCommandPathMode::CONTINUOUS : MotionCommandPathMode::EXACT_STOP) ||
                 !std::isfinite(command.startRadius) || command.startRadius <= 0.0 ||
@@ -1281,6 +1323,12 @@ namespace
                     (command.mode == InterpolationMode::CIRCULAR_CCW && command.dir == 1))))
         {
             return false;
+        }
+        const bool helical = command.pathCorePlanarCircle && command.axisCount == 3;
+        if (helical)
+        {
+            NCPathCoreArcPulseGeometry circle{};
+            if (!ResolveOrdinaryNativeHelix(command, contexts, circle)) return false;
         }
 
         // DK metadata is legal only on the existing qualified Q compound.
@@ -1347,7 +1395,7 @@ namespace
             if (planeAxesSeen != 2U) return false;
         }
         // BASE-PLANE-20: G17 polar circles use the same axis metric and speed proof.
-        if (command.pathCorePlanarCircle && (command.sourcePlaneMode != 17 || command.sourceG16Active))
+        if (command.pathCorePlanarCircle && !helical && (command.sourcePlaneMode != 17 || command.sourceG16Active))
         {
             if (command.targetVel < 1.0 || command.accTime <= 0.0 || command.decTime <= 0.0) return false;
             double ppm = 0.0;
@@ -1655,14 +1703,14 @@ bool MotionCore::IsOrdinaryCalibratedXCommandAllowed(const MotionCommand& c) con
         if(!ResolveCncCornerBlend(c,prefix) || !include(c.mem_startPos[0]) || !include(c.mem_ratio[0]) ||
             !OrdinaryFeedCompensatedTravel::IncludeArcExtrema(c.centerPos[0],c.mem_radius,
                 c.mem_startAngle,c.mem_totalAngle,0U,low,high))return false;
-    }else if(c.pathCorePlanarCircle && xSlot>=0){
+    }else if(c.pathCorePlanarCircle && xSlot>=0 && xSlot<2){
         NCArcPlaneAxes plane{};
-        if(!TryGetNCArcPlaneAxes(c.sourcePlaneMode,plane) || c.axisCount!=2 ||
-            c.axisIndices[0]!=static_cast<int>(plane.u) || c.axisIndices[1]!=static_cast<int>(plane.v) ||
+        if(!TryGetNCArcPlaneAxes(c.sourcePlaneMode,plane) ||
+            !IsMotionArcPlaneGroupMapping(c,c.axisCount,c.axisIndices) ||
             m_pContexts->size()<=plane.u || m_pContexts->size()<=plane.v)return false;
         // Match the consumer's start: lookahead/cutter circles have a frozen
         // authored source, regular exact stops start from the logical servo tail.
-        const bool cached=c.cncFeedLookahead || c.sourceTranslation.cutterMode!=40;
+        const bool cached=c.cncFeedLookahead || c.sourceTranslation.cutterMode!=40 || c.axisCount==3;
         const auto start=[&](unsigned i,unsigned axis){
             return cached ? c.mem_startPos[c.cncFeedLookahead ? i : axis] : (*m_pContexts)[axis].logicalCmdPos.Load();
         };
@@ -25814,6 +25862,9 @@ void MotionCore::Calc_Trajectory_Trapezoidal(
         // 最大巡航速度
         // -----------------------------------------------------
         double max_v = axis.cruiseVel_PPS;
+        if (axis.isVirtualAxis && &axis == &m_Group.virtualAxis &&
+            m_Group.currentCmd.pathCorePlanarCircle && m_Group.currentCmd.axisCount == 3)
+            max_v = (std::min)(max_v, axis.maxVel_PPS);
 
         const auto& prefix = m_cncFeedLookahead;
         const bool djPrefix = axis.isVirtualAxis && &axis == &m_Group.virtualAxis &&
@@ -31230,7 +31281,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
         if (!IsMotionCommandConsumerGeometryValid(cmd, m_pContexts)) return AlarmManager::GROUP_COMMAND_GEOMETRY;
         if (!IsOrdinaryCalibratedXCommandAllowed(cmd)) return AlarmManager::GROUP_X_CALIBRATION;
         if (cmd.pathCorePlanarCircle && cmd.sourceTranslation.cutterMode != 40 &&
-            !CutterCircleStartMatches(cmd, m_pContexts)) return AlarmManager::GROUP_CUTTER_ARC_START;
+            !FixedNativeCircleStartMatches(cmd, m_pContexts)) return AlarmManager::GROUP_CUTTER_ARC_START;
         if (hasOutgoingCommand && mappingChanged != !MotionCommandsHaveIdenticalAxisMapping(m_Group.currentCmd, cmd))
             return AlarmManager::GROUP_HANDOVER_CHANGED;
         return 0;
@@ -32133,6 +32184,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
         if (cmd.pathCorePlanarCircle)
         {
             NCPathCoreArcPulseGeometry circle{};
+            const bool helical = cmd.axisCount == 3;
             double sourceRoundoffPulse = 0.0, sourceRoundoffMM = 0.0;
             if (!TryGetMotionArcSourceRoundoffPulse(cmd, m_pContexts, sourceRoundoffPulse, sourceRoundoffMM) ||
                 !IsMotionArcPulsePrecisionWithinBudget(m_pContexts, sx, sy, ex, ey, cx, cy,
@@ -32147,7 +32199,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
             if (m_Group.pathMode != (cmd.cncFeedLookahead ? PathMode::CONTINUOUS : PathMode::EXACT_STOP) ||
                 m_Group.enableTransform || (cmd.cncFeedLookahead && !cncBoundaryCrossing && !CncCircleStartMatches(cmd, m_pContexts)) ||
                 (cmd.sourceTranslation.cutterMode != 40 &&
-                    (!ResolveCutterPlanarCircle(cmd, m_pContexts, circle) || !CutterCircleStartMatches(cmd, m_pContexts))) ||
+                    (!ResolveCutterPlanarCircle(cmd, m_pContexts, circle) || !FixedNativeCircleStartMatches(cmd, m_pContexts))) ||
                 (!(cmd.cncFeedLookahead && cmd.pathCoreFullCircle) &&
                     !ResolveNCPathCorePlanarCirclePulse(sx, sy, ex, ey, cx, cy,
                         cmd.startRadius, cmd.dir, cmd.pathCoreFullCircle, circle, sourceRoundoffPulse)))
@@ -32168,6 +32220,12 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
                 m_Group.startPos[0] = cmd.mem_startPos[cmd.axisIndices[0]];
                 m_Group.startPos[1] = cmd.mem_startPos[cmd.axisIndices[1]];
             }
+            if (helical && (!ResolveOrdinaryNativeHelix(cmd, m_pContexts, circle) ||
+                !FixedNativeCircleStartMatches(cmd, m_pContexts)))
+            {
+                FailDerivedConsumerGeometry();
+                return;
+            }
             // Both radii are intentionally identical. A rounding seam in the
             // observed start must never select the variable-radius integral.
             m_Group.startAngle = circle.startAngle;
@@ -32175,7 +32233,7 @@ void MotionCore::LoadNextCommand(bool cncBoundaryCrossing)
             m_Group.radius = circle.radius;
             m_Group.currentCmd.startRadius = circle.radius;
             m_Group.currentCmd.endRadius = circle.radius;
-            totalDist3D = circle.lengthPulse;
+            totalDist3D = helical ? cmd.mem_totalDist : circle.lengthPulse;
         }
         else
         {
@@ -35866,7 +35924,8 @@ void MotionCore::UpdateInterpolation()
                 std::isfinite(startRadius) && startRadius > 0.0 && startRadius == endRadius &&
                 startRadius == m_Group.radius && std::isfinite(m_Group.startAngle) &&
                 std::isfinite(totalAngle) && totalAngle != 0.0 &&
-                distance == startRadius * std::abs(totalAngle) &&
+                distance == (ecCommand.axisCount == 3 ? ecCommand.mem_totalDist :
+                    startRadius * std::abs(totalAngle)) &&
                 m_Group.centerX == ecCommand.centerPos[0] && m_Group.centerY == ecCommand.centerPos[1] &&
                 std::isfinite(ecCommand.targetPos[0]) && std::isfinite(ecCommand.targetPos[1]) &&
                 std::isfinite(ecCommand.centerPos[0]) && std::isfinite(ecCommand.centerPos[1]) &&
@@ -35877,15 +35936,17 @@ void MotionCore::UpdateInterpolation()
                 vAxis.bufferSum == 0.0 &&
                 std::all_of(vAxis.velBuffer.begin(), vAxis.velBuffer.end(),
                     [](double velocity) { return velocity == 0.0; });
-            for (int slot = 0; endpointValid && slot < 2; ++slot)
+            // Distance uses the plane's pulse metric. The normal endpoint
+            // is separately finite and emitted from its own packet slot.
+            for (int slot = 0; endpointValid && slot < m_Group.axisCount; ++slot)
             {
                 const AxisContext& realAxis = (*m_pContexts)[m_Group.axisIndices[slot]];
                 const double pulsePerMM = realAxis.resolution_PPR / realAxis.finalLead;
-                const double errorMM = error / pulsePerMM;
                 endpointValid = std::isfinite(realAxis.resolution_PPR) && realAxis.resolution_PPR > 0.0 &&
                     std::isfinite(realAxis.finalLead) && realAxis.finalLead > 0.0 &&
                     std::isfinite(pulsePerMM) && pulsePerMM > 0.0 &&
-                    std::isfinite(errorMM) && errorMM <= 5e-8;
+                    std::isfinite(ecCommand.targetPos[slot]) &&
+                    (slot == 2 || (std::isfinite(error / pulsePerMM) && error / pulsePerMM <= 5e-8));
             }
             if (!endpointValid)
             {
@@ -35952,7 +36013,12 @@ void MotionCore::UpdateInterpolation()
         {
             int idxZ = m_Group.axisIndices[2];
             realZ = &(*m_pContexts)[idxZ];
-            realZ->logicalCmdPos = m_Group.startPos[2] + deltaZ * progressRatio;
+            if (m_Group.currentCmd.pathCorePlanarCircle && progressRatio >= 1.0)
+                realZ->logicalCmdPos = m_Group.currentCmd.targetPos[2];
+            else if (m_Group.currentCmd.pathCorePlanarCircle && progressRatio <= 0.0)
+                realZ->logicalCmdPos = m_Group.startPos[2];
+            else
+                realZ->logicalCmdPos = m_Group.startPos[2] + deltaZ * progressRatio;
         }
 
 

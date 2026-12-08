@@ -173,9 +173,11 @@ inline bool Cycle::OrientPreviousFlushReturn() noexcept
     leg_.acceleration=FlushAcceleration(leg_.speedLimit,leg_.circle,leg_.growth?&xyz:nullptr);
     leg_.deceleration=FlushDeceleration(leg_.speedLimit,leg_.circle,leg_.growth?&xyz:nullptr);
     if(leg_.circle){
-        const double radius=leg_.length/std::fabs(leg_.circleEndAngle-leg_.circleStartAngle);
+        const auto& geometry=ActiveLegGeometry();
         const double budget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
-        leg_.speedLimit=(std::min)(leg_.speedLimit,std::sqrt(radius*budget));
+        const double speed=Detail::IsHelix(geometry)?Detail::ArcCurvatureSpeed(geometry,geometry.radiusMm,budget):
+            std::sqrt(budget*(leg_.length/std::fabs(leg_.circleEndAngle-leg_.circleStartAngle)));
+        leg_.speedLimit=(std::min)(leg_.speedLimit,speed);
     }
     if(!LimitNativeLine(leg_))return false;
     feedback_.phase=phase;returnGapLatched_=true;RefreshOutput();return true;

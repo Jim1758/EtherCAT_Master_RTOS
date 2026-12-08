@@ -72,6 +72,8 @@ struct NCGCodeExecutionPlan
 
 namespace NCGCodeSemantics
 {
+    constexpr int ManualGapAssertionCode = 189;
+
     bool TryGetDescriptor(
         int code,
         NCGCodeDescriptor& descriptor) noexcept;

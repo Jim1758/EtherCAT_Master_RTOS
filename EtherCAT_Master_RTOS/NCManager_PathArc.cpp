@@ -5,6 +5,8 @@
 #include "NCOrdinaryBlockAlarm.h"
 #include "AlarmManager.h"
 #include "NCPathCoreRadiusArc.h"
+#include "NCTranslationArcPrecision.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -223,7 +225,7 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
     const bool polarR = IsNCPolarRadiusArcNotationAllowed(CoordSys.activePlane, CoordSys.isAbsoluteMode,
         CoordSys.isPolarCoordinateActive, CoordSys.toolRadiusMode);
     const int shapeAlarm = NCOrdinaryBlockAlarm::Arc(block, true, CoordSys.isInchMode ? 20 : 21,
-        CoordSys.isPolarCoordinateActive, CoordSys.activePlane, polarR, polarR);
+        CoordSys.isPolarCoordinateActive, CoordSys.activePlane, polarR, polarR, true);
     if (shapeAlarm)
     {
         RejectPathCoreArcSameThread(2U, shapeAlarm);
@@ -236,6 +238,8 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
         return nullptr;
     }
     const unsigned planeSlots[2] = { plane.u, plane.v };
+    const unsigned endpointSlots[3] = { plane.u, plane.v, plane.normal };
+    const bool normalWord = block.has("XYZ"[plane.normal]);
     // A bad active policy is a configuration error, not an out-of-range point.
     // HOME-before-limits and G23/Limit1 semantics are owned by CoordinateManager.
     for (int axisIndex = 0; axisIndex < 3; ++axisIndex)
@@ -317,9 +321,9 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
         RejectPathCoreArcSameThread(5U, AlarmManager::NC_ARC_CENTER_TRANSFORM);
         return nullptr;
     }
-    for (unsigned component = 0U; component < 2U; ++component)
+    for (unsigned component = 0U; component < (normalWord ? 3U : 2U); ++component)
     {
-        const unsigned i = planeSlots[component];
+        const unsigned i = endpointSlots[component];
         const AxisContext& axis = m_motion.GetAxisContext(static_cast<int>(i));
         if (!axis.isExist || axis.axisType != AxisType::LINEAR)
         {
@@ -412,6 +416,45 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
         m_pathArcProgrammed[plane.u] = m_pathArcProgrammed[plane.v] = true;
     }
     else CoordSys.Preview_WCS_to_MCS(m_pathArcWCS.data(), m_pathArcProgrammed.data(), m_pathArcCandidate.data());
+    const bool helical = normalWord && m_pathArcCandidate[plane.normal] != CoordSys.commandedMCS[plane.normal];
+    if (normalWord && !helical)
+        m_pathArcCandidate[plane.normal] = CoordSys.commandedMCS[plane.normal];
+    if (helical && cutter)
+    {
+        RejectPathCoreArcSameThread(2U, AlarmManager::NC_CUTTER_ARC_SHAPE);
+        return nullptr;
+    }
+    if (helical && !radiusFormat)
+    {
+        // IJK with a stationary plane endpoint is an explicit one-turn helix.
+        // Preserve the native start bits after proving a coincidence, including
+        // roundoff introduced by the active frozen planar transforms.
+        float allowance = 0.0F;
+        if (!TryGetNCTranslationArcRoundoffMM(arcSource, allowance))
+        {
+            RejectPathCoreArcSameThread(5U, AlarmManager::NC_ARC_CENTER_TRANSFORM);
+            return nullptr;
+        }
+        bool stationaryPlane = true;
+        for (const unsigned axis : planeSlots)
+        {
+            const double start = CoordSys.commandedMCS[axis];
+            const double end = m_pathArcCandidate[axis];
+            const double margin = allowance + 64.0 * std::numeric_limits<double>::epsilon() *
+                (std::max)(1.0, (std::max)(std::fabs(start), std::fabs(end)));
+            stationaryPlane = stationaryPlane && std::isfinite(end) &&
+                (start == end || (margin <= 1.0e-7 && std::fabs(start - end) <= margin));
+        }
+        fullCircle = stationaryPlane;
+        if (fullCircle)
+        {
+            for (const unsigned axis : planeSlots)
+            {
+                m_pathArcCandidate[axis] = CoordSys.commandedMCS[axis];
+                m_pathArcProgrammed[axis] = true;
+            }
+        }
+    }
     if (cutter && !BuildCutterContourSameThread(block, m_pathArc.sourcePC, m_pathArc.run,
         m_pathArc.cache, m_pathArc.dispatch, m_pathArcCandidate, m_pathArcCenterOffset, direction))
     {
@@ -451,7 +494,8 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
         }
     }
     const std::uint32_t endpointAxisMask = (m_pathArcProgrammed[plane.u] ? (1U << plane.u) : 0U) |
-        (m_pathArcProgrammed[plane.v] ? (1U << plane.v) : 0U);
+        (m_pathArcProgrammed[plane.v] ? (1U << plane.v) : 0U) | (helical ? (1U << plane.normal) : 0U);
+    const std::uint32_t motionAxisMask = helical ? 7U : plane.mask;
     if (sparsePlanarBaselineMatch)
         RtPrintf("[ROTATION][SPARSE_PLANE] g=%d plane=%d rawMask=%u effectiveMask=%u beforeSubmit=1\n",
             block.gCode, CoordSys.activePlane, sourceEndpointAxisMask, endpointAxisMask);
@@ -472,7 +516,7 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
     const bool accepted = m_motion.TryG02G03MoveTransactionalCncTail(m_pathArcCandidate,
         m_pathArcCenterOffset, direction, fullCircle, effectiveFeed, travelGuard,
         CoordSys.commandedMCS, m_pathArcMotion, m_pathArcCommand,
-        buffered ? &m_cncFeed.tail : nullptr, queued, endpointAxisMask, requirePlanarBaselineMatch, cutter);
+        buffered ? &m_cncFeed.tail : nullptr, queued, endpointAxisMask, requirePlanarBaselineMatch || helical, cutter);
     if (!accepted)
     {
         RejectPathCoreArcSameThread(6U, m_pathArcMotion.receipt.commandAccepted ?
@@ -484,7 +528,7 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
     const MotionFeedArcReceipt& receipt = m_pathArcMotion.receipt;
     for (std::size_t i = 0U; i < 8U; ++i)
     {
-        if ((i == plane.u || i == plane.v) && m_pathArcProgrammed[i])
+        if ((endpointAxisMask & (1U << i)) != 0U)
         {
             if (ArcDoubleBits(m_pathArcCandidate[i]) != ArcDoubleBits(receipt.arc.endMCS[i]))
             {
@@ -511,11 +555,11 @@ WaitConditionFunc NCManager::StartPathCoreArcSameThread(const NCBlock& block)
     }
     if (!receipt.valid || !receipt.commandAccepted || !receipt.tailCommitted || !receipt.captureBound ||
         !ArcTranslationCurrent(CoordSys, receipt.translationGeneration) ||
-        receipt.travelLimitRejected || !receipt.arc.valid || receipt.arc.axisMask != plane.mask ||
+        receipt.travelLimitRejected || !receipt.arc.valid || receipt.arc.axisMask != motionAxisMask ||
         receipt.arc.plane != CoordSys.activePlane ||
         receipt.arc.direction != direction || receipt.arc.fullCircle != fullCircle ||
         ArcDoubleBits(receipt.arc.feedMMMin) != ArcDoubleBits(effectiveFeed) ||
-        (receipt.validAxisMask & plane.mask) != plane.mask || !receipt.identity.IsAssigned() ||
+        (receipt.validAxisMask & motionAxisMask) != motionAxisMask || !receipt.identity.IsAssigned() ||
         receipt.identity.epoch != m_motion.GetCurrentExecutionEpoch() ||
         receipt.identity.source != MotionCommandSource::NC_MEMORY ||
         !receipt.ownerLease.Matches(m_programMotionLease))
@@ -669,7 +713,9 @@ bool NCManager::CompletePathCoreArcSameThread()
         !m_motion.IsGroupDone()) return false;
     if (m_gapWindow.active && m_gapWindow.normalSource && !m_gapWindow.normalProven) return false;
     if (m_edm94.gapPhysicalCurve && !WaitEDM114ArcBoundarySameThread()) return false;
-    if (CoordSys.toolRadiusMode == 40 && CoordSys.activePlane == 17)
+    if (m_pathArcMotion.receipt.arc.axisMask == 7U)
+        ClearPathCoreReplayHistorySameThread(); // The legacy positioning replay store only accepts planar arcs.
+    else if (CoordSys.toolRadiusMode == 40 && CoordSys.activePlane == 17)
         RetainPathCoreArcSameThread(); // Cutter and G18/G19 replay remain a later stage.
     m_pathArc.pending = false;
     ++m_pathArc.done;

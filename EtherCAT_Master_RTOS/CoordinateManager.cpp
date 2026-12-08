@@ -1471,13 +1471,20 @@ bool CoordinateManager::PrepareG80MeasurementTableRow(const NCTranslationSnapsho
     for (unsigned i=0U;i<row.size();++i) row[i]=(*current)[i];
     switch (edit.target) {
     case Target::WorkAngle: {
-        const unsigned angle=previous.rotationPlane>=17 && previous.rotationPlane<=19 ?
-            static_cast<unsigned>(previous.rotationPlane-17) : 3U;
-        if (angle>=3U || edit.fields!=(1U<<angle) || std::fabs(edit.values[angle])>180.0) return false;
-        // The current source may follow a W row, but writing its angle here
-        // must not silently apply a new rotation about the old pivot.
+        // The prepared edit is derived again from the frozen probe receipt
+        // at commit. Its field identifies the measured plane of this W row.
+        unsigned angle=0U;
+        switch (edit.fields) {
+        case 1U: break;
+        case 2U: angle=1U; break;
+        case 4U: angle=2U; break;
+        default: return false;
+        }
+        if (std::fabs(edit.values[angle])>180.0) return false;
+        // An active W row may only acknowledge the unchanged angle of its
+        // own plane; writing a new rotation requires an inactive row.
         if (previous.workMode==168 && previous.workWCode==edit.rowCode) {
-            if (row[3U+angle]!=edit.values[angle]) return false;
+            if (previous.rotationPlane!=17+static_cast<int>(angle) || row[3U+angle]!=edit.values[angle]) return false;
             break;
         }
         row[3U+angle]=edit.values[angle];
@@ -2028,44 +2035,67 @@ bool CoordinateManager::TryDecodeWorkTableWrite(const NCBlock& block,
 bool CoordinateManager::ApplyCoordinateOrigin(int axis, double desiredWCS,
     NCManager* nc, bool reportAlarm)
 {
-    // Origin editing still owns only fixed H. Do not reinterpret a live or
-    // RESET-retained rotating source through that legacy fixed-offset formula.
+    if (axis < 0 || axis >= 8)
+        return RejectCoordinateMutation("ORIGIN_WRITE", "INPUT", nc, reportAlarm);
+    double targets[8] = {};
+    targets[axis] = desiredWCS;
+    return ApplyCoordinateOrigins(1U << static_cast<unsigned>(axis), targets, nc, reportAlarm);
+}
+
+bool CoordinateManager::ApplyCoordinateOrigins(std::uint32_t axisMask, const double* desiredWCS,
+    NCManager* nc, bool reportAlarm)
+{
+    // The ordinary single-axis and guarded HMI batch share the same inverse.
+    // Never reinterpret a live or RESET-retained rotating source as fixed H.
     if ((isCAxisOffsetRotationEnabled && (toolLengthMode == 43 || toolLengthMode == 44)) ||
         (m_translationFrozen && m_frozenTranslation.axisIdentity.eccentricEnabled == 1U &&
             m_frozenTranslation.toolLengthMode != 49))
         return RejectCoordinateMutation("ORIGIN_WRITE", "ECCENTRIC_SOURCE", nc, reportAlarm);
     if (IsFixedPlanarRotationActive() || IsScaleMirrorActive() || isPolarCoordinateActive)
         return RejectCoordinateMutation("ORIGIN_WRITE", "ROTATION_ACTIVE", nc, reportAlarm);
-    if (axis < 0 || axis >= 8 || currentWCSIndex < 0 ||
-        static_cast<std::size_t>(currentWCSIndex) >= m_WCSTable.size() ||
-        !std::isfinite(desiredWCS) || !std::isfinite(actualMCS[axis]) ||
-        !std::isfinite(extOffset[axis]))
+    if (!desiredWCS || axisMask == 0U || (axisMask & ~0xffU) != 0U || currentWCSIndex < 0 ||
+        static_cast<std::size_t>(currentWCSIndex) >= m_WCSTable.size())
         return RejectCoordinateMutation("ORIGIN_WRITE", "INPUT", nc, reportAlarm);
-    bool fields[8] = {};
-    double values[8] = {};
-    fields[axis] = true;
-    double toolOffset = 0.0;
-    double workOffset = 0.0;
     const bool hasFixedOffset = toolLengthMode != 49 || currentHCode != 0 ||
         isWorkpieceRotationActive || currentWCode != 0;
-    if (hasFixedOffset)
+    if (hasFixedOffset && ((axisMask & ~7U) != 0U || !IsTranslationModeSupported()))
+        return RejectCoordinateMutation("ORIGIN_WRITE", "UNSUPPORTED_TRANSFORM", nc, reportAlarm);
+
+    bool fields[8] = {};
+    double values[8] = {};
+    for (unsigned axis = 0U; axis < 8U; ++axis)
     {
-        // Origin edits must invert the same fixed source as motion/display.
-        // Reject unsupported transforms before changing any table value.
-        if (axis >= 3 || !IsTranslationModeSupported())
-            return RejectCoordinateMutation("ORIGIN_WRITE", "UNSUPPORTED_TRANSFORM", nc, reportAlarm);
-        if (toolLengthMode != 49)
+        if ((axisMask & (1U << axis)) == 0U) continue;
+        if (!std::isfinite(desiredWCS[axis]) || !std::isfinite(actualMCS[axis]) ||
+            !std::isfinite(extOffset[axis]))
+            return RejectCoordinateMutation("ORIGIN_WRITE", "INPUT", nc, reportAlarm);
+        double toolOffset = 0.0;
+        double workOffset = 0.0;
+        if (hasFixedOffset && toolLengthMode != 49)
         {
             const double raw = m_ToolOffset[currentHCode - 1][axis];
             toolOffset = toolLengthMode == 43 ? raw : -raw;
         }
-        if (isWorkpieceRotationActive)
+        if (hasFixedOffset && isWorkpieceRotationActive)
             workOffset = m_WorkOffset[currentWCode - 1][axis];
+        fields[axis] = true;
+        values[axis] = hasFixedOffset ?
+            actualMCS[axis] - extOffset[axis] - toolOffset - workOffset - desiredWCS[axis] :
+            actualMCS[axis] - extOffset[axis] - desiredWCS[axis];
     }
-    values[axis] = hasFixedOffset ?
-        actualMCS[axis] - extOffset[axis] - toolOffset - workOffset - desiredWCS :
-        actualMCS[axis] - extOffset[axis] - desiredWCS;
+    // One revision and one table mutation, after validating every field.
     return ApplyCoordinateTableValues(1, currentWCSIndex, fields, values, nc, reportAlarm);
+}
+
+bool CoordinateManager::IsHmiWcsRowAvailable(int gCode) const noexcept
+{
+    int row = 0;
+    if (!TryDecodeNCWorkCoordinateCode(gCode, row) ||
+        static_cast<std::size_t>(row) >= m_WCSTable.size() ||
+        m_WCSTable[row].size() != 8U) return false;
+    for (double value : m_WCSTable[row])
+        if (!std::isfinite(value)) return false;
+    return true;
 }
 
 bool CoordinateManager::SetCAxisOffsetRotationEnabled(bool enabled, NCManager* nc)

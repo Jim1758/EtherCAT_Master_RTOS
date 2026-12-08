@@ -102,9 +102,14 @@ inline bool Cycle::ReturnHandoffReady(const Leg& target,double position,double s
 }
 inline bool Cycle::AdvanceReturnGap(const Input& input,double dt,bool& finished) noexcept
 {
+    const bool trackArc=IsPhysicalB2FlushArc();
+    const auto advancePositioning=[&]() noexcept {
+        return trackArc?AdvanceB2FlushArc(input,dt,leg_.speedLimit*60.0,finished,false):
+            AdvanceLeg(dt,false,finished);
+    };
     if(!input.gapReturnMonitoring){
         if(returnGapLatched_)return false;
-        return AdvanceLeg(dt,false,finished);
+        return advancePositioning();
     }
     if(!input.gapValid||!std::isfinite(input.signedGapSpeedMmMin)||
        !std::isfinite(input.gapVoltageV)||input.gapVoltageV<0.0||
@@ -125,11 +130,13 @@ inline bool Cycle::AdvanceReturnGap(const Input& input,double dt,bool& finished)
         if(returnGapCaptureCount_==(std::numeric_limits<std::uint32_t>::max)())return false;
         returnGapLatched_=true;++returnGapCaptureCount_;
     }
-    if(!returnGapLatched_)return AdvanceLeg(dt,false,finished);
+    if(!returnGapLatched_)return advancePositioning();
     double demand=(std::max)(-savedLeg_.speedLimit*60.0,
         (std::min)(savedLeg_.speedLimit*60.0,input.signedGapSpeedMmMin));
     if(approach&&demand>0.0)demand=(std::min)(demand,flush_.finalApproachFeedMmMin);
-    if(!AdvanceGap(dt,demand,finished,true))return false;
+    const bool advanced=trackArc?AdvanceB2FlushArc(input,dt,demand,finished,true):
+        AdvanceGap(dt,demand,finished,true);
+    if(!advanced)return false;
     return finished||TryReturnGapHandoff(input);
 }
 inline bool Cycle::TryReturnGapHandoff(const Input& input) noexcept
@@ -140,6 +147,10 @@ inline bool Cycle::TryReturnGapHandoff(const Input& input) noexcept
     // On an older parent it may brake, hold, reverse and recover, but that
     // parent can never acknowledge the live block's saved cutting cursor.
     if(BorrowedFlushGeometry()||(PreviousFlushPlanned()&&returnGapWork_.washing))return true;
+    // Native arc and helix washes must reach the exact captured station
+    // before reopening the nominal leg. Signed GAP still owns the approach.
+    if(Detail::IsHelix(request_.geometry)||(IsPhysicalB2FlushArc()&&
+       request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::Arc))return true;
     if(PreviousFlushPlanned()&&(leg_.speed<0.0||input.signedGapSpeedMmMin<=0.0))return true;
     if(EffectiveFlushRouteMode()==2U&&feedback_.phase==Phase::FlushPathReturn){
         if(feedback_.gapHistoryActive&&(!historyReturnContact_||!SameParentHistoryFlushAvailable(savedLeg_)))
@@ -148,6 +159,7 @@ inline bool Cycle::TryReturnGapHandoff(const Input& input) noexcept
         // handoff. After a normal (non-history) wash this return can also be
         // on an earlier, short segment when the next E5 becomes due.
         if(feedback_.gapHistoryActive||returnGapWork_.b2WashActive||BallHubWash()||CenterB2Wash()||LayeredSphereWash()||
+           IsPhysicalB2FlushArc()||
            (request_.physicalZManual&&(request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::OrbitContour||
                request_.geometry.kind==NCG76SphereRuntimeGeometry::Kind::SphericalSpiral)))
             return BeginReturnGapMachining(input);
@@ -234,6 +246,10 @@ inline bool Cycle::TryReturnGapNominalJoin(const Input& input) noexcept
 {
     if(!returnGapWork_.active||feedback_.gapHistoryActive||feedback_.phase!=Phase::ReturnGapMachining||
        feedback_.flushActive||returnGapAwaitingSend_)return true;
+    // The accepted GAP handoff can start E5 on this auxiliary interval.
+    // Let the circular interval finish at its captured station before
+    // replacing its feedback-paced cursor with a nominal cursor.
+    if(IsPhysicalB2FlushArc())return true;
     if(returnGapWork_.b2RootAnchor>0.0&&flushPathLegEnd_!=returnGapWork_.b2RootAnchor)return true;
     double position=0.0,speed=0.0,acceleration=0.0;
     if(!ProjectReturnLeg(savedLeg_,position,speed,acceleration)||position>=savedLeg_.position||

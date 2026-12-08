@@ -36,7 +36,7 @@ enum class ProcessPhase : std::uint32_t { Unknown=0U,Idle=1U,Machining=2U,
     FlushReturning=7U,FlushFinalApproach=8U,FlushReturnDwell=9U,FlushResume=10U,
     ToCenter=11U,CenterDwell=12U,ToAnchor=13U,Held=14U,Stopping=15U,
     Complete=16U,Fault=17U,ReturningToWork=18U,RapidOrJog=19U,Waiting=20U,
-    ProgramRun=21U,HoldRetreat=22U };
+    ProgramRun=21U,HoldRetreat=22U,Positioning=23U };
 inline ProcessPhase NcProcessPhase(std::uint32_t value) noexcept
 {
     switch(value) {case 0U:return ProcessPhase::Waiting;case 1U:case 2U:return ProcessPhase::Idle;

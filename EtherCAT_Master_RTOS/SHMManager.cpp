@@ -2,6 +2,19 @@
 #include "SHMManager.h"
 #include "NCHoldTelemetry.h"
 #include "NCMacroView.h"
+#include "NCMacroWatchWire.h"
+#include "PLCStatusExtension.h"
+#include "PlcMonitorWire.h"
+#include "HmiOperatorRequestWire.h"
+#include "MacroEngine.h"
+#include "HmiCoordinateSetupWire.h"
+#include "HmiWcsWire.h"
+#include "HmiHandJogWire.h"
+#include "HmiMdiWire.h"
+#include "HmiNcLoadWire.h"
+#include "HmiElectrodeWire.h"
+#include "HmiMeasureWire.h"
+#include "PLCManager.h"
 #include "NCMachiningTelemetry.h"
 #include "NCExecutionRecordRuntime.inl"
 #include "PositionAutoTuneJob.h"
@@ -17,8 +30,185 @@
 
 #include "GlobalConfig.h"
 
+#include <array>
+#include <cmath>
 #include <cstring>
+#include <fstream>
+#include <locale>
+#include <sstream>
 
+namespace
+{
+    template<class Page>
+    void OpenOperatorPage(const std::wstring& name, HANDLE& handle, Page*& page, std::uint64_t Page::* bootField)
+    {
+        if (page) return;
+        void* location = nullptr;
+        handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(Page), name.c_str(), &location);
+        SHARED_MEMORY_INFO info{};
+        LARGE_INTEGER ticks{};
+        if (!handle || !location || (reinterpret_cast<std::uintptr_t>(location) & (alignof(Page) - 1U)) ||
+            !RtQuerySharedMemory(handle, &info) || info.dwSize < sizeof(Page) ||
+            !RtQueryPerformanceCounter(&ticks) || ticks.QuadPart <= 0)
+        {
+            if (handle) RtCloseHandle(handle);
+            handle = NULL;
+            return;
+        }
+        page = static_cast<Page*>(location);
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+        const auto previousBoot = page->*bootField;
+        auto boot = static_cast<std::uint64_t>(ticks.QuadPart);
+        if (boot == previousBoot) ++boot;
+        std::memset(static_cast<void*>(page), 0, sizeof(Page));
+        page->bytes = static_cast<std::uint32_t>(sizeof(Page));
+        page->*bootField = boot;
+    }
+
+    template<class Page>
+    void CloseOperatorPage(HANDLE& handle, Page*& page)
+    {
+        if (page) InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+        page = nullptr;
+        if (handle) { RtCloseHandle(handle); handle = NULL; }
+    }
+}
+
+namespace HmiNavigationMode
+{
+    static HANDLE handle = NULL;
+    static Page* page = nullptr;
+    static void Open(const std::wstring& base) { OpenOperatorPage(base + L".HMI_NAV_MODE_V1", handle, page, &Page::boot); }
+    static void Close() { CloseOperatorPage(handle, page); }
+    Page* Get() noexcept { return page; }
+}
+
+namespace HmiPlcEdit
+{
+    static HANDLE handle = NULL;
+    static Page* page = nullptr;
+    static void Open(const std::wstring& base) { OpenOperatorPage(base + L".HMI_PLC_EDIT_V1", handle, page, &Page::boot); }
+    static void Close() { CloseOperatorPage(handle, page); }
+    Page* Get() noexcept { return page; }
+}
+
+namespace HmiMacroEdit
+{
+    namespace
+    {
+        constexpr std::size_t MaxPermissionBytes = 32768U;
+        struct Permission
+        {
+            bool allowed = false;
+            double lower = 0.0;
+            double upper = 0.0;
+        };
+        static HANDLE handle = NULL;
+        static Page* page = nullptr;
+        static std::array<Permission, MAX_GLOBAL_VARS + 1> permissions{};
+
+        template<class T>
+        bool ParsePermissionValue(const std::string& token, T& result)
+        {
+            std::istringstream number(token);
+            number.imbue(std::locale::classic());
+            return ((number >> result) && number.peek() == std::char_traits<char>::eof());
+        }
+
+        bool ReadPermissions(std::istream& file)
+        {
+            std::array<char, MaxPermissionBytes + 1U> bytes{};
+            file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            const auto length = static_cast<std::size_t>(file.gcount());
+            if (file.bad() || length > MaxPermissionBytes) return false;
+            std::istringstream lines(std::string(bytes.data(), length));
+            std::string line;
+            while (std::getline(lines, line))
+            {
+                if (!lines.eof() && !line.empty() && line.back() == '\r') line.pop_back();
+                for (unsigned char ch : line)
+                    if (ch != '\t' && (ch < 32U || ch > 126U)) return false;
+                const auto first = line.find_first_not_of(" \t");
+                if (first == std::string::npos || line[first] == '#') continue;
+                std::istringstream fields(line);
+                fields.imbue(std::locale::classic());
+                std::string indexText, lowerText, upperText, extra;
+                if (!(fields >> indexText >> lowerText >> upperText) || (fields >> extra)) return false;
+                int index = 0;
+                Permission limit{};
+                if (!ParsePermissionValue(indexText, index) || !MacroVariableRules::IsValidIndex('@', index) ||
+                    index == static_cast<int>(VoltageTelemetryIndex) || permissions[index].allowed ||
+                    !ParsePermissionValue(lowerText, limit.lower) || !ParsePermissionValue(upperText, limit.upper) ||
+                    !std::isfinite(limit.lower) || !std::isfinite(limit.upper) || limit.lower > limit.upper)
+                    return false;
+                limit.allowed = true;
+                permissions[index] = limit;
+            }
+            return true;
+        }
+    }
+
+    static void Open(const std::wstring& base)
+    {
+        if (page) return;
+        const auto name = base + L".HMI_MACRO_EDIT_V1";
+        OpenOperatorPage(name, handle, page, &Page::boot);
+        if (!page) return;
+
+        // Read the policy during shared memory initialization, before starting NC tasks.
+        std::ifstream file(GlobalConfig::GetInstance().ParameterDir + "HmiMacroWritePermissions.txt",
+            std::ios::binary);
+        if (file && !ReadPermissions(file))
+        {
+            permissions.fill(Permission{});
+            DEBUG_PRINT("[HMI-MACRO-EDIT] Invalid permission file. Operator writes are disabled.\n");
+        }
+    }
+
+    static void Close()
+    {
+        CloseOperatorPage(handle, page);
+        permissions.fill(Permission{});
+    }
+
+    Page* Get() noexcept { return page; }
+
+    bool IsAllowed(std::uint32_t index, double desired) noexcept
+    {
+        if (index == 0U || index >= permissions.size() || index == VoltageTelemetryIndex || !std::isfinite(desired))
+            return false;
+        const auto& limit = permissions[index];
+        return limit.allowed && desired >= limit.lower && desired <= limit.upper;
+    }
+}
+
+namespace PlcMonitorPage
+{
+    static HANDLE handle = NULL;
+    static Page* page = nullptr;
+    static void Open(const std::wstring& base)
+    {
+        OpenOperatorPage(base + L".PLC_MON_V1", handle, page, &Page::bootId);
+        if (page) page->version = Version;
+    }
+    static void Close() { CloseOperatorPage(handle, page); }
+
+    void Publish(const PLCManager& plc)
+    {
+        if (!page) return;
+        auto* sequence = reinterpret_cast<volatile LONG*>(&page->sequence);
+        auto* requestedStart = reinterpret_cast<volatile LONG*>(&page->requestedVarStart);
+        const auto start = static_cast<std::uint32_t>(InterlockedCompareExchange(requestedStart, 0, 0));
+        const auto writing = (page->sequence + 1U) | 1U;
+        InterlockedExchange(sequence, static_cast<LONG>(writing));
+        MemoryBarrier();
+        plc.ExportPlcMonitorPage(*page, start);
+        page->magic = Magic;
+        MemoryBarrier();
+        const auto complete = writing + 1U;
+        InterlockedExchange(sequence, static_cast<LONG>(complete ? complete : 2U));
+    }
+}
 
 namespace NCMacroView {
     static HANDLE handle = NULL;
@@ -55,6 +245,541 @@ namespace NCMacroView {
         if (page) InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
         page = nullptr;
         if (handle) { RtCloseHandle(handle); handle = NULL; }
+    }
+}
+
+namespace NCMacroWatch {
+    static HANDLE handle = NULL;
+    static Page* page = nullptr;
+    Page* Get() noexcept { return page; }
+
+    static void Open(const std::wstring& base)
+    {
+        if (page) return;
+        void* location = nullptr;
+        handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(Page),
+            (base + L".NC_MACRO_WATCH_V1").c_str(), &location);
+        SHARED_MEMORY_INFO info{};
+        if (!handle || !location || (reinterpret_cast<std::uintptr_t>(location) & (alignof(Page) - 1U)) ||
+            !RtQuerySharedMemory(handle, &info) || info.dwSize < sizeof(Page))
+        {
+            if (handle) RtCloseHandle(handle);
+            handle = NULL;
+            RtPrintf("[NC-MACRO-WATCH] status=MAPPING_FAILED page=NC_MACRO_WATCH_V1 bytes=%u\n",
+                static_cast<unsigned>(sizeof(Page)));
+            return;
+        }
+
+        page = static_cast<Page*>(location);
+        auto* sequence = reinterpret_cast<volatile LONG*>(&page->sequence);
+        const auto writing = (page->sequence + 1U) | 1U;
+        InterlockedExchange(sequence, static_cast<LONG>(writing));
+        MemoryBarrier();
+        const auto previousSession = page->session;
+        LARGE_INTEGER ticks{};
+        RtQueryPerformanceCounter(&ticks);
+        auto session = static_cast<std::uint64_t>(ticks.QuadPart);
+        if (!session || session == previousSession) session = previousSession + 1ULL;
+        // Magic remains zero until the first complete publication from the NC owner.
+        std::memset(reinterpret_cast<char*>(page) + sizeof(page->sequence), 0,
+            sizeof(Page) - sizeof(page->sequence));
+        page->session = session ? session : 1ULL;
+        page->size = sizeof(Page);
+        MemoryBarrier();
+        InterlockedExchange(sequence, static_cast<LONG>(writing + 1U));
+    }
+
+    static void Close()
+    {
+        if (page) InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+        page = nullptr;
+        if (handle) { RtCloseHandle(handle); handle = NULL; }
+    }
+}
+
+
+namespace PlcExtensionPage
+{
+    namespace
+    {
+        HANDLE handle = NULL;
+        Page* page = nullptr;
+
+        std::uint32_t BeginWrite() noexcept
+        {
+            const std::uint32_t writing = (page->sequence + 1U) | 1U;
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->sequence), static_cast<LONG>(writing));
+            MemoryBarrier();
+            return writing;
+        }
+
+        void EndWrite(std::uint32_t writing) noexcept
+        {
+            const std::uint32_t completed = writing + 1U;
+            MemoryBarrier();
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->sequence),
+                static_cast<LONG>(completed != 0U ? completed : 2U));
+        }
+
+        void Open(const std::wstring& base)
+        {
+            if (page != nullptr) return;
+
+            void* location = nullptr;
+            handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(Page),
+                (base + L".PLC_EXT_V1").c_str(), &location);
+            if (handle == NULL || location == nullptr)
+            {
+                if (handle != NULL) RtCloseHandle(handle);
+                handle = NULL;
+                DEBUG_PRINT("[PLC-EXT] Cannot create PLC extended status mapping.\n");
+                return;
+            }
+
+            page = static_cast<Page*>(location);
+            const std::uint32_t writing = BeginWrite();
+            LARGE_INTEGER ticks{};
+            RtQueryPerformanceCounter(&ticks);
+            auto boot = static_cast<std::uint64_t>(ticks.QuadPart);
+            if (boot == 0U || boot == page->bootId) boot = page->bootId + 1U;
+
+            auto* bytes = reinterpret_cast<unsigned char*>(page);
+            constexpr std::size_t sequenceOffset = offsetof(Page, sequence);
+            constexpr std::size_t payloadStart = sequenceOffset + sizeof(Page::sequence);
+            std::memset(bytes, 0, sequenceOffset);
+            std::memset(bytes + payloadStart, 0, sizeof(Page) - payloadStart);
+            page->bootId = boot != 0U ? boot : 1U;
+            page->version = Version;
+            page->bytes = sizeof(Page);
+            page->capabilities = AlarmCapability | DoubleCapability;
+            EndWrite(writing);
+        }
+
+        void Close()
+        {
+            if (page != nullptr)
+            {
+                const std::uint32_t writing = BeginWrite();
+                page->magic = 0;
+                EndWrite(writing);
+            }
+            page = nullptr;
+            if (handle != NULL) RtCloseHandle(handle);
+            handle = NULL;
+        }
+    }
+
+    void Publish(const PLCManager& plc)
+    {
+        if (page == nullptr) return;
+
+        const std::uint32_t writing = BeginWrite();
+        plc.ExportPlcExtension(*page);
+        page->magic = Magic;
+        EndWrite(writing);
+    }
+}
+
+namespace HmiCoordinateSetup
+{
+    namespace
+    {
+        HANDLE handle = NULL;
+        Page* page = nullptr;
+
+        void Open(const std::wstring& base)
+        {
+            if (page) return;
+            void* location = nullptr;
+            handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(Page),
+                (base + L".HMI_COORD_V1").c_str(), &location);
+            if (!handle || !location)
+            {
+                if (handle) RtCloseHandle(handle);
+                handle = NULL;
+                DEBUG_PRINT("[HMI-COORD] Cannot create coordinate setup mapping.\n");
+                return;
+            }
+            page = static_cast<Page*>(location);
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+            LARGE_INTEGER ticks{};
+            RtQueryPerformanceCounter(&ticks);
+            auto boot = static_cast<std::uint64_t>(ticks.QuadPart);
+            if (!boot || boot == page->bootId) boot = page->bootId + 1ULL;
+            std::memset(reinterpret_cast<unsigned char*>(page) + sizeof(page->magic), 0,
+                sizeof(Page) - sizeof(page->magic));
+            page->version = Version;
+            page->bytes = sizeof(Page);
+            page->bootId = boot ? boot : 1ULL;
+            // The fast NC scan exposes Magic only after it publishes a live frame.
+        }
+
+        void Close()
+        {
+            if (page) InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+            page = nullptr;
+            if (handle) { RtCloseHandle(handle); handle = NULL; }
+        }
+    }
+
+    Page* Get() noexcept { return page; }
+}
+
+namespace HmiWcs
+{
+    namespace
+    {
+        HANDLE handle = NULL;
+        HANDLE workpieceHandle = NULL;
+        HANDLE electrodeOffsetHandle = NULL;
+        Page* page = nullptr;
+        ExtendedPage* extended = nullptr;
+        WorkpiecePage* workpiece = nullptr;
+        ElectrodeOffsetPage* electrodeOffsets = nullptr;
+
+        void OpenWorkpiece(const std::wstring& base)
+        {
+            void* location = nullptr;
+            workpieceHandle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(WorkpiecePage),
+                (base + L".HMI_WORKPIECE_V1").c_str(), &location);
+            SHARED_MEMORY_INFO info{};
+            if (!workpieceHandle || !location || (reinterpret_cast<std::uintptr_t>(location) & 7U) ||
+                !RtQuerySharedMemory(workpieceHandle, &info) || info.dwSize < sizeof(WorkpiecePage))
+            {
+                if (workpieceHandle) RtCloseHandle(workpieceHandle);
+                workpieceHandle = NULL;
+                DEBUG_PRINT("[HMI-WCS] Cannot create workpiece table companion mapping.\n");
+                return;
+            }
+            workpiece = static_cast<WorkpiecePage*>(location);
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&workpiece->magic), 0);
+            std::memset(static_cast<unsigned char*>(location) + sizeof(workpiece->magic), 0,
+                sizeof(WorkpiecePage) - sizeof(workpiece->magic));
+            workpiece->version = Version;
+            workpiece->bytes = static_cast<std::uint32_t>(sizeof(WorkpiecePage));
+        }
+
+        void OpenElectrodeOffsets(const std::wstring& base)
+        {
+            void* location = nullptr;
+            electrodeOffsetHandle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(ElectrodeOffsetPage),
+                (base + L".HMI_H_OFFSETS_V1").c_str(), &location);
+            SHARED_MEMORY_INFO info{};
+            if (!electrodeOffsetHandle || !location || (reinterpret_cast<std::uintptr_t>(location) & 7U) ||
+                !RtQuerySharedMemory(electrodeOffsetHandle, &info) || info.dwSize < sizeof(ElectrodeOffsetPage))
+            {
+                if (electrodeOffsetHandle) RtCloseHandle(electrodeOffsetHandle);
+                electrodeOffsetHandle = NULL;
+                DEBUG_PRINT("[HMI-WCS] Cannot create electrode offset table companion mapping.\n");
+                return;
+            }
+            electrodeOffsets = static_cast<ElectrodeOffsetPage*>(location);
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&electrodeOffsets->magic), 0);
+            std::memset(static_cast<unsigned char*>(location) + sizeof(electrodeOffsets->magic), 0,
+                sizeof(ElectrodeOffsetPage) - sizeof(electrodeOffsets->magic));
+            electrodeOffsets->version = Version;
+            electrodeOffsets->bytes = static_cast<std::uint32_t>(sizeof(ElectrodeOffsetPage));
+        }
+
+        void Open(const std::wstring& base)
+        {
+            if (page) return;
+            void* location = nullptr;
+            const auto mappingName = base + L".HMI_WCS_V1";
+            handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(ExtendedPage),
+                mappingName.c_str(), &location);
+            const bool haveExtendedView = handle && location;
+            if (!haveExtendedView)
+            {
+                // An older live HMI can still hold the prefix-sized mapping.
+                if (handle) RtCloseHandle(handle);
+                location = nullptr;
+                handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(Page),
+                    mappingName.c_str(), &location);
+            }
+            SHARED_MEMORY_INFO info{};
+            if (!handle || !location || (reinterpret_cast<std::uintptr_t>(location) & 7U) ||
+                !RtQuerySharedMemory(handle, &info) || info.dwSize < sizeof(Page))
+            {
+                if (handle) RtCloseHandle(handle);
+                handle = NULL;
+                DEBUG_PRINT("[HMI-WCS] Cannot create coordinate table mapping.\n");
+                return;
+            }
+            extended = haveExtendedView && info.dwSize >= sizeof(ExtendedPage) ?
+                static_cast<ExtendedPage*>(location) : nullptr;
+            page = extended ? &extended->prefix : static_cast<Page*>(location);
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+            LARGE_INTEGER ticks{};
+            RtQueryPerformanceCounter(&ticks);
+            auto boot = static_cast<std::uint64_t>(ticks.QuadPart);
+            if (!boot || boot == page->boot) boot = page->boot + 1ULL;
+            const auto mappingBytes = extended ? sizeof(ExtendedPage) : sizeof(Page);
+            std::memset(static_cast<unsigned char*>(location) + sizeof(page->magic), 0,
+                mappingBytes - sizeof(page->magic));
+            page->version = Version;
+            page->bytes = sizeof(Page);
+            page->boot = boot ? boot : 1ULL;
+            OpenWorkpiece(base);
+            OpenElectrodeOffsets(base);
+        }
+
+        void Close()
+        {
+            if (page) InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+            if (workpiece) InterlockedExchange(reinterpret_cast<volatile LONG*>(&workpiece->magic), 0);
+            if (electrodeOffsets) InterlockedExchange(reinterpret_cast<volatile LONG*>(&electrodeOffsets->magic), 0);
+            page = nullptr;
+            extended = nullptr;
+            workpiece = nullptr;
+            electrodeOffsets = nullptr;
+            if (electrodeOffsetHandle) { RtCloseHandle(electrodeOffsetHandle); electrodeOffsetHandle = NULL; }
+            if (workpieceHandle) { RtCloseHandle(workpieceHandle); workpieceHandle = NULL; }
+            if (handle) { RtCloseHandle(handle); handle = NULL; }
+        }
+    }
+
+    Page* Get() noexcept { return page; }
+    ExtendedPage* GetExtended() noexcept { return extended; }
+    WorkpiecePage* GetWorkpiece() noexcept { return workpiece; }
+    ElectrodeOffsetPage* GetElectrodeOffsets() noexcept { return electrodeOffsets; }
+}
+
+namespace HmiMdi
+{
+    namespace
+    {
+        HANDLE handle = NULL;
+        Page* page = nullptr;
+
+        void Open(const std::wstring& base)
+        {
+            if (page) return;
+            void* location = nullptr;
+            handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(Page),
+                (base + L".HMI_MDI_V1").c_str(), &location);
+            if (!handle || !location)
+            {
+                if (handle) RtCloseHandle(handle);
+                handle = NULL;
+                DEBUG_PRINT("[HMI-MDI] Cannot create MDI request mapping.\n");
+                return;
+            }
+
+            page = static_cast<Page*>(location);
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+            LARGE_INTEGER ticks{};
+            if (!RtQueryPerformanceCounter(&ticks) || ticks.QuadPart <= 0)
+            {
+                RtCloseHandle(handle);
+                handle = NULL;
+                page = nullptr;
+                return;
+            }
+            auto boot = static_cast<std::uint64_t>(ticks.QuadPart);
+            if (boot == page->boot) ++boot;
+            std::memset(reinterpret_cast<unsigned char*>(page) + sizeof(page->magic), 0,
+                sizeof(Page) - sizeof(page->magic));
+            page->bytes = static_cast<std::uint32_t>(sizeof(Page));
+            page->boot = boot;
+        }
+
+        void Close()
+        {
+            if (page) InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+            page = nullptr;
+            if (handle) { RtCloseHandle(handle); handle = NULL; }
+        }
+    }
+
+    Page* Get() noexcept { return page; }
+}
+
+namespace HmiNcLoad
+{
+    namespace
+    {
+        HANDLE handle = NULL;
+        Page* page = nullptr;
+
+        void Open(const std::wstring& base)
+        {
+            if (page) return;
+            void* location = nullptr;
+            handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(Page),
+                (base + L".HMI_NC_LOAD_V1").c_str(), &location);
+            SHARED_MEMORY_INFO info{};
+            LARGE_INTEGER ticks{};
+            if (!handle || !location || (reinterpret_cast<std::uintptr_t>(location) & 7U) ||
+                !RtQuerySharedMemory(handle, &info) || info.dwSize < sizeof(Page) ||
+                !RtQueryPerformanceCounter(&ticks) || ticks.QuadPart <= 0)
+            {
+                if (handle) RtCloseHandle(handle);
+                handle = NULL;
+                DEBUG_PRINT("[HMI-NC-LOAD] Cannot create program load transaction mapping.\n");
+                return;
+            }
+
+            page = static_cast<Page*>(location);
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+            auto boot = static_cast<std::uint64_t>(ticks.QuadPart);
+            if (boot == page->boot) ++boot;
+            std::memset(reinterpret_cast<unsigned char*>(page) + sizeof(page->magic), 0,
+                sizeof(Page) - sizeof(page->magic));
+            page->version = Version;
+            page->bytes = static_cast<std::uint32_t>(sizeof(Page));
+            page->boot = boot;
+        }
+
+        void Close()
+        {
+            if (page) InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+            page = nullptr;
+            if (handle) { RtCloseHandle(handle); handle = NULL; }
+        }
+    }
+
+    Page* Get() noexcept { return page; }
+}
+
+namespace HmiElectrode
+{
+    namespace
+    {
+        HANDLE handle = NULL;
+        Page* page = nullptr;
+
+        void Open(const std::wstring& base)
+        {
+            if (page) return;
+            void* location = nullptr;
+            handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(Page),
+                (base + L".HMI_ELECTRODE_V1").c_str(), &location);
+            if (!handle || !location)
+            {
+                if (handle) RtCloseHandle(handle);
+                handle = NULL;
+                DEBUG_PRINT("[HMI-ELECTRODE] Cannot create telemetry mapping.\n");
+                return;
+            }
+            page = static_cast<Page*>(location);
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+            std::memset(reinterpret_cast<unsigned char*>(page) + sizeof(page->magic), 0,
+                sizeof(Page) - sizeof(page->magic));
+            page->bytes = static_cast<std::uint32_t>(sizeof(Page));
+        }
+
+        void Close()
+        {
+            if (page) InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+            page = nullptr;
+            if (handle) { RtCloseHandle(handle); handle = NULL; }
+        }
+    }
+
+    Page* Get() noexcept { return page; }
+}
+
+namespace HmiMeasure
+{
+    namespace
+    {
+        HANDLE handle = NULL;
+        Mapping* mapping = nullptr;
+
+        void Open(const std::wstring& base)
+        {
+            if (mapping) return;
+            void* location = nullptr;
+            handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(Mapping),
+                (base + L".HMI_MEASURE_V1").c_str(), &location);
+            SHARED_MEMORY_INFO info{};
+            if (!handle || !location || (reinterpret_cast<std::uintptr_t>(location) & 7U) ||
+                !RtQuerySharedMemory(handle, &info) || info.dwSize < sizeof(Mapping))
+            {
+                if (handle) RtCloseHandle(handle);
+                handle = NULL;
+                DEBUG_PRINT("[HMI-MEASURE] Cannot create telemetry mapping.\n");
+                return;
+            }
+            mapping = static_cast<Mapping*>(location);
+            Page* page = &mapping->status;
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&page->magic), 0);
+            std::memset(reinterpret_cast<unsigned char*>(mapping) + sizeof(page->magic), 0,
+                sizeof(Mapping) - sizeof(page->magic));
+            page->bytes = static_cast<std::uint32_t>(sizeof(Mapping));
+        }
+
+        void Close()
+        {
+            if (mapping) InterlockedExchange(reinterpret_cast<volatile LONG*>(&mapping->status.magic), 0);
+            mapping = nullptr;
+            if (handle) { RtCloseHandle(handle); handle = NULL; }
+        }
+    }
+
+    Page* Get() noexcept { return mapping ? &mapping->status : nullptr; }
+    Request* GetRequest() noexcept { return mapping ? &mapping->request : nullptr; }
+}
+
+namespace HmiHandJog
+{
+    namespace
+    {
+        HANDLE g_handle = NULL;
+        Page* g_page = nullptr;
+        bool g_priorityBlocked = false; // HMI bridge and NCPLC run on the same NC owner thread.
+
+        void Open(const std::wstring& base)
+        {
+            if (g_page) return;
+            void* location = nullptr;
+            g_handle = RtCreateSharedMemory(PAGE_READWRITE, 0, sizeof(Page),
+                (base + L".HAND_JOG_V1").c_str(), &location);
+            if (!g_handle || !location)
+            {
+                if (g_handle) RtCloseHandle(g_handle);
+                g_handle = NULL;
+                DEBUG_PRINT("[HAND-JOG] Cannot create manual direction mapping.\n");
+                return;
+            }
+
+            g_page = static_cast<Page*>(location);
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_page->magic), 0);
+            LARGE_INTEGER ticks{};
+            if (!RtQueryPerformanceCounter(&ticks) || ticks.QuadPart <= 0)
+            {
+                RtCloseHandle(g_handle);
+                g_handle = NULL;
+                g_page = nullptr;
+                return;
+            }
+            auto boot = static_cast<std::uint64_t>(ticks.QuadPart);
+            if (boot == g_page->boot) ++boot;
+            std::memset(reinterpret_cast<unsigned char*>(g_page) + sizeof(g_page->magic), 0,
+                sizeof(Page) - sizeof(g_page->magic));
+            g_page->bytes = static_cast<std::uint32_t>(sizeof(Page));
+            g_page->boot = boot;
+            g_priorityBlocked = false;
+            // NCPLC publishes the signature once it publishes its live clock.
+        }
+
+        void Close()
+        {
+            if (g_page) InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_page->magic), 0);
+            g_page = nullptr;
+            if (g_handle) { RtCloseHandle(g_handle); g_handle = NULL; }
+            g_priorityBlocked = false;
+        }
+    }
+
+    Page* Get() noexcept { return g_page; }
+    void SetPriorityBlock(bool blocked) noexcept { g_priorityBlocked = blocked; }
+    bool TakePriorityBlock() noexcept
+    {
+        const bool blocked = g_priorityBlocked;
+        g_priorityBlocked = false;
+        return blocked;
     }
 }
 
@@ -1738,7 +2463,21 @@ bool SHMManager::Initialize(
         InitializeEtherCatServiceSharedMemory();
 
         InitializeEDMDiagnosticSharedMemory();
-        NCMacroView::Open(std::wstring(shmName.begin(), shmName.end()));
+        const std::wstring name(shmName.begin(), shmName.end());
+        NCMacroView::Open(name);
+        NCMacroWatch::Open(name);
+        PlcExtensionPage::Open(name);
+        PlcMonitorPage::Open(name);
+        HmiNavigationMode::Open(name);
+        HmiPlcEdit::Open(name);
+        HmiMacroEdit::Open(name);
+        HmiCoordinateSetup::Open(name);
+        HmiWcs::Open(name);
+        HmiHandJog::Open(name);
+        HmiMdi::Open(name);
+        HmiNcLoad::Open(name);
+        HmiElectrode::Open(name);
+        HmiMeasure::Open(name);
         (void)NCHoldTelemetry::Initialize();
         (void)NCMachiningTelemetry::Initialize();
         if (!NCExecutionRecordWire::Initialize())
@@ -1839,6 +2578,19 @@ bool SHMManager::Initialize(
 
     InitializeEDMDiagnosticSharedMemory();
     NCMacroView::Open(wName);
+    NCMacroWatch::Open(wName);
+    PlcExtensionPage::Open(wName);
+    PlcMonitorPage::Open(wName);
+    HmiNavigationMode::Open(wName);
+    HmiPlcEdit::Open(wName);
+    HmiMacroEdit::Open(wName);
+    HmiCoordinateSetup::Open(wName);
+    HmiWcs::Open(wName);
+    HmiHandJog::Open(wName);
+    HmiMdi::Open(wName);
+    HmiNcLoad::Open(wName);
+    HmiElectrode::Open(wName);
+    HmiMeasure::Open(wName);
     (void)NCHoldTelemetry::Initialize();
         (void)NCMachiningTelemetry::Initialize();
     if (!NCExecutionRecordWire::Initialize())
@@ -1861,6 +2613,19 @@ void SHMManager::Shutdown()
     NCExecutionRecordWire::Shutdown();
     NCMachiningTelemetry::Shutdown();
     NCHoldTelemetry::Shutdown();
+    HmiCoordinateSetup::Close();
+    HmiWcs::Close();
+    HmiHandJog::Close();
+    HmiElectrode::Close();
+    HmiMeasure::Close();
+    HmiMdi::Close();
+    HmiNcLoad::Close();
+    PlcExtensionPage::Close();
+    PlcMonitorPage::Close();
+    HmiNavigationMode::Close();
+    HmiPlcEdit::Close();
+    HmiMacroEdit::Close();
+    NCMacroWatch::Close();
     NCMacroView::Close();
     ShutdownEDMDiagnosticSharedMemory();
 

@@ -7,6 +7,7 @@
 // Compile this file exactly once together with the matching NCManager.cpp.
 #include "NCManager.h"
 #include "GMCodeHandlers.h"
+#include "NCOrdinaryBlockAlarm.h"
 #include "NCProgramControlAlarm.h"
 #include "NCXYZFeedScope.h"
 #include "NCPositionHelix.h"
@@ -4136,6 +4137,19 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         m_motion.RequestEmergencyStopAllAxes();
         return false;
     }
+    if (CoordSys.IsTranslationRunBound() && CoordSys.isCAxisOffsetRotationEnabled &&
+        (block.gCode == 18 || block.gCode == 19) && IsNCXYZFeedPlaneBlockAllowed(block))
+    {
+        const int pc = GetActiveDispatchPC();
+        const auto* program = m_macroStack.empty() ? &GetBaseProgramCache() : m_macroStack.back().program;
+        const auto* row = program ? program->TryGetLine(pc) : nullptr;
+        const int line = row ? row->sourceLineNumber : 0;
+        RtPrintf("[PLANE][REJECT] plane=%d requested=%d reason=G162_ACTIVE action=G163 line=%d alarm=%d beforeCommit=1\n",
+            CoordSys.activePlane, block.gCode, line, static_cast<int>(AlarmManager::NCP_PLANE_ECCENTRIC));
+        AlarmManager::GetInstance().Trigger(AlarmManager::NCP_PLANE_ECCENTRIC, line);
+        ChangeState(NCState::HOLD);
+        return false;
+    }
     if (xyzFeedDecision == NCXYZFeedScopeDecision::REJECTED)
     {
         RtPrintf("[BASE58][XYZ-FEED-REJECT] run=%llu presentMask=%u auxiliaryMask=%u frozen=%u beforeCommit=1\n",
@@ -4188,6 +4202,8 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
         if (IsNCArcPlaneCode(code)) requestedPlane = code;
     }
     const bool basePlaneLane = CoordSys.activePlane != 17 || requestedPlane == 18 || requestedPlane == 19;
+    // Validated standalone G163 cancellation does not interpolate in the selected plane.
+    const bool eccentricCancel = block.gCode == 163 && eccentricSelectionAllowed;
     if (CoordSys.IsTranslationRunBound() && basePlaneLane)
     {
         bool allowed = !block.isGoto && !block.isBlockSkip &&
@@ -4209,7 +4225,7 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
             // in the selected plane. Their immutable S/decode check is above.
             allowed = allowed && CoordSys.IsBaseArcPlaneSelectionSupported(CoordSys.activePlane);
         }
-        else
+        else if (!eccentricCancel)
         {
             // Neutral XYZ lines/rapids, circles, dwell, unit/distance/WCS
             // selectors and M00/M30. All new-plane motion is exact-stop.
@@ -4234,12 +4250,12 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
                 allowed = allowed && IsPathCoreBasePlaneLinearBlockShapeValid(block,
                     CoordSys.isInchMode ? 20 : 21, CoordSys.isPolarCoordinateActive, CoordSys.activePlane);
             else if (arc)
-                allowed = allowed && IsPathCoreArcBlockShapeValid(block, true,
-                    CoordSys.isInchMode ? 20 : 21, CoordSys.isPolarCoordinateActive, CoordSys.activePlane,
-                    IsNCPolarRadiusArcNotationAllowed(CoordSys.activePlane, CoordSys.isAbsoluteMode,
-                CoordSys.isPolarCoordinateActive, CoordSys.toolRadiusMode),
-            IsNCPolarRadiusArcNotationAllowed(CoordSys.activePlane, CoordSys.isAbsoluteMode,
-                CoordSys.isPolarCoordinateActive, CoordSys.toolRadiusMode));
+            {
+                const bool polarR = IsNCPolarRadiusArcNotationAllowed(CoordSys.activePlane, CoordSys.isAbsoluteMode,
+                    CoordSys.isPolarCoordinateActive, CoordSys.toolRadiusMode);
+                allowed = allowed && NCOrdinaryBlockAlarm::Arc(block, true, CoordSys.isInchMode ? 20 : 21,
+                    CoordSys.isPolarCoordinateActive, CoordSys.activePlane, polarR, polarR, true) == 0;
+            }
             else if (cutter)
             {
                 int mode = 40, dCode = 0;
@@ -4607,12 +4623,13 @@ bool NCManager::IsFixedTranslationBlockAllowedSameThread(const NCBlock& block)
             m_gapPath.active || m_gapWindow.active) allowed = false;
         if (NCGCodeSemantics::Contains(block, 1) &&
             !IsPathCoreFeedBlockShapeValid(block, true, CoordSys.isInchMode ? 20 : 21, CoordSys.isPolarCoordinateActive, CoordSys.activePlane)) allowed = false;
-        if ((NCGCodeSemantics::Contains(block, 2) || NCGCodeSemantics::Contains(block, 3)) &&
-            !IsPathCoreArcBlockShapeValid(block, true, CoordSys.isInchMode ? 20 : 21,
-                CoordSys.isPolarCoordinateActive, CoordSys.activePlane, IsNCPolarRadiusArcNotationAllowed(CoordSys.activePlane, CoordSys.isAbsoluteMode,
-                CoordSys.isPolarCoordinateActive, CoordSys.toolRadiusMode),
-            IsNCPolarRadiusArcNotationAllowed(CoordSys.activePlane, CoordSys.isAbsoluteMode,
-                CoordSys.isPolarCoordinateActive, CoordSys.toolRadiusMode))) allowed = false;
+        if (NCGCodeSemantics::Contains(block, 2) || NCGCodeSemantics::Contains(block, 3))
+        {
+            const bool polarR = IsNCPolarRadiusArcNotationAllowed(CoordSys.activePlane, CoordSys.isAbsoluteMode,
+                CoordSys.isPolarCoordinateActive, CoordSys.toolRadiusMode);
+            if (NCOrdinaryBlockAlarm::Arc(block, true, CoordSys.isInchMode ? 20 : 21,
+                CoordSys.isPolarCoordinateActive, CoordSys.activePlane, polarR, polarR, true) != 0) allowed = false;
+        }
         if (NCGCodeSemantics::Contains(block, 0))
         {
             if (codeCount != 1 || block.mCount != 0) allowed = false;

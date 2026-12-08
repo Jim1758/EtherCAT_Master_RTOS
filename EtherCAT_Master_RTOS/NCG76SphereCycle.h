@@ -73,7 +73,8 @@ enum class Fault : std::uint8_t
     PhysicalSequence, IntentSequence, Numeric, TravelLimit, SettleTimeout,
     CycleTimeout, RepeatedHold, Cancelled, TimeLimit, ShortRetreatBoundaryTimeout,
     ReturnHandoffState, ReturnHandoffCount, FlushPathLocate, FlushPathEndpoint, FlushArcTravel,
-    FlushArcProfile, FlushLegCount, FlushAxisBudget, ContourCenter, HoldCapture, ReturnAdvance
+    FlushArcProfile, FlushLegCount, FlushAxisBudget, ContourCenter, HoldCapture, ReturnAdvance,
+    FlushHistoryUnavailable
 };
 enum class FinishPhase : std::uint8_t { Disabled, Machining, ForcedFlush, Recheck, Passed, Fault, StoppedByTime };
 enum class FlushOrigin : std::uint8_t { None, Periodic, Finish };
@@ -191,6 +192,7 @@ struct Feedback
     bool flushDeepActive = false;
     std::uint8_t flushPreviousParentsUsed = 0U;
     bool flushCenterRoute = false;
+    bool flushHistoryWaitSeen = false; // Sticky for the parent; occupies existing alignment padding.
     unsigned retreatMode = 0U;
     std::uint64_t flushLegSequence = 0ULL;
     double flushPathStationMm = 0.0, flushAnchorStationMm = 0.0;
@@ -427,6 +429,8 @@ public:
     bool ZeroDemand() const noexcept { return output_.zeroDemand; }
     // The admitted leg owns its mode through braking and zero-speed settle.
     bool UsingFlushAxisLimits() const noexcept { return leg_.flushAxisLimits; }
+    bool B2FlushArcTrackingActive() const noexcept
+    { return flushArcPace_.tick!=0ULL&&flushArcPace_.tick==feedback_.tick&&IsPhysicalB2FlushArc(); }
     bool ReturnGapControlActive() const noexcept
     { return feedback_.flushActive && !feedback_.holdActive &&
         ((returnGapLatched_ && DetailReturnGapPhase()) ||
@@ -546,7 +550,10 @@ private:
     bool MachiningWorkPhase(Phase phase) const noexcept;
     bool EvaluateLeg() noexcept;
     bool AdvanceLeg(double dt,bool brake,bool& finished) noexcept;
-    bool AdvanceGap(double dt,double signedTarget,bool& finished,bool flushReturn=false,bool gapControlled=true) noexcept;
+    bool AdvanceGap(double dt,double signedTarget,bool& finished,bool flushReturn=false,bool gapControlled=true,
+        double accelerationLimit=0.0,double decelerationLimit=0.0) noexcept;
+    bool IsPhysicalB2FlushArc() const noexcept;
+    bool AdvanceB2FlushArc(const Input& input,double dt,double signedTarget,bool& finished,bool gapControlled) noexcept;
     void ClearShortRetreatBoundary() noexcept;
     bool ObserveShortRetreatBoundary(const Input& input,std::uint64_t deltaUs) noexcept;
     bool ReturnGapEligible() const noexcept;
@@ -728,6 +735,12 @@ private:
         std::uint64_t startUs=0ULL,elapsedUs=0ULL,lastTick=0ULL;
         bool waiting=false;
     } shortRetreatBoundary_{};
+    struct FlushArcPaceState {
+        std::uint64_t tick=0ULL;
+        double waitSeconds=0.0,waitStation=0.0;
+        Phase phase=Phase::Idle;
+        bool reverse=false;
+    } flushArcPace_{};
     Output output_{};
     Feedback feedback_{};
     Leg leg_{}, savedLeg_{};
@@ -869,6 +882,15 @@ namespace NCG76SphereCycle
 namespace Detail
 {
 inline bool Positive(double value) noexcept { return std::isfinite(value) && value>0.0; }
+inline bool IsHelix(const Geometry& geometry) noexcept
+{ return NCG76SphereRuntimeGeometry::ArcAxialTravelMm(geometry)!=0.0; }
+inline double ArcCurvatureSpeed(const Geometry& geometry,double radius,double budget) noexcept
+{
+    if(!IsHelix(geometry))return std::sqrt(budget)*std::sqrt(radius);
+    // A circular helix has curvature r / (ds/dtheta)^2.
+    const double lengthPerRadian=geometry.travelMm/geometry.arcSweepRad;
+    return std::sqrt(budget)*(lengthPerRadian/std::sqrt(radius));
+}
 template<std::size_t N> inline bool Finite(const std::array<double,N>& point) noexcept
 { for(double value:point)if(!std::isfinite(value))return false;return true; }
 inline double Norm(const Point3& value) noexcept
@@ -1766,6 +1788,7 @@ inline bool Cycle::ConfigureFlushProfile(Phase phase) noexcept
         const double d=ramp(false,leg_.speedLimit);
         if(leg_.acceleration!=a||leg_.deceleration!=d){
             leg_.acceleration=a;leg_.deceleration=d;
+            if(IsPhysicalB2FlushArc()&&!LimitNativeLine(leg_)){Fail(Fault::FlushAxisBudget);return false;}
             if(!StartProfile(leg_)){Fail(Fault::Numeric);return false;}
         }
     }
@@ -1945,10 +1968,32 @@ inline bool Cycle::LimitNativeLine(Leg& next,const NCG76SphereRuntimeGeometry::G
     EDM384Axes::Budget axes{};
     if(!EDM385::ResolveBudget(installed,flush_.axisModeLimits,next.flushAxisLimits,axes))return false;
     if(next.circle){
+        const auto& geometry=limitGeometry?*limitGeometry:ActiveLegGeometry();
+        if(Detail::IsHelix(geometry)){
+            for(unsigned axis=0U;axis<3U;++axis){
+                const double tangent=geometry.maxCircleTangentAbs[axis];
+                const double curvature=geometry.maxCircleCurvatureAbs[axis];
+                if(!std::isfinite(tangent)||tangent<0.0||!std::isfinite(curvature)||curvature<0.0)return false;
+                if(tangent==0.0&&curvature==0.0)continue;
+                if(!(axes.mask&(1U<<axis)))return false;
+                double ramp=(std::min)(axes.acceleration[axis],axes.deceleration[axis]);
+                if(curvature>0.0){
+                    // Reserve equal native-axis budgets for the ramp and v^2 curvature.
+                    ramp*=0.5;
+                    next.speedLimit=(std::min)(next.speedLimit,std::sqrt(ramp)/std::sqrt(curvature));
+                }
+                if(tangent>0.0){
+                    next.speedLimit=(std::min)(next.speedLimit,EDM384Axes::Quotient(axes.velocity[axis],tangent));
+                    const double tangentialRamp=EDM384Axes::Quotient(ramp,tangent);
+                    next.acceleration=(std::min)(next.acceleration,tangentialRamp);
+                    next.deceleration=(std::min)(next.deceleration,tangentialRamp);
+                }
+            }
+            return Detail::Positive(next.speedLimit)&&Detail::Positive(next.acceleration)&&Detail::Positive(next.deceleration);
+        }
         // Keep the legacy curve exactly when no mode ceiling is requested.
         // With explicit caps reserve half of each axis's symmetric budget for
         // tangent acceleration and half for its normal v^2/r component.
-        const auto& geometry=limitGeometry?*limitGeometry:ActiveLegGeometry();
         bool explicitMovingCeiling=false;
         for(unsigned a=0U;a<3U;++a){
             const double requestedAcceleration=next.flushAxisLimits?flush_.axisModeLimits.flushAcceleration[a]:flush_.axisModeLimits.machiningAcceleration[a];
@@ -2115,7 +2160,7 @@ inline bool Cycle::StartNominal(Phase phase) noexcept
         next.circleEndAngle=request_.geometry.arcSweepRad;next.length=request_.geometry.travelMm;
         const double normalBudget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
         next.acceleration=next.deceleration=normalBudget;
-        const double radialSpeed=std::sqrt(normalBudget)*std::sqrt(request_.geometry.radiusMm);
+        const double radialSpeed=Detail::ArcCurvatureSpeed(request_.geometry,request_.geometry.radiusMm,normalBudget);
         next.speedLimit=(std::min)((std::min)(nominalFeed/60.0,request_.velocityCapMmS),radialSpeed);
         if(!Detail::Positive(next.length)||!Detail::Positive(next.speedLimit)||!Detail::Positive(radialSpeed)||!LimitNativeLine(next)||!StartProfile(next))
         {Fail(Fault::Numeric);return false;}
@@ -2329,16 +2374,18 @@ inline bool Cycle::AdvanceLeg(double dt,bool brake,bool& finished) noexcept
         (std::min)(leg_.length,(std::max)(previous,leg_.position));
     return EvaluateLeg();
 }
-inline bool Cycle::AdvanceGap(double dt,double signedTarget,bool& finished,bool flushReturn,bool gapControlled) noexcept
+inline bool Cycle::AdvanceGap(double dt,double signedTarget,bool& finished,bool flushReturn,bool gapControlled,
+    double accelerationLimit,double decelerationLimit) noexcept
 {
     finished=false;feedback_.gapApplied=gapControlled;
     if(!Detail::Positive(dt)||!std::isfinite(signedTarget)||!std::isfinite(leg_.speed)||
        !std::isfinite(leg_.position)||leg_.position<0.0||leg_.position>leg_.length)return false;
-    const double acceleration=(std::min)(leg_.acceleration,leg_.deceleration);
+    const double acceleration=accelerationLimit>0.0?accelerationLimit:(std::min)(leg_.acceleration,leg_.deceleration);
     // A captured return may already be following an asymmetric pump ramp.
     // Keep its admitted D for braking, while never increasing speed faster
     // than its A. Ordinary nominal GAP retains its original symmetric budget.
-    const double deceleration=flushReturn?leg_.deceleration:acceleration;
+    const double deceleration=decelerationLimit>0.0?decelerationLimit:
+        flushReturn?leg_.deceleration:acceleration;
     const double target=(std::max)(-leg_.speedLimit,(std::min)(leg_.speedLimit,signedTarget/60.0));
     const double old=leg_.speed,speed=std::fabs(old);
     // Reversal is always two distinct passes: brake to zero, then accelerate
@@ -2401,6 +2448,86 @@ inline bool Cycle::AdvanceGap(double dt,double signedTarget,bool& finished,bool 
     if(leg_.position<0.0-tolerance||leg_.position>leg_.length+tolerance)return false;
     leg_.position=(std::max)(0.0,(std::min)(leg_.length,leg_.position));
     return EvaluateLeg();
+}
+inline bool Cycle::IsPhysicalB2FlushArc() const noexcept
+{
+    // Some G76 B3/B4 modes reuse the retained-path walker.
+    if(!request_.physicalZManual||request_.retreatMode!=2U||!leg_.circle||feedback_.holdActive||EffectiveFlushRouteMode()!=2U)
+        return false;
+    const auto phase=feedback_.phase;
+    return (feedback_.flushActive&&(phase==Phase::FlushPathRetreat||phase==Phase::FlushPathReturn))||
+        (phase==Phase::ReturnGapMachining&&returnGapWork_.returnPhase==Phase::FlushPathReturn);
+}
+inline bool Cycle::AdvanceB2FlushArc(const Input& input,double dt,double signedTarget,bool& finished,bool gapControlled) noexcept
+{
+    const double trackingWindow=(std::min)(request_.positionToleranceMm,
+        NCHoldRecovery::EffectiveTrackingWindowMm(recovery_.config,request_.positionToleranceMm));
+    Point3 following{};
+    for(unsigned axis=0U;axis<3U;++axis)
+        following[axis]=output_.commandMCS[axis]-input.actualMCS[axis];
+    const double followingError=Detail::Norm(following);
+    double acceleration=(std::min)(leg_.acceleration,leg_.deceleration);
+    double deceleration=leg_.deceleration;
+    double requestedSpeed=(std::min)(leg_.speedLimit,std::fabs(signedTarget)/60.0);
+    const double speed=std::fabs(leg_.speed);
+    if(!gapControlled&&leg_.approachSpeed>0.0){
+        // The frozen E slow zones still apply when progress is feedback-paced.
+        // Use the smaller admitted ramps through both subspans so each command
+        // can brake within the next zone even if its limit changes at the join.
+        if(leg_.approachProfile){
+            const auto& prefix=leg_.approachPrefix;
+            const auto& tail=leg_.approachTail;
+            acceleration=(std::min)(acceleration,(std::min)(prefix.acceleration,tail.acceleration));
+            deceleration=(std::min)(deceleration,(std::min)(prefix.deceleration,tail.deceleration));
+        }
+        if(feedback_.phase==Phase::FlushPathRetreat){
+            if(leg_.position<leg_.approachStart)
+                requestedSpeed=(std::min)(requestedSpeed,leg_.approachSpeed);
+        }else{
+            const double remaining=(std::max)(0.0,leg_.approachStart-leg_.position);
+            const double linear=0.5*deceleration*dt;
+            const double c=2.0*deceleration*remaining+leg_.approachSpeed*leg_.approachSpeed-2.0*linear*speed;
+            const double beforeSlow=c>0.0?c/(std::sqrt(linear*linear+c)+linear):0.0;
+            requestedSpeed=(std::min)(requestedSpeed,(std::max)(leg_.approachSpeed,beforeSlow));
+        }
+    }
+    if(!Detail::Positive(acceleration)||!Detail::Positive(deceleration)||
+       !Detail::Positive(trackingWindow)||!std::isfinite(signedTarget))return false;
+    const double arrivalSeconds=(std::max)(0.05,request_.minimumSettleSeconds);
+    const bool reverse=signedTarget<0.0;
+    const double remaining=reverse?leg_.position:leg_.length-leg_.position;
+    const double arrivalLimit=(std::max)(request_.positionToleranceMm,remaining)/arrivalSeconds;
+    requestedSpeed=(std::min)(requestedSpeed,arrivalLimit);
+    const double room=trackingWindow-followingError;
+    const double longestTick=static_cast<double>(request_.maximumTickUs)*1.e-6;
+    const double linear=0.5*deceleration*(dt+longestTick);
+    const double c=deceleration*(2.0*room-dt*speed);
+    if(!Detail::Positive(linear)||!std::isfinite(c))return false;
+    // Reserve the full step and a controlled stop, including the final
+    // braking half-step on the longest admitted callback. XYZ distance is
+    // bounded by the travelled arc length even when the lead turns or reverses.
+    const double trackingLimit=c>0.0&&room>LegCoordinateError()?
+        c/(std::sqrt(linear*linear+c)+linear):0.0;
+    auto& pace=flushArcPace_;
+    if(pace.phase!=feedback_.phase||pace.tick!=input.tick-1ULL||pace.reverse!=reverse)pace.waitSeconds=0.0;
+    pace.tick=input.tick;pace.phase=feedback_.phase;pace.reverse=reverse;
+    const double timeout=request_.settleTimeoutSeconds;
+    const double ramp=(std::min)(acceleration,deceleration);
+    const double reachableSpeed=reverse&&remaining==0.0?0.0:(std::min)(requestedSpeed,ramp*timeout);
+    const double progress=(std::min)(trackingWindow,reachableSpeed*(timeout-0.5*reachableSpeed/ramp));
+    const double progressSpeed=progress/timeout;
+    const double idealC=deceleration*(2.0*trackingWindow-dt*speed);
+    const bool tooSlow=trackingLimit<progressSpeed&&idealC>=progressSpeed*(progressSpeed+2.0*linear);
+    if(tooSlow&&pace.waitSeconds==0.0)pace.waitStation=leg_.position;
+    // A recipe-directed pause or reversal does not become an encoder-stall
+    // fault. Dither near the outside of the window cannot clear a real wait.
+    if(progress>0.0&&(tooSlow||pace.waitSeconds>0.0)&&followingError>0.5*trackingWindow&&
+       trackingLimit<requestedSpeed&&std::fabs(leg_.position-pace.waitStation)<progress){
+        pace.waitSeconds+=dt;
+        if(pace.waitSeconds>timeout){Fail(Fault::SettleTimeout);return false;}
+    }else pace.waitSeconds=0.0;
+    const double target=std::copysign((std::min)(requestedSpeed,trackingLimit)*60.0,signedTarget);
+    return AdvanceGap(dt,target,finished,true,gapControlled,acceleration,deceleration);
 }
 inline void Cycle::ClearShortRetreatBoundary() noexcept
 { shortRetreatBoundary_=ShortRetreatBoundaryState{}; }
@@ -2903,9 +3030,13 @@ inline bool Cycle::SameParentHistoryFlushAvailable(const Leg& historyLeg) const 
 inline double Cycle::FlushRampTime(bool acceleration,bool circle,const Native6& direction) const noexcept
 {
     const double fallback=acceleration?flush_.accelerationTimeSeconds:flush_.decelerationTimeSeconds;
+    const auto& geometry=ActiveLegGeometry();
+    const bool helix=circle&&Detail::IsHelix(geometry);
     double seconds=0.0;bool active=false;
     for(unsigned axis=0U;axis<6U;++axis){
-        if(circle?(axis>=3U||(ActiveLegGeometry().u[axis]==0.0&&ActiveLegGeometry().v[axis]==0.0)):direction[axis]==0.0)continue;
+        const bool moving=circle?(axis<3U&&(helix?geometry.maxCircleTangentAbs[axis]>0.0:
+            (geometry.u[axis]!=0.0||geometry.v[axis]!=0.0))):direction[axis]!=0.0;
+        if(!moving)continue;
         active=true;
         const double value=(flush_.axisRampMask&(1U<<axis))?
             (acceleration?flush_.axisAccelerationTimeSeconds[axis]:flush_.axisDecelerationTimeSeconds[axis]):fallback;
@@ -3039,10 +3170,10 @@ inline bool Cycle::StartFlushSpan(const NCG76SphereRuntimeGeometry::Geometry& ge
     next.circleEndAngle=angleStart+to*(angleEnd-angleStart);
     next.length=std::fabs(to-from)*span.length;
     const double legacyBudget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
-    const double radialSpeed=std::sqrt(legacyBudget)*std::sqrt(arcRadius);
+    const double radialSpeed=Detail::ArcCurvatureSpeed(geometry,arcRadius,legacyBudget);
     next.speedLimit=(std::min)((std::min)(FlushFeed(phase)/60.0,request_.velocityCapMmS),radialSpeed);
     next.acceleration=FlushAcceleration(next.speedLimit,true);next.deceleration=FlushDeceleration(next.speedLimit,true);
-    if(!Detail::Positive(next.length)||!Detail::Positive(next.speedLimit)||!LimitNativeLine(next)||!StartProfile(next))
+    if(!Detail::Positive(next.length)||!Detail::Positive(next.speedLimit)||!LimitNativeLine(next,&geometry)||!StartProfile(next))
     {Fail(Fault::FlushArcProfile);return false;}
     if(feedback_.flushLegSequence==(std::numeric_limits<std::uint64_t>::max)())
     {Fail(Fault::FlushLegCount);return false;}
@@ -3101,7 +3232,12 @@ inline void Cycle::CaptureFlush(const Input& input) noexcept
         {Fail(Fault::Numeric);return;}
         const double requested=feedback_.flushSelectedHeightMm;
         feedback_.flushSelectedHeightMm=PlanPreviousFlush(requested,station,previousFlush_);
-        if(!Detail::Positive(feedback_.flushSelectedHeightMm)){Fail(Fault::Numeric);return;}
+        if(!Detail::Positive(feedback_.flushSelectedHeightMm)){
+            const auto kind=request_.geometry.kind;
+            const bool physicalPrimitive=request_.physicalZManual&&
+                (kind==NCG76SphereRuntimeGeometry::Kind::Line||kind==NCG76SphereRuntimeGeometry::Kind::Arc);
+            Fail(physicalPrimitive?Fault::FlushHistoryUnavailable:Fault::Numeric);return;
+        }
         feedback_.flushPreviousParentsUsed=previousFlush_.planned?
             static_cast<std::uint8_t>(previousFlush_.used):0U;
         feedback_.flushAnchorStationMm=feedback_.flushPathStationMm=station;
@@ -3424,7 +3560,7 @@ inline bool Cycle::SeedPreviousPrimitive(const NCG76SphereRuntimeGeometry::Geome
         for(unsigned a=0U;a<3U;++a)prior.center[a]=geometry.arcCenterMCS[a];
         const double normalBudget=0.5*(std::min)(request_.accelerationMmS2,request_.decelerationMmS2);
         prior.acceleration=prior.deceleration=normalBudget;
-        prior.speedLimit=(std::min)(prior.speedLimit,std::sqrt(normalBudget)*std::sqrt(geometry.radiusMm));
+        prior.speedLimit=(std::min)(prior.speedLimit,Detail::ArcCurvatureSpeed(geometry,geometry.radiusMm,normalBudget));
     }else{
         prior.direction=geometry.axis;
         prior.acceleration=request_.accelerationMmS2;prior.deceleration=request_.decelerationMmS2;
@@ -3872,7 +4008,14 @@ inline Output Cycle::Step(const Input& input) noexcept
         const bool eligible=feedback_.gapHistoryActive?
             ((historyWork||returnWork)&&SameParentHistoryFlushAvailable(returnWork?savedLeg_:leg_)):
             (MachiningWorkPhase(feedback_.phase)||returnWork||flushBoundary);
-        if(eligible&&FlushDistanceAvailable())BeginFlush(input);
+        if(eligible){
+            if(FlushDistanceAvailable())BeginFlush(input);
+            else if(request_.physicalZManual&&EffectiveFlushRouteMode()==2U){
+                const auto kind=request_.geometry.kind;
+                if(kind==NCG76SphereRuntimeGeometry::Kind::Line||kind==NCG76SphereRuntimeGeometry::Kind::Arc)
+                    feedback_.flushHistoryWaitSeen=true;
+            }
+        }
     }
     if(output_.faulted)return output_;
     const Phase phase=feedback_.phase;
@@ -3922,12 +4065,18 @@ inline Output Cycle::Step(const Input& input) noexcept
         if(orbitPositioning&&(!input.gapValid||!Detail::Positive(clearanceFeed)||
             clearanceFeed>NCG76Sphere::MaximumNativeFeedMmMin))
         {Fail(Fault::SourceLost);return output_;}
-        const bool advanced=gapStep?AdvanceGap(dt,input.signedGapSpeedMmMin,finished):
+        const bool trackFlushArc=IsPhysicalB2FlushArc();
+        const bool advanced=gapStep?(trackFlushArc?AdvanceB2FlushArc(input,dt,input.signedGapSpeedMmMin,finished,true):
+            AdvanceGap(dt,input.signedGapSpeedMmMin,finished)):
             orbitPositioning?AdvanceGap(dt,clearanceFeed,finished,false,false):
             returnGapStep?AdvanceReturnGap(input,dt,finished):
+            trackFlushArc?AdvanceB2FlushArc(input,dt,leg_.speedLimit*60.0,finished,false):
             AdvanceLeg(dt,phase==Phase::HoldBrake || phase==Phase::FaultBrake || phase==Phase::ResumeBrake ||
                 phase==Phase::FlushBrake || phase==Phase::FlushHoldBrake || phase==Phase::TimeLimitBrake,finished);
-        if(!advanced){Fail(!gapStep&&!orbitPositioning&&returnGapStep?Fault::ReturnAdvance:Fault::Numeric);return output_;}
+        if(!advanced){
+            if(!output_.faulted)Fail(!gapStep&&!orbitPositioning&&returnGapStep?Fault::ReturnAdvance:Fault::Numeric);
+            return output_;
+        }
         if(phase==Phase::ReturnGapMachining&&!finished&&!TryReturnGapNominalJoin(input))
         {Fail(Fault::Numeric);return output_;}
         if(!finished&&input.signedGapSpeedMmMin<0.0&&CanReturnGapPrevious()){
